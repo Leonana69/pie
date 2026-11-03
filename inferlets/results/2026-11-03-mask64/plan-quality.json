@@ -1,0 +1,12 @@
+{
+  "1": {
+    "total": 30,
+    "same_json": 30,
+    "different_cases": []
+  },
+  "5": {
+    "total": 30,
+    "same_json": 30,
+    "different_cases": []
+  }
+}

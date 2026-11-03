@@ -1,0 +1,14 @@
+{
+  "prefill": {
+    "records": 96,
+    "total": 12576,
+    "skipped": 5536,
+    "skipped_percent": 44.020356234096695
+  },
+  "decode": {
+    "records": 4800,
+    "total": 19104,
+    "skipped": 7680,
+    "skipped_percent": 40.20100502512563
+  }
+}

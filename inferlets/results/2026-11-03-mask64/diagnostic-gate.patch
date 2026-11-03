@@ -1,0 +1,56 @@
+diff --git a/crates/kernels-cuda/kernels/attn/fa2/default_prefill_params.cuh b/crates/kernels-cuda/kernels/attn/fa2/default_prefill_params.cuh
+index 5f8d99f9f..923eb4e16 100644
+--- a/crates/kernels-cuda/kernels/attn/fa2/default_prefill_params.cuh
++++ b/crates/kernels-cuda/kernels/attn/fa2/default_prefill_params.cuh
+@@ -137,6 +137,7 @@ struct BatchPrefillPagedParams {
+   uint32_t token_pos_in_items_len;
+   uint16_t* maybe_max_item_len_ptr;
+   bool trace_mask_tiles;
++  bool disable_mask_tile_skip;
+ 
+   __host__ __device__ __forceinline__ uint32_t get_qo_len(uint32_t batch_idx) const {
+     return q_indptr[batch_idx + 1] - q_indptr[batch_idx];
+diff --git a/crates/kernels-cuda/kernels/attn/fa2/prefill.cuh b/crates/kernels-cuda/kernels/attn/fa2/prefill.cuh
+index d8bc0f1ef..38a144ab2 100644
+--- a/crates/kernels-cuda/kernels/attn/fa2/prefill.cuh
++++ b/crates/kernels-cuda/kernels/attn/fa2/prefill.cuh
+@@ -2755,7 +2755,7 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
+     // zero on the ordinary path (attention variants may attach sinks there).
+     // Partially visible chunks retain the existing element-wise mask.
+     if constexpr (MASK_MODE == MaskMode::kCustom) {
+-      if (partition_kv && kv_tile_idx != 0 && chunk_size != 0) {
++      if (!params.disable_mask_tile_skip && partition_kv && kv_tile_idx != 0 && chunk_size != 0) {
+         const uint32_t q_begin = (qo_tile_idx * CTA_TILE_Q) / group_size;
+         const uint32_t thread = warp_idx * WARP_SIZE + lane_idx;
+         const uint64_t cells = uint64_t(qo_upper_bound - q_begin) * chunk_size;
+@@ -2887,6 +2887,7 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
+       uint32_t skipped_tiles = 0;
+       auto next_visible_tile = [&](uint32_t candidate, uint32_t end) {
+         if constexpr (MASK_MODE == MaskMode::kCustom && CTA_TILE_KV == 64) {
++          if (params.disable_mask_tile_skip) return candidate;
+           const uint32_t first_q = (qo_tile_idx * CTA_TILE_Q) / group_size;
+           const uint32_t thread = warp_idx * WARP_SIZE + lane_idx;
+           const uint8_t* bits = params.maybe_custom_mask + params.maybe_mask_indptr[request_idx];
+diff --git a/crates/kernels-cuda/src/attn/fa2/abi.rs b/crates/kernels-cuda/src/attn/fa2/abi.rs
+index 559b3f74e..277a72077 100644
+--- a/crates/kernels-cuda/src/attn/fa2/abi.rs
++++ b/crates/kernels-cuda/src/attn/fa2/abi.rs
+@@ -118,6 +118,7 @@ pub struct PrefillPagedParams {
+     pub token_pos_in_items_len: u32,
+     pub maybe_max_item_len_ptr: DevicePtr,
+     pub trace_mask_tiles: bool,
++    pub disable_mask_tile_skip: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+@@ -445,6 +446,10 @@ pub fn make_prefill_params(
+     p.trace_mask_tiles = *TRACE_MASK
+         .get_or_init(|| std::env::var_os("PIE_MASK_TILE_AUDIT").is_some_and(|s| s == "1"));
+ 
++    static DISABLE_SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    p.disable_mask_tile_skip = *DISABLE_SKIP
++        .get_or_init(|| std::env::var_os("PIE_DISABLE_MASK_TILE_SKIP").is_some_and(|s| s == "1"));
++
+     p.max_total_num_rows = info.total_num_rows as u32;
+     p.total_num_rows = match info.total_num_rows_offset {
+         Some(off) => int_buf.saturating_add(u64::from(off)),

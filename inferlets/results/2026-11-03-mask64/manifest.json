@@ -1,0 +1,18 @@
+{
+  "base_commit": "394b373223e85113863c6ea0b8b9827b656485f8",
+  "files": {
+    "/workspace/pie-mask64-20261103/bin/pie": "087648e5d65c5d728bc763aeea79856354cdb1d2b4690aeeba7b2986d53d7c61",
+    "/workspace/pie-bench-fp8-20261030/bin/pie": "8860e11ddc0a006e5f12db9cb146f882e702ec22db60825b469c97f859b9dcf5",
+    "/workspace/pie-sparse-mask-20261103/bin/pie": "d38dade5231a57662a26eff659a64208699e515983c9451bd09038c73d5dfdf0",
+    "/workspace/pie-feature-bench-20261103/s1_rag_mask_bench.wasm": "4386691fdaa75bcc5aed915858b95e5bf2169898fb61442c9dd569f286c46b75",
+    "/workspace/pie-feature-bench-20261103/pie-config.toml": "f55957b618735a1baf3a1fee35f002fd1d9157fbbc7481359ef38101308804fe"
+  },
+  "model": "Qwen/Qwen3.8-27B-FP8",
+  "revision": "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a",
+  "gpu": "H200",
+  "concurrency": 1,
+  "repeats": 3,
+  "parent_commit": "6461e54d5d29304da18a65db41d5a713724fb295",
+  "notes": "Final optimized binary built from implementation commit contents. GPU audit counts were collected on the first functionally equivalent build. Separate diagnostic-gate.patch and pie-diagnostic binary were used for same-boundary numerical isolation; that extra gate was removed from final runtime. Audit disabled for all timed runs. Original baseline was measured earlier on the same pod.",
+  "implementation_commit": "7eeecfe616331564557310754933e0f96400680e"
+}

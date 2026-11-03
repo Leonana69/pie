@@ -1,0 +1,22 @@
+{
+  "pairs": 10,
+  "identical_token_ids": 10,
+  "mismatches": [],
+  "aligned_dense_summary": [
+    {
+      "strategy": 5,
+      "plans": 10,
+      "decode_tok_s": 84.28307832328993,
+      "prefill_tok_s": 1960.4401469779116,
+      "mean_prefill_ms": 399.8591853,
+      "mean_build_ms": 1324.847378,
+      "mean_decode_ms": 1225.6315509,
+      "total_tok_s_including_build": 59.32961041980953,
+      "mean_attended_tokens": 7233.8,
+      "mean_base_tokens": 11879.0,
+      "capped": 0
+    }
+  ],
+  "same_binary_diagnostic_pairs": 30,
+  "same_binary_diagnostic_identical_token_ids": 30
+}
