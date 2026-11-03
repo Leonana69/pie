@@ -1,0 +1,29 @@
+   Compiling kernels-cuda v0.6.0 (/tmp/pie-feature-update-20261103/sparse/crates/kernels-cuda)
+    Finished `release` profile [optimized] target(s) in 22.95s
+     Running unittests src/lib.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-18f654ae45420e7c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+
+     Running tests/kernels_cuda/main.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-ee38464148fa8f48)
+
+running 1 test
+test attn::fa2_skip::masked_split_chunks_match_selected_keys_before_qk ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 4.35s
+
+    Finished `release` profile [optimized] target(s) in 0.23s
+     Running unittests src/lib.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-18f654ae45420e7c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+
+     Running tests/kernels_cuda/main.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-ee38464148fa8f48)
+
+running 1 test
+test attn::fa2_masked::the_masked_and_biased_arms_read_an_e4m3_pool ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 21.55s
+

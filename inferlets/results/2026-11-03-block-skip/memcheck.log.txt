@@ -1,0 +1,73 @@
+========= COMPUTE-SANITIZER
+
+running 1 test
+========= Program hit CUDA_ERROR_INVALID_VALUE (error 1) due to "invalid argument" on CUDA API call to cuFuncGetParamInfo.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache11param_sizes [0x52e0e0] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache4load [0x52f809] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNCINvMs0_NtNtCs9k3SxhrAWiO_3std4sync4onceNtB8_4Once15call_once_forceNCINvMNtBa_9once_lockINtB1b_8OnceLockINtNtCsgxBkk5gSRhY_4core6result6ResultNtNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache8ResolvedNtB2m_5FaultEE10initializeNCINvB1a_11get_or_initNCNvMs_NtB2m_6kernelNtB41_6Kernel7resolve0E0zE0E0B2o_ [0x4eb54a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs0_NtNtNtNtCs9k3SxhrAWiO_3std3sys4sync4once5futexNtB5_4Once4call [0x5995d8] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvMNtNtCs9k3SxhrAWiO_3std4sync9once_lockINtB3_8OnceLockINtNtCsgxBkk5gSRhY_4core6result6ResultNtNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache8ResolvedNtB1z_5FaultEE10initializeNCINvB2_11get_or_initNCNvMs_NtB1z_6kernelNtB3d_6Kernel7resolve0E0zEB1B_ [0x4e9cf5] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs_NtNtCssT9TY4O6jR_12kernels_cuda3jit6kernelNtB4_6Kernel7resolve [0x4f1e7c] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs2_NtNtCssT9TY4O6jR_12kernels_cuda3jit3ctxNtB5_3Ctx4fire [0x50c183] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvNtNtCssT9TY4O6jR_12kernels_cuda4attn3fa27prefillNtNtB2_3abi18PrefillPagedParamsEB6_ [0x509ffd] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtCssT9TY4O6jR_12kernels_cuda4attn16fa2_prefill_with [0x4f962a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtCssT9TY4O6jR_12kernels_cuda4attn6masked [0x4f9ad5] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCsifxqnAJrClT_12kernels_cuda4attn8fa2_skips_49masked_split_chunks_match_selected_keys_before_qk [0x3dda6a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvYNCNvNtNtCsifxqnAJrClT_12kernels_cuda4attn8fa2_skip49masked_split_chunks_match_selected_keys_before_qk0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_onceBa_ [0x3a0b28] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvCs965H7XVcgUb_4test28___rust_begin_short_backtraceINtNtCsgxBkk5gSRhY_4core6result6ResultuNtNtCs6i54tJFfzR_5alloc6string6StringEFEBQ_EB2_ [0x43f5ca] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNCNvCs965H7XVcgUb_4test8run_test0B3_ [0x44cc14] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCs965H7XVcgUb_4test8run_tests_0uEB1b_ [0x4465c3] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNSNvYNCINvNtNtCs9k3SxhrAWiO_3std6thread9lifecycle15spawn_uncheckedNCNvCs965H7XVcgUb_4test8run_tests_0uEs_0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_once6vtableB17_ [0x44fd61] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNvMs0_NtNtNtCs9k3SxhrAWiO_3std3sys6thread4unixNtB7_6Thread3new12thread_start [0x5b635e] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame:  [0x9cb83] in libc.so.6
+=========         Host Frame: __clone [0x129cc3] in libc.so.6
+========= 
+========= Program hit CUDA_ERROR_INVALID_VALUE (error 1) due to "invalid argument" on CUDA API call to cuFuncGetParamInfo.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache11param_sizes [0x52e0e0] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache4load [0x52f809] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNCINvMs0_NtNtCs9k3SxhrAWiO_3std4sync4onceNtB8_4Once15call_once_forceNCINvMNtBa_9once_lockINtB1b_8OnceLockINtNtCsgxBkk5gSRhY_4core6result6ResultNtNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache8ResolvedNtB2m_5FaultEE10initializeNCINvB1a_11get_or_initNCNvMs_NtB2m_6kernelNtB41_6Kernel7resolve0E0zE0E0B2o_ [0x4eb54a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs0_NtNtNtNtCs9k3SxhrAWiO_3std3sys4sync4once5futexNtB5_4Once4call [0x5995d8] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvMNtNtCs9k3SxhrAWiO_3std4sync9once_lockINtB3_8OnceLockINtNtCsgxBkk5gSRhY_4core6result6ResultNtNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache8ResolvedNtB1z_5FaultEE10initializeNCINvB2_11get_or_initNCNvMs_NtB1z_6kernelNtB3d_6Kernel7resolve0E0zEB1B_ [0x4e9cf5] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs_NtNtCssT9TY4O6jR_12kernels_cuda3jit6kernelNtB4_6Kernel7resolve [0x4f1e7c] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda4attn5merge4fold [0x481c4f] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtCssT9TY4O6jR_12kernels_cuda4attn16fa2_prefill_with [0x4f97c0] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtCssT9TY4O6jR_12kernels_cuda4attn6masked [0x4f9ad5] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCsifxqnAJrClT_12kernels_cuda4attn8fa2_skips_49masked_split_chunks_match_selected_keys_before_qk [0x3dda6a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvYNCNvNtNtCsifxqnAJrClT_12kernels_cuda4attn8fa2_skip49masked_split_chunks_match_selected_keys_before_qk0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_onceBa_ [0x3a0b28] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvCs965H7XVcgUb_4test28___rust_begin_short_backtraceINtNtCsgxBkk5gSRhY_4core6result6ResultuNtNtCs6i54tJFfzR_5alloc6string6StringEFEBQ_EB2_ [0x43f5ca] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNCNvCs965H7XVcgUb_4test8run_test0B3_ [0x44cc14] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCs965H7XVcgUb_4test8run_tests_0uEB1b_ [0x4465c3] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNSNvYNCINvNtNtCs9k3SxhrAWiO_3std6thread9lifecycle15spawn_uncheckedNCNvCs965H7XVcgUb_4test8run_tests_0uEs_0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_once6vtableB17_ [0x44fd61] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNvMs0_NtNtNtCs9k3SxhrAWiO_3std3sys6thread4unixNtB7_6Thread3new12thread_start [0x5b635e] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame:  [0x9cb83] in libc.so.6
+=========         Host Frame: __clone [0x129cc3] in libc.so.6
+========= 
+========= Program hit CUDA_ERROR_INVALID_VALUE (error 1) due to "invalid argument" on CUDA API call to cuFuncGetParamInfo.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache11param_sizes [0x52e0e0] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache4load [0x52f809] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNCINvMs0_NtNtCs9k3SxhrAWiO_3std4sync4onceNtB8_4Once15call_once_forceNCINvMNtBa_9once_lockINtB1b_8OnceLockINtNtCsgxBkk5gSRhY_4core6result6ResultNtNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache8ResolvedNtB2m_5FaultEE10initializeNCINvB1a_11get_or_initNCNvMs_NtB2m_6kernelNtB41_6Kernel7resolve0E0zE0E0B2o_ [0x4eb54a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs0_NtNtNtNtCs9k3SxhrAWiO_3std3sys4sync4once5futexNtB5_4Once4call [0x5995d8] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvMNtNtCs9k3SxhrAWiO_3std4sync9once_lockINtB3_8OnceLockINtNtCsgxBkk5gSRhY_4core6result6ResultNtNtNtCssT9TY4O6jR_12kernels_cuda3jit5cache8ResolvedNtB1z_5FaultEE10initializeNCINvB2_11get_or_initNCNvMs_NtB1z_6kernelNtB3d_6Kernel7resolve0E0zEB1B_ [0x4e9cf5] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs_NtNtCssT9TY4O6jR_12kernels_cuda3jit6kernelNtB4_6Kernel7resolve [0x4f1e7c] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvMs2_NtNtCssT9TY4O6jR_12kernels_cuda3jit3ctxNtB5_3Ctx4fire [0x50c183] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvNtNtCssT9TY4O6jR_12kernels_cuda4attn3fa27prefillNtNtB2_3abi18PrefillPagedParamsEB6_ [0x509ffd] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtCssT9TY4O6jR_12kernels_cuda4attn16fa2_prefill_with [0x4f962a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtCssT9TY4O6jR_12kernels_cuda4attn6masked [0x4f9ad5] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNtNtCsifxqnAJrClT_12kernels_cuda4attn8fa2_skips_49masked_split_chunks_match_selected_keys_before_qk [0x3dda6a] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvYNCNvNtNtCsifxqnAJrClT_12kernels_cuda4attn8fa2_skip49masked_split_chunks_match_selected_keys_before_qk0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_onceBa_ [0x3a0b28] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvCs965H7XVcgUb_4test28___rust_begin_short_backtraceINtNtCsgxBkk5gSRhY_4core6result6ResultuNtNtCs6i54tJFfzR_5alloc6string6StringEFEBQ_EB2_ [0x43f5ca] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNCNvCs965H7XVcgUb_4test8run_test0B3_ [0x44cc14] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RINvNtNtCs9k3SxhrAWiO_3std3sys9backtrace28___rust_begin_short_backtraceNCNvCs965H7XVcgUb_4test8run_tests_0uEB1b_ [0x4465c3] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNSNvYNCINvNtNtCs9k3SxhrAWiO_3std6thread9lifecycle15spawn_uncheckedNCNvCs965H7XVcgUb_4test8run_tests_0uEs_0INtNtNtCsgxBkk5gSRhY_4core3ops8function6FnOnceuE9call_once6vtableB17_ [0x44fd61] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame: _RNvNvMs0_NtNtNtCs9k3SxhrAWiO_3std3sys6thread4unixNtB7_6Thread3new12thread_start [0x5b635e] in kernels_cuda-ee38464148fa8f48
+=========         Host Frame:  [0x9cb83] in libc.so.6
+=========         Host Frame: __clone [0x129cc3] in libc.so.6
+========= 
+test attn::fa2_skip::masked_split_chunks_match_selected_keys_before_qk ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 0.92s
+
+========= ERROR SUMMARY: 3 errors

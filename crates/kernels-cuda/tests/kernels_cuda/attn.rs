@@ -12,3 +12,5 @@ mod score;
 mod selected;
 mod voxel;
 mod voxel_segments;
+
+mod fa2_skip;

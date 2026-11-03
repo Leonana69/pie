@@ -1,0 +1,74 @@
+{
+  "summary": {
+    "dense": {
+      "1": {
+        "strategy": 1,
+        "plans": 30,
+        "decode_tok_s": 83.47988948376371,
+        "prefill_tok_s": 5680.752606995432,
+        "mean_prefill_ms": 137.99227923333333,
+        "mean_build_ms": 1293.977654,
+        "mean_decode_ms": 1188.3101500666667,
+        "total_tok_s_including_build": 68.83285470786782,
+        "mean_attended_tokens": 12662.9,
+        "mean_base_tokens": 11879.0,
+        "capped": 0
+      },
+      "5": {
+        "strategy": 5,
+        "plans": 30,
+        "decode_tok_s": 84.08071708777943,
+        "prefill_tok_s": 2058.6993477529754,
+        "mean_prefill_ms": 380.77439566666663,
+        "mean_build_ms": 1288.7473496666669,
+        "mean_decode_ms": 1188.1440056666665,
+        "total_tok_s_including_build": 59.43009065279374,
+        "mean_attended_tokens": 7233.8,
+        "mean_base_tokens": 11879.0,
+        "capped": 0
+      }
+    },
+    "sparse": {
+      "1": {
+        "strategy": 1,
+        "plans": 30,
+        "decode_tok_s": 83.47482829798973,
+        "prefill_tok_s": 5670.453219404372,
+        "mean_prefill_ms": 138.24291810000003,
+        "mean_build_ms": 1289.6604406666668,
+        "mean_decode_ms": 1188.3821988333334,
+        "total_tok_s_including_build": 68.83801075788477,
+        "mean_attended_tokens": 12662.9,
+        "mean_base_tokens": 11879.0,
+        "capped": 0
+      },
+      "5": {
+        "strategy": 5,
+        "plans": 30,
+        "decode_tok_s": 84.20762489455231,
+        "prefill_tok_s": 2034.6477825380848,
+        "mean_prefill_ms": 385.2755286333333,
+        "mean_build_ms": 1303.4541706666666,
+        "mean_decode_ms": 1186.3533750666668,
+        "total_tok_s_including_build": 59.284090699176275,
+        "mean_attended_tokens": 7233.8,
+        "mean_base_tokens": 11879.0,
+        "capped": 0
+      }
+    }
+  },
+  "quality": [
+    {
+      "strategy": 1,
+      "pairs": 30,
+      "identical_token_ids": 30,
+      "mismatch_cases": []
+    },
+    {
+      "strategy": 5,
+      "pairs": 30,
+      "identical_token_ids": 30,
+      "mismatch_cases": []
+    }
+  ]
+}

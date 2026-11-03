@@ -2750,6 +2750,52 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
     asm volatile("griddepcontrol.wait;");
 #endif
 
+    // A custom mask can exclude a whole split-KV work item. Test its bits
+    // before loading Q/K/V: a false result skips both QK and PV. Keep chunk
+    // zero on the ordinary path (attention variants may attach sinks there).
+    // Partially visible chunks retain the existing element-wise mask.
+    if constexpr (MASK_MODE == MaskMode::kCustom) {
+      if (partition_kv && kv_tile_idx != 0 && chunk_size != 0) {
+        const uint32_t q_begin = (qo_tile_idx * CTA_TILE_Q) / group_size;
+        const uint32_t thread = warp_idx * WARP_SIZE + lane_idx;
+        const uint64_t cells = uint64_t(qo_upper_bound - q_begin) * chunk_size;
+        const uint8_t* bits = params.maybe_custom_mask + params.maybe_mask_indptr[request_idx];
+        bool visible = false;
+        for (uint64_t cell = thread; cell < cells && !visible; cell += KTraits::NUM_THREADS) {
+          const uint32_t row = q_begin + cell / chunk_size;
+          const uint32_t key = chunk_start + cell % chunk_size;
+          const uint64_t offset = uint64_t(row) * kv_len + key;
+          visible = ((bits[offset / 8] >> (offset % 8)) & 1) != 0;
+        }
+        if (!__syncthreads_or(visible)) {
+          // The split reducer still consumes this work item's partial. Publish
+          // neutral values rather than leaving uninitialized scratch behind.
+          const uint32_t chunks = ceil_div(min(kv_len_safe, window_left + CTA_TILE_Q), kv_chunk_size);
+          const uint32_t packed_begin = qo_tile_idx * CTA_TILE_Q;
+          const uint32_t packed_end = min((qo_tile_idx + 1) * CTA_TILE_Q, qo_len * uint32_t(group_size));
+          const uint32_t count = packed_end - packed_begin;
+          for (uint32_t cell = thread; cell < count * HEAD_DIM_VO; cell += KTraits::NUM_THREADS) {
+            uint32_t row, head;
+            group_size.divmod(packed_begin + cell / HEAD_DIM_VO, row, head);
+            o_ptr_base[row * chunks * o_stride_n + head * o_stride_h + cell % HEAD_DIM_VO] = DTypeO(0.f);
+          }
+          if (lse != nullptr) {
+            for (uint32_t i = thread; i < count; i += KTraits::NUM_THREADS) {
+              uint32_t row, head;
+              group_size.divmod(packed_begin + i, row, head);
+              lse[(o_indptr[request_idx] + row * chunks + kv_tile_idx) * num_qo_heads +
+                  kv_head_idx * uint32_t(group_size) + head] = -math::inf;
+            }
+          }
+          block.sync();
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+          asm volatile("griddepcontrol.launch_dependents;");
+#endif
+          return;
+        }
+      }
+    }
+
 #pragma unroll 1
     for (uint32_t d_tile = 0; d_tile < (KTraits::USE_VO_SPLIT ? 1u : KTraits::NUM_D_VO_TILES);
          ++d_tile) {
