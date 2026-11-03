@@ -1,4 +1,5 @@
-//! Whole masked split-KV chunks must contribute neutral partials. Exercise
+//! Hidden 64-token tiles must be skipped; wholly hidden split-KV chunks must
+//! contribute neutral partials. Exercise
 //! unaligned ranges, per-row masks, out-of-order pages and a decode-shaped fire.
 use crate::common::attn_ref::{attend, col, near, pool, ten, wide};
 use crate::common::{Gpu, Lcg};
@@ -24,8 +25,9 @@ fn check(rows: usize, len: usize) {
     let (kr, k) = rng.row(len * kh * d);
     let (mut vr, v) = rng.row(len * kh * d);
     // Poison wholly excluded interior values. A dense PV product touches these
-    // NaNs even at zero attention weight; a skipped work item never reads them.
-    for c in len / 2..3 * len / 4 {
+    // NaNs even at zero attention weight; a skipped tile never reads them.
+    // 960..1024 is a single hidden tile near a partially visible interval.
+    for c in (len / 2..3 * len / 4).chain(960..1024) {
         vr[c * kh * d..(c + 1) * kh * d].fill(0x7fc0);
     }
     let keep = |r: usize, c: usize| {

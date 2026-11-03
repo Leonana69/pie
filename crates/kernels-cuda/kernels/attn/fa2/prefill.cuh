@@ -2791,6 +2791,10 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
           asm volatile("griddepcontrol.launch_dependents;");
 #endif
+          if (params.trace_mask_tiles && kv_head_idx == 0 && qo_tile_idx == 0 && thread == 0) {
+            printf("MASK64 rows=%u kv=%u chunk=%u total=%u skipped=%u\n", qo_len, kv_len,
+                   kv_tile_idx, ceil_div(chunk_size, 64u), ceil_div(chunk_size, 64u));
+          }
           return;
         }
       }
@@ -2880,14 +2884,46 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
             get_warp_idx_kv<KTraits>(tid.z) * NUM_MMA_KV * 16 + lane_idx % 16, lane_idx / 16);
       }
 
+      uint32_t skipped_tiles = 0;
+      auto next_visible_tile = [&](uint32_t candidate, uint32_t end) {
+        if constexpr (MASK_MODE == MaskMode::kCustom && CTA_TILE_KV == 64) {
+          const uint32_t first_q = (qo_tile_idx * CTA_TILE_Q) / group_size;
+          const uint32_t thread = warp_idx * WARP_SIZE + lane_idx;
+          const uint8_t* bits = params.maybe_custom_mask + params.maybe_mask_indptr[request_idx];
+          while (candidate < end) {
+            const uint32_t first_k = chunk_start + candidate * CTA_TILE_KV;
+            const uint32_t last_k = min(first_k + CTA_TILE_KV, chunk_end);
+            // At most nine bytes cover an unaligned 64-bit interval.
+            bool visible = false;
+            for (uint32_t cell = thread; cell < (qo_upper_bound - first_q) * 9;
+                 cell += KTraits::NUM_THREADS) {
+              const uint64_t lo = uint64_t(first_q + cell / 9) * kv_len + first_k;
+              const uint64_t hi = lo + last_k - first_k;
+              const uint64_t byte = lo / 8 + cell % 9;
+              if (byte < (hi + 7) / 8) {
+                const uint32_t low = byte == lo / 8 ? lo % 8 : 0;
+                const uint32_t high = byte == (hi - 1) / 8 ? (hi - 1) % 8 + 1 : 8;
+                const uint32_t allowed = ((1u << high) - 1) & ~((1u << low) - 1);
+                visible |= (bits[byte] & allowed) != 0;
+              }
+            }
+            if (__syncthreads_or(visible)) break;
+            ++candidate;
+            ++skipped_tiles;
+          }
+        }
+        return candidate;
+      };
+
+      const uint32_t first_iter = kv_tile_idx == 0 ? 0 : next_visible_tile(0, ceil_div(chunk_size, CTA_TILE_KV));
       const IdType last_indptr = paged_kv.indptr[paged_kv.batch_size];
 
       uint32_t packed_page_iter_base =
-          paged_kv.indptr[request_idx] * paged_kv.page_size + chunk_start;
+          paged_kv.indptr[request_idx] * paged_kv.page_size + chunk_start + first_iter * CTA_TILE_KV;
       if constexpr (KTraits::USE_KV_SHARED_SMEM) {
         page_produce_kv_on_the_fly<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data,
                                                    paged_kv, packed_page_iter_base, last_indptr,
-                                                   kv_head_idx, 0, chunk_size, warp_idx, lane_idx);
+                                                   kv_head_idx, first_iter * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
       } else {
 #pragma unroll
         for (uint32_t i = 0;
@@ -2904,22 +2940,22 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
               (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor,
               last_indptr);
         }
-        page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data, 0,
+        page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data, first_iter * CTA_TILE_KV,
                                         thr_local_kv_offset, chunk_size, warp_idx, lane_idx);
       }
       page_produce_kv_sf<false, KTraits>(
           &smem_storage, maybe_k_cache_sf, packed_page_iter_base,
           last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx, k_sf_stride_page, k_sf_stride_h,
-          k_sf_stride_n, paged_kv.page_size, paged_kv.indices, 0, chunk_size, warp_idx, lane_idx);
+          k_sf_stride_n, paged_kv.page_size, paged_kv.indices, first_iter * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
       cp_async::commit_group();
 
       if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
-        page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data, 0,
+        page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data, first_iter * CTA_TILE_KV,
                                        thr_local_kv_offset, chunk_size, warp_idx, lane_idx);
         page_produce_kv_sf<true, KTraits>(&smem_storage, maybe_v_cache_sf, packed_page_iter_base,
                                           last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx,
                                           v_sf_stride_page, v_sf_stride_h, v_sf_stride_n,
-                                          paged_kv.page_size, paged_kv.indices, 0, chunk_size,
+                                          paged_kv.page_size, paged_kv.indices, first_iter * CTA_TILE_KV, chunk_size,
                                           warp_idx, lane_idx);
         cp_async::commit_group();
       }
@@ -2979,18 +3015,12 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           CTA_TILE_KV;
 
 #pragma unroll 1
-      for (uint32_t iter = 0; iter < num_iterations;
-           iter = (MASK_MODE == MaskMode::kMultiItemScoring)
-                      ? ((iter + 1 == num_iterations_prefix) ? num_iterations_mask : (iter + 1))
-                      : (iter + 1)) {
-        const uint32_t prefetch_skip_step =
-            (MASK_MODE == MaskMode::kMultiItemScoring)
-                ? ((iter + 1 == num_iterations_prefix)
-                       ? (num_iterations_mask - num_iterations_prefix)
-                       : 0)
-                : 0;
+      for (uint32_t iter = first_iter, next_iter = 0; iter < num_iterations; iter = next_iter) {
+        next_iter = (MASK_MODE == MaskMode::kMultiItemScoring)
+            ? ((iter + 1 == num_iterations_prefix) ? num_iterations_mask : iter + 1)
+            : next_visible_tile(iter + 1, num_iterations);
         const uint32_t next_packed_page_iter_base =
-            packed_page_iter_base + (1 + prefetch_skip_step) * CTA_TILE_KV;
+            paged_kv.indptr[request_idx] * paged_kv.page_size + chunk_start + next_iter * CTA_TILE_KV;
         if constexpr (!KTraits::USE_KV_SHARED_SMEM) {
           packed_page_iter_base = next_packed_page_iter_base;
 #pragma unroll
@@ -3109,13 +3139,13 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           cp_async::wait_group<0>();
         } else {
           page_produce_kv<false, KTraits>(&smem_storage, &k_smem_offset_w, paged_kv.k_data,
-                                          (iter + 1) * CTA_TILE_KV, thr_local_kv_offset, chunk_size,
+                                          next_iter * CTA_TILE_KV, thr_local_kv_offset, chunk_size,
                                           warp_idx, lane_idx);
           page_produce_kv_sf<false, KTraits>(
               &smem_storage, maybe_k_cache_sf, packed_page_iter_base,
               last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx, k_sf_stride_page,
               k_sf_stride_h, k_sf_stride_n, paged_kv.page_size, paged_kv.indices,
-              (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
+              next_iter * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
           cp_async::commit_group();
           cp_async::wait_group<1>();
         }
@@ -3148,25 +3178,32 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
         if constexpr (KTraits::USE_KV_SHARED_SMEM) {
           page_produce_kv_on_the_fly<false, KTraits>(
               &smem_storage, &k_smem_offset_w, paged_kv.k_data, paged_kv,
-              next_packed_page_iter_base, last_indptr, kv_head_idx, (iter + 1) * CTA_TILE_KV,
+              next_packed_page_iter_base, last_indptr, kv_head_idx, next_iter * CTA_TILE_KV,
               chunk_size, warp_idx, lane_idx);
           cp_async::commit_group();
           packed_page_iter_base = next_packed_page_iter_base;
         } else {
           page_produce_kv<true, KTraits>(&smem_storage, &v_smem_offset_w, paged_kv.v_data,
-                                         (iter + 1) * CTA_TILE_KV, thr_local_kv_offset, chunk_size,
+                                         next_iter * CTA_TILE_KV, thr_local_kv_offset, chunk_size,
                                          warp_idx, lane_idx);
           page_produce_kv_sf<true, KTraits>(
               &smem_storage, maybe_v_cache_sf, packed_page_iter_base,
               last_indptr * (uint32_t)paged_kv.page_size, kv_head_idx, v_sf_stride_page,
               v_sf_stride_h, v_sf_stride_n, paged_kv.page_size, paged_kv.indices,
-              (iter + 1) * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
+              next_iter * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
           cp_async::commit_group();
         }
       }
       cp_async::wait_group<0>();
       block.sync();
 
+      if constexpr (MASK_MODE == MaskMode::kCustom && CTA_TILE_KV == 64) {
+        if (params.trace_mask_tiles && kv_head_idx == 0 && qo_tile_idx == 0 &&
+            d_tile == 0 && warp_idx == 0 && lane_idx == 0) {
+          printf("MASK64 rows=%u kv=%u chunk=%u total=%u skipped=%u\n",
+                 qo_len, kv_len, kv_tile_idx, num_iterations, skipped_tiles);
+        }
+      }
       finalize_m<KTraits>(variant, m);
 
       const uint32_t num_kv_chunks =

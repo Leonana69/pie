@@ -451,6 +451,17 @@ pub fn plan_prefill(
         page_size: shape.page_size,
         enable_cuda_graph,
         window_left: window.map(|w| w - 1),
+        // Keep custom-mask tiles on absolute 64-token boundaries so a split does
+        // not mix a wholly hidden block with a neighboring visible block.
+        kv_chunk_align_pages: if mask_indptr.is_some()
+            && window.is_none()
+            && shape.page_size != 0
+            && 64 % shape.page_size == 0
+        {
+            64 / shape.page_size
+        } else {
+            1
+        },
         ctas_per_sm: toggles.prefill_ctas_per_sm,
     };
 

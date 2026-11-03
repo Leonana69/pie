@@ -117,6 +117,7 @@ pub struct PrefillPagedParams {
     pub maybe_token_pos_in_items_ptr: DevicePtr,
     pub token_pos_in_items_len: u32,
     pub maybe_max_item_len_ptr: DevicePtr,
+    pub trace_mask_tiles: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -440,6 +441,9 @@ pub fn make_prefill_params(
     p.kv_chunk_size_ptr = resolve(int_buf, info.kv_chunk_size_ptr_offset);
     p.padded_batch_size = info.padded_batch_size as u32;
     p.partition_kv = info.split_kv;
+    static TRACE_MASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    p.trace_mask_tiles = *TRACE_MASK
+        .get_or_init(|| std::env::var_os("PIE_MASK_TILE_AUDIT").is_some_and(|s| s == "1"));
 
     p.max_total_num_rows = info.total_num_rows as u32;
     p.total_num_rows = match info.total_num_rows_offset {

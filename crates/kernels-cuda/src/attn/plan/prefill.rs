@@ -19,6 +19,8 @@ pub struct Request<'a> {
     pub enable_cuda_graph: bool,
     pub window_left: Option<u32>,
     pub ctas_per_sm: u32,
+    /// Round split boundaries to this many pages before sizing partial-output buffers.
+    pub kv_chunk_align_pages: u32,
 }
 
 impl Request<'_> {
@@ -199,6 +201,8 @@ pub fn schedule(op: &'static str, req: &Request<'_>, device: &Device) -> Result<
         )
     };
 
+    let align = u64::from(req.kv_chunk_align_pages.max(1));
+    let kv_chunk_size_in_pages = kv_chunk_size_in_pages.div_ceil(align) * align;
     let mut request_indices = Vec::new();
     let mut qo_tile_indices = Vec::new();
     let mut kv_tile_indices = Vec::new();
@@ -484,6 +488,7 @@ mod tests {
                         enable_cuda_graph: graph,
                         window_left: None,
                         ctas_per_sm: 2,
+                        kv_chunk_align_pages: 1,
                     };
                     let sched = schedule("test", &req, &Device::L40S).unwrap();
                     let laid = layout("test", &req, &sched, usize::MAX, usize::MAX).unwrap();
