@@ -1117,6 +1117,9 @@ fn planes(
     if w.dtype.fp8_blocks().is_some() {
         return fp8_block_planes(src, w, vec![from]);
     }
+    if w.dtype == Dtype::E4m3tile128 {
+        return fp8_factor_planes(src, w, vec![from]);
+    }
     if stored_raw(src, &from)? {
         if placed_road_covers(w) {
             return placed_from_encode(w, |canon| Ok(vec![copy(src, canon, from)?]));
@@ -1168,6 +1171,9 @@ fn planes_fused(
     }
     if w.dtype.fp8_blocks().is_some() {
         return fp8_block_planes(src, w, parts);
+    }
+    if w.dtype == Dtype::E4m3tile128 {
+        return fp8_factor_planes(src, w, parts);
     }
     if parts.iter().try_fold(true, |all, part| {
         Ok::<bool, Error>(all && stored_raw(src, part)?)
@@ -1825,6 +1831,59 @@ fn mx_planes(
         )
         .scaling(pairing),
     ])
+}
+
+/// Qwen's block-FP8 projections: copy the raw e4m3 codes and widen only
+/// their BF16/F32 block factors to F32. The declared weight already expands
+/// into these two raw planes; it is not a packed scalar quantization.
+fn fp8_factor_planes(
+    src: &ztensor::Source,
+    w: &Weight,
+    parts: Vec<String>,
+) -> Result<Vec<TensorContract>, Error> {
+    let refuse = |detail: String| Error::Illegible { name: w.name.clone(), detail };
+    let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
+    if axis != 0 || w.shape.len() != 2 {
+        return Err(refuse("block-FP8 projections join whole matrix rows".into()));
+    }
+    let shape = |name: &str| -> Vec<i64> {
+        src.get(name).map(|t| t.shape().iter().map(|&n| n as i64).collect()).unwrap_or_default()
+    };
+    let mut reads = Vec::new();
+    let mut codes = Vec::new();
+    let mut scales = Vec::new();
+    let mut legs = Vec::new();
+    for part in &parts {
+        let held = shape(part);
+        let [rows, cols] = held[..] else {
+            return Err(refuse(format!("`{part}` is not a matrix")));
+        };
+        if stored_encoding(src, part)? != encoding(Dtype::E4m3) || rows % 128 != 0 || cols % 128 != 0 {
+            return Err(refuse(format!("`{part}` must hold raw e4m3 codes in whole 128x128 blocks")));
+        }
+        let factor = format!("{part}_scale_inv");
+        let stored = stored_encoding(src, &factor)?;
+        if !matches!(stored, Encoding::Raw(DType::Bf16 | DType::F32)) || shape(&factor) != [rows / 128, cols / 128] {
+            return Err(refuse(format!("`{factor}` must hold one BF16/F32 factor per 128x128 block")));
+        }
+        codes.push(Expr::src(part.clone()));
+        if stored == encoding(Dtype::Bf16) {
+            let name = format!("{}.factor_read.{}", w.name, scales.len());
+            let expr = ladder(&factor, Expr::src(factor.clone()), &stored, &encoding(Dtype::F32))?;
+            reads.push(TensorContract::new(name.clone(), expr, vec![rows / 128, cols / 128], encoding(Dtype::F32)).internal());
+            scales.push(Expr::out(name));
+        } else {
+            scales.push(Expr::src(factor));
+        }
+        legs.push(held);
+    }
+    holds_the_declared_rectangle(w, axis, &legs)?;
+    let [n, k] = extents(w)[..] else { unreachable!() };
+    reads.extend([
+        TensorContract::new(w.name.clone(), joined(axis, codes), vec![n, k], encoding(Dtype::E4m3)),
+        TensorContract::new(crate::scales_name(&w.name), joined(axis, scales), vec![n / 128, k / 128], encoding(Dtype::F32)),
+    ]);
+    Ok(reads)
 }
 
 /// An fp8b128 weight as DeepSeek releases it: raw e4m3 `{stem}.weight` beside
@@ -2810,6 +2869,36 @@ mod tests {
 
     const ROWS: u64 = 32;
     const K: u64 = 128;
+
+    #[test]
+    fn qwen_fp8_codes_and_factors_land_without_expanding_weights() {
+        use checkpoint::executor::{Execution, sink::MemorySink};
+        use checkpoint::plan::{StorageTarget, compile_streaming};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).unwrap();
+        writer.add("gate.weight", vec![128, 256], ztensor::Leaf::E4M3, &vec![0x38; 128 * 256]).unwrap();
+        writer.add("gate.weight_scale_inv", vec![1, 2], ztensor::Leaf::BF16, &[0x00, 0x3f, 0x80, 0x3e]).unwrap();
+        writer.add("up.weight", vec![128, 256], ztensor::Leaf::E4M3, &vec![0x40; 128 * 256]).unwrap();
+        let factors: Vec<u8> = [0.125f32, 0.0625].into_iter().flat_map(f32::to_le_bytes).collect();
+        writer.add("up.weight_scale_inv", vec![1, 2], ztensor::Leaf::F32, &factors).unwrap();
+        writer.finish().unwrap();
+        let src = ztensor::Source::open(&path).unwrap();
+        let w = Weight::sym("gate_up", [256, 256], Dtype::E4m3tile128).packed([128, 128]);
+        let reads = planes_fused(&src, &w, ["gate.weight", "up.weight"].map(String::from)).unwrap();
+        assert_eq!(reads.iter().find(|r| r.name == "gate_up").unwrap().encoding, encoding(Dtype::E4m3));
+        assert_eq!(reads.iter().find(|r| r.name == "gate_up.scales").unwrap().encoding, encoding(Dtype::F32));
+        let contract = ModelContract { alignment: ALIGNMENT, tensors: reads, groups: Vec::new() };
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).unwrap();
+        let plan = compile_streaming(&metadata, &contract, StorageTarget::default()).unwrap();
+        let mut sink = MemorySink::default();
+        Execution::new(&plan, dir.path()).sink(&mut sink).run().unwrap();
+        assert_eq!(sink.tensors["gate_up"], [vec![0x38; 128 * 256], vec![0x40; 128 * 256]].concat());
+        let expected: Vec<u8> = [0.5f32, 0.25, 0.125, 0.0625].into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(sink.tensors["gate_up.scales"], expected);
+        let wrong = Weight::sym("bad", [128, 512], Dtype::E4m3tile128);
+        assert!(planes(&src, &wrong, "gate.weight").is_err());
+    }
 
     fn raw_source(dir: &std::path::Path) -> ztensor::Source {
         let path = dir.join("dense.zt");

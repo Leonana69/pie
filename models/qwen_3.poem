@@ -123,6 +123,7 @@ DEPLOYMENTS = [
     deployment("qwen38-27b", weights = U4, kv = BF, drafter = "dspark"),
     deployment("qwen38-27b", weights = U4, kv = BF, drafter = "mtp"),
     deployment("qwen38-27b", weights = U4, kv = BF),
+    deployment("qwen38-27b", weights = F8, kv = BF),
     deployment("qwen38-27b", weights = BF, kv = BF),
     deployment("qwen35-a3b", weights = BF, kv = BF),
     deployment("qwen36-35b-a3b", weights = BF, kv = BF),
