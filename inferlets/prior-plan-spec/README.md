@@ -9,7 +9,7 @@ Build from the repository root:
 ```sh
 cargo +nightly-2026-10-18 build --manifest-path inferlets/prior-plan-spec/Cargo.toml --target wasm32-wasip3 --release
 pip install ./packages/python/client
-python inferlets/prior-plan-spec/run.py --wasm inferlets/prior-plan-spec/target/wasm32-wasip3/release/prior_plan_spec.wasm --output /tmp/prior-plan-spec-results --dataset /path/to/s1_rag --server ws://127.0.0.1:18091 --repeats 3 --concurrency 1 4 8
+python inferlets/prior-plan-spec/run.py --wasm inferlets/prior-plan-spec/target/wasm32-wasip3/release/prior_plan_spec.wasm --output /tmp/prior-plan-spec-results --dataset /path/to/s1_rag --server ws://127.0.0.1:18091 --repeats 3 --concurrency 1
 ```
 
 The server must already be running with the intended model. Install the pinned

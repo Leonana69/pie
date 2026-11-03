@@ -1,0 +1,9 @@
+1 selected {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 20.191312, "decode_tokens_per_second": 87.80995726898884}
+1 all_visible {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 33.593008, "decode_tokens_per_second": 78.90214662061943}
+2 selected {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 30.565852, "decode_tokens_per_second": 78.72421099620428}
+3 selected {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 30.571137, "decode_tokens_per_second": 78.7590268152897}
+4 selected {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 25.065056, "decode_tokens_per_second": 88.0845258695729}
+5 selected {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 30.983281, "decode_tokens_per_second": 78.81569971834098}
+6 selected {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 32.083742, "decode_tokens_per_second": 78.63290387479499}
+5 disabled {"text": "A1: 1746\nA2: 1627", "correct1": true, "correct2": true, "prefill_ms": 20.840575, "decode_tokens_per_second": 87.44261186390598}
+Mask causal-identity controls passed; inspect per-case accuracy separately.
