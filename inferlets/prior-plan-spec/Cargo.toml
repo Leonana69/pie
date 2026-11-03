@@ -1,0 +1,17 @@
+[package]
+name = "prior-plan-spec"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+plan-bench-common = { path = "../bench-common" }
+serde = { version = "1.0", features = ["derive"] }
+
+[profile.release]
+lto = true
+
+[workspace]
