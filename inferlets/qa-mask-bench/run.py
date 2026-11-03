@@ -11,7 +11,8 @@ async def invoke(client,name,payload,timeout):
         value=await asyncio.wait_for(process.result(),timeout)
         return json.loads(value) if isinstance(value,str) else value
     except BaseException:
-        await process.terminate()
+        try: await process.terminate()
+        except Exception: pass
         raise
 
 async def run(args):
@@ -64,7 +65,7 @@ if __name__=='__main__':
     ap.add_argument('--output',type=Path,required=True)
     ap.add_argument('--server',default='ws://127.0.0.1:18091')
     ap.add_argument('--repeats',type=int,default=3)
-    ap.add_argument('--concurrency',type=int,nargs='+',default=[1,4,8])
+    ap.add_argument('--concurrency',type=int,nargs='+',default=[1])
     ap.add_argument('--cases',type=int,nargs='+',default=[1,2,3,4,5,6])
     ap.add_argument('--max-tokens',type=int,default=64)
     ap.add_argument('--prefill-chunk-size',type=int,default=512)
