@@ -9,7 +9,7 @@ Build from the repository root:
 ```sh
 cargo +nightly-2026-10-18 build --manifest-path inferlets/qa-mask-bench/Cargo.toml --target wasm32-wasip3 --release
 pip install ./packages/python/client
-python inferlets/qa-mask-bench/run.py --wasm inferlets/qa-mask-bench/target/wasm32-wasip3/release/qa_mask_bench.wasm --output /tmp/qa-mask-bench-results --rounds-json inferlets/qa-mask-bench/rounds.json --server ws://127.0.0.1:18091 --repeats 3 --concurrency 1 4 8
+python inferlets/qa-mask-bench/run.py --wasm inferlets/qa-mask-bench/target/wasm32-wasip3/release/qa_mask_bench.wasm --output /tmp/qa-mask-bench-results --rounds-json inferlets/qa-mask-bench/rounds.json --server ws://127.0.0.1:18091 --repeats 3 --concurrency 1
 ```
 
 The server must already be running with the intended model. Install the pinned

@@ -92,9 +92,11 @@ async fn main(input:Input)->Result<Output> {
         if slot.span>slot.real {let zeros=vec![0u32;(slot.span-slot.real)as usize];plan_bench_common::feed(&root,&build,&zeros,at,None,bound).await?;at+=zeros.len()as u32;}
     }
     let register_ms=(inferlet::monotonic_now_ns()-registered)as f64/1e6;
+    let mut forks=Vec::new();
+    for _ in &round.asks {forks.push(root.fork(&build)?);}
     build.close();
     let mut results=Vec::new();
-    for(ask_idx,(used,tokens))in round.asks.iter().zip(&queries).enumerate(){
+    for((ask_idx,(used,tokens)),ws)in round.asks.iter().zip(&queries).enumerate().zip(forks){
         let selected:HashSet<usize>=used.iter().copied().collect();
         let keep=if input.mask_control=="all_visible" {Some(vec![true;base_len as usize])}else if masked && input.mask_control!="disabled" {
             let mut keep=vec![false;base_len as usize];keep[..sys_real as usize].fill(true);
@@ -103,7 +105,7 @@ async fn main(input:Input)->Result<Output> {
         }else{None};
         let info_tokens=if input.case==4 {used.iter().map(|&i|inferlet::chat::user(&format!("Document {}:\n{}",i+1,round.items[i].info)).len()as u32).sum()}else{used.iter().map(|&i|slots[i].real).sum()};
         let attended=keep.as_ref().map_or(base_len,|k|k.iter().filter(|v|**v).count()as u32)+tokens.len()as u32;
-        let pipe=Pipeline::new();let ws=root.fork(&pipe)?;
+        let pipe=Pipeline::new();
         let previous=input.previous_plans.get(ask_idx).map_or_else(Vec::new,|s|model::encode(s));
         let options=Options {max_tokens:max_out,ignore_eos:input.ignore_eos,prefill_chunk_size:input.prefill_chunk_size,previous,draft_len:input.draft_len,match_tokens:input.match_tokens,keep_prefix:keep,kv_bound:bound};
         let run=plan_bench_common::generate(&ws,&pipe,tokens,base_len,&options,input.speculate).await?;

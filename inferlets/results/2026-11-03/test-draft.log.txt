@@ -1,0 +1,11 @@
+
+running 6 tests
+test tests::follows_a_matching_prefix ... ok
+test tests::realigns_after_differences ... ok
+test tests::no_match_or_exhausted_reference ... ok
+test tests::rejection_stops_at_first_mismatch ... ok
+test tests::repeated_suffix_uses_longest_history ... ok
+test tests::respects_remaining_budget ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

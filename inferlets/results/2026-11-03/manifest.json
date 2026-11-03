@@ -1,0 +1,21 @@
+{
+  "upstream_commit": "e988e613552865437c505cd6ffe775b24806b19e",
+  "common_fp8_commit": "d09405385",
+  "checkpoint": "Qwen/Qwen3.8-27B-FP8",
+  "checkpoint_revision": "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a",
+  "gpu": "NVIDIA H200",
+  "kv_dtype": "BF16",
+  "activation_dtype": "BF16",
+  "weight_dtype": "block FP8 e4m3tile128a8",
+  "files": {
+    "/workspace/pie-bench-fp8-20261030/bin/pie": "8860e11ddc0a006e5f12db9cb146f882e702ec22db60825b469c97f859b9dcf5",
+    "/tmp/pie-feature-update-20261103/wasm-target/wasm32-wasip3/release/prior_plan_spec.wasm": "687a0f053ecfb56a94a8191e37778bd33eb3a8ee458b1bbab399a9cfc4c44677",
+    "/tmp/pie-feature-update-20261103/wasm-target/wasm32-wasip3/release/qa_mask_bench.wasm": "ce95ffa1909e05ac54f67b1ce2ea6f9181f14e7f856542636682f080ea637bc0",
+    "/workspace/pie-feature-bench-20261103/pie-config.toml": "f55957b618735a1baf3a1fee35f002fd1d9157fbbc7481359ef38101308804fe"
+  },
+  "mask_dataset": "Confirmed S1 robot plans: ten tasks and 27 catalog examples, original files.",
+  "prior_dataset": "All ten original S1 tasks; final waves at concurrency 4 and 8 are partial.",
+  "requested_concurrency": 1,
+  "confirmed_dataset": "/workspace/pie-runpod-setup/dataset/s1_rag",
+  "s1_mask_wasm_sha256": "4386691fdaa75bcc5aed915858b95e5bf2169898fb61442c9dd569f286c46b75"
+}

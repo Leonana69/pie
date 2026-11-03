@@ -181,11 +181,13 @@ async fn main(input: Input) -> Result<Output> {
         }
     }
     let build_ms = (inferlet::monotonic_now_ns() - started) as f64 / 1e6;
+    let mut forks=Vec::new();
+    for _ in 0..input.tasks.len()+1 {forks.push(root.fork(&build)?);}
     build.close();
     let mut results = Vec::new();
     let n = input.tasks.len();
     let order = std::iter::once((0, true)).chain((0..n).map(|i| ((i + input.repeat) % n, false)));
-    for (i, warmup) in order {
+    for ((i, warmup), ws) in order.zip(forks) {
         let task = &input.tasks[i];
         let tokens = &queries[i];
         let keep = if masked {
@@ -204,7 +206,6 @@ async fn main(input: Input) -> Result<Output> {
             .map_or(base as usize, |k| k.iter().filter(|v| **v).count())
             + tokens.len();
         let pipe = Pipeline::new();
-        let ws = root.fork(&pipe)?;
         let options = Options {
             max_tokens: input.max_tokens,
             ignore_eos: false,
