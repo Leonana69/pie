@@ -1,0 +1,19 @@
+{
+  "created_utc": "2026-11-05T03:28:30.582348+00:00",
+  "base_commit": "47b511e29a218631dc331a359e303c956924018f",
+  "model": "Qwen3.8-27B FP8",
+  "kv_dtype": "BF16",
+  "gpu": "NVIDIA H200, 143771 MiB",
+  "concurrency": 1,
+  "repetitions": 3,
+  "cache_construction_included": false,
+  "sha256": {
+    "/workspace/pie-compact-view-20261105/bin/pie": "899c7ca08c2b8a828d3ae2370f7c1473c06eec7c299679329f3bad2fc8019d59",
+    "/workspace/pie-compact-view-20261105/compact-view.patch": "99f1d4374f2a6e19a51659a77d486ee4e5b4371059bedc83e50470dd22ca99a0",
+    "/workspace/pie-compact-view-20261105/comparison.json": "58699de7d40e23a3de4687524256b2ee0d52189f921d23b3cf5fb309af2959dc",
+    "/workspace/pie-compact-view-20261105/REPORT.txt": "f351aab25d6eac985d55b93d46ec9b2511673dc521ddcc06ad56d68d14a23a83",
+    "/workspace/pie-compact-view-20261105/test-gpu-final.log": "30f4ba4db3c75b6baae5549448ca70a32cfb0a97696abf692305cfc991f5c2cf",
+    "/workspace/pie-mask90-20261105/bench.wasm": "26ab7c17bfa7326c250982c8b1814db0dffc6c06b0f10a54ca78d670e76474a6",
+    "/workspace/pie-feature-bench-20261103/pie-config.toml": "f55957b618735a1baf3a1fee35f002fd1d9157fbbc7481359ef38101308804fe"
+  }
+}

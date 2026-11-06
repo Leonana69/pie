@@ -1,0 +1,11 @@
+[package]
+name = "mask90-bench"
+version = "0.2.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+inferlet = { path = "../../../../../../crates/inferlet" }
+plan-bench-common = { path = "../bench-common" }
+serde = { version = "1", features = ["derive"] }
+[workspace]

@@ -1,0 +1,1066 @@
+{
+  "strict_turn_bark": {
+    "case": "strict_turn_bark",
+    "dynamic": {
+      "fields": {
+        "name": "strict_turn_bark",
+        "expected": "strict_motion_sequence",
+        "instruction": "Turn around and bark",
+        "current": {
+          "id": 0,
+          "desc": "Turn around 180 degrees",
+          "done": "A 180-degree turn completed in action history",
+          "status": "active"
+        },
+        "upcoming": [
+          {
+            "id": 1,
+            "desc": "Bark once at the surroundings",
+            "done": "bark() succeeded in action history",
+            "status": "pending"
+          }
+        ],
+        "observation": {
+          "time": "10:02:11",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "chair",
+              "bbox": [
+                0.2,
+                0.34,
+                0.25,
+                0.53
+              ],
+              "dist": 1.8
+            },
+            {
+              "name": "tv",
+              "bbox": [
+                0.54,
+                0.1,
+                0.11,
+                0.21
+              ],
+              "dist": 3.2
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nTurn around and bark\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Turn around 180 degrees\",\n  \"done\": \"A 180-degree turn completed in action history\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[\n  {\n    \"id\": 1,\n    \"desc\": \"Bark once at the surroundings\",\n    \"done\": \"bark() succeeded in action history\",\n    \"status\": \"pending\"\n  }\n]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:02:11\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.2,\n        0.34,\n        0.25,\n        0.53\n      ],\n      \"dist\": 1.8\n    },\n    {\n      \"name\": \"tv\",\n      \"bbox\": [\n        0.54,\n        0.1,\n        0.11,\n        0.21\n      ],\n      \"dist\": 3.2\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "waypoint_sequence": {
+    "case": "waypoint_sequence",
+    "dynamic": {
+      "fields": {
+        "name": "waypoint_sequence",
+        "expected": "nav_waypoint_sequence",
+        "instruction": "Go to waypoint 1, then waypoint 2, then waypoint 3",
+        "current": {
+          "id": 0,
+          "desc": "Navigate to waypoint 1",
+          "done": "Robot has reached waypoint 1",
+          "status": "active"
+        },
+        "upcoming": [
+          {
+            "id": 1,
+            "desc": "Navigate to waypoint 2",
+            "done": "Robot has reached waypoint 2",
+            "status": "pending"
+          },
+          {
+            "id": 2,
+            "desc": "Navigate to waypoint 3",
+            "done": "Robot has reached waypoint 3",
+            "status": "pending"
+          }
+        ],
+        "observation": {
+          "time": "10:05:40",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "chair",
+              "bbox": [
+                0.2,
+                0.34,
+                0.25,
+                0.53
+              ],
+              "dist": 1.8
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nGo to waypoint 1, then waypoint 2, then waypoint 3\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Navigate to waypoint 1\",\n  \"done\": \"Robot has reached waypoint 1\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[\n  {\n    \"id\": 1,\n    \"desc\": \"Navigate to waypoint 2\",\n    \"done\": \"Robot has reached waypoint 2\",\n    \"status\": \"pending\"\n  },\n  {\n    \"id\": 2,\n    \"desc\": \"Navigate to waypoint 3\",\n    \"done\": \"Robot has reached waypoint 3\",\n    \"status\": \"pending\"\n  }\n]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:05:40\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.2,\n        0.34,\n        0.25,\n        0.53\n      ],\n      \"dist\": 1.8\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "find_person_shake_hands": {
+    "case": "find_person_shake_hands",
+    "dynamic": {
+      "fields": {
+        "name": "find_person_shake_hands",
+        "expected": "approach_and_interact",
+        "instruction": "Find the person and shake hands",
+        "current": {
+          "id": 0,
+          "desc": "Search for and approach the person",
+          "done": "Robot is next to a visible person",
+          "status": "active"
+        },
+        "upcoming": [
+          {
+            "id": 1,
+            "desc": "Shake hands with the person",
+            "done": "shake_hand() succeeded in action history",
+            "status": "pending"
+          }
+        ],
+        "observation": {
+          "time": "10:09:03",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "person",
+              "bbox": [
+                0.52,
+                0.55,
+                0.3,
+                0.7
+              ],
+              "posture": "Standing",
+              "dist": 2.4
+            },
+            {
+              "name": "chair",
+              "bbox": [
+                0.2,
+                0.34,
+                0.25,
+                0.53
+              ],
+              "dist": 1.8
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nFind the person and shake hands\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Search for and approach the person\",\n  \"done\": \"Robot is next to a visible person\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[\n  {\n    \"id\": 1,\n    \"desc\": \"Shake hands with the person\",\n    \"done\": \"shake_hand() succeeded in action history\",\n    \"status\": \"pending\"\n  }\n]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:09:03\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"person\",\n      \"bbox\": [\n        0.52,\n        0.55,\n        0.3,\n        0.7\n      ],\n      \"posture\": \"Standing\",\n      \"dist\": 2.4\n    },\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.2,\n        0.34,\n        0.25,\n        0.53\n      ],\n      \"dist\": 1.8\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "weather_report": {
+    "case": "weather_report",
+    "dynamic": {
+      "fields": {
+        "name": "weather_report",
+        "expected": "web_search_report",
+        "instruction": "What's the weather in Boston today?",
+        "current": {
+          "id": 0,
+          "desc": "Search the web for today's weather in Boston and report it",
+          "done": "web_search returned and announced the weather",
+          "status": "active"
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:12:27",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "tv",
+              "bbox": [
+                0.54,
+                0.1,
+                0.11,
+                0.21
+              ],
+              "dist": 3.2
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nWhat's the weather in Boston today?\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Search the web for today's weather in Boston and report it\",\n  \"done\": \"web_search returned and announced the weather\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:12:27\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"tv\",\n      \"bbox\": [\n        0.54,\n        0.1,\n        0.11,\n        0.21\n      ],\n      \"dist\": 3.2\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "repeat_turn_left": {
+    "case": "repeat_turn_left",
+    "dynamic": {
+      "fields": {
+        "name": "repeat_turn_left",
+        "expected": "repeat_n_times",
+        "instruction": "Turn left by 90 degrees for 3 times",
+        "current": {
+          "id": 0,
+          "desc": "Turn left 90 degrees, 3 times total",
+          "done": "3 left turns of 90 degrees completed",
+          "status": "active",
+          "repeat": {
+            "n": 3,
+            "unit": "turn left 90 degrees once"
+          },
+          "repeat_state": {
+            "phase": "learning",
+            "completed_units": 0,
+            "target_count": 3,
+            "learned_actions": []
+          }
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:15:52",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "chair",
+              "bbox": [
+                0.2,
+                0.34,
+                0.25,
+                0.53
+              ],
+              "dist": 1.8
+            },
+            {
+              "name": "chair",
+              "bbox": [
+                0.73,
+                0.62,
+                0.2,
+                0.34
+              ],
+              "dist": 2.6
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        },
+        "progress": {
+          "action_counts": {},
+          "total_success": 0,
+          "total_failed": 0,
+          "total_stopped": 0,
+          "repeat": {
+            "phase": "learning",
+            "completed_units": 0,
+            "remaining_units": 3
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nTurn left by 90 degrees for 3 times\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Turn left 90 degrees, 3 times total\",\n  \"done\": \"3 left turns of 90 degrees completed\",\n  \"status\": \"active\",\n  \"repeat\": {\n    \"n\": 3,\n    \"unit\": \"turn left 90 degrees once\"\n  },\n  \"repeat_state\": {\n    \"phase\": \"learning\",\n    \"completed_units\": 0,\n    \"target_count\": 3,\n    \"learned_actions\": []\n  }\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0,\n  \"repeat\": {\n    \"phase\": \"learning\",\n    \"completed_units\": 0,\n    \"remaining_units\": 3\n  }\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:15:52\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.2,\n        0.34,\n        0.25,\n        0.53\n      ],\n      \"dist\": 1.8\n    },\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.73,\n        0.62,\n        0.2,\n        0.34\n      ],\n      \"dist\": 2.6\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "open_greet_calm": {
+    "case": "open_greet_calm",
+    "dynamic": {
+      "fields": {
+        "name": "open_greet_calm",
+        "expected": "open_greet",
+        "instruction": "Greet the person however you like",
+        "current": {
+          "id": 0,
+          "desc": "Greet the person in your own way",
+          "done": "Robot has finished greeting the person",
+          "status": "active",
+          "open": true
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:18:14",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "person",
+              "bbox": [
+                0.52,
+                0.55,
+                0.3,
+                0.7
+              ],
+              "posture": "Standing",
+              "dist": 1.4
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        },
+        "guidelines": "## BEHAVIORAL PROFILE\nThese describe how you behave. You MUST choose actions that reflect these tendencies; they override default behavior. When an instruction is open-ended or leaves the MANNER to you, express these tendencies through your CHOICE among the currently AVAILABLE robot skills. Do not override safety or task success requirements.\nYou prefer stillness and quiet company; you settle near people rather than fuss. You greet with a word, not a display.\n- Prefer one calm gesture over several animated ones."
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nGreet the person however you like\n\n\n\n\n\n## BEHAVIORAL PROFILE\nThese describe how you behave. You MUST choose actions that reflect these tendencies; they override default behavior. When an instruction is open-ended or leaves the MANNER to you, express these tendencies through your CHOICE among the currently AVAILABLE robot skills. Do not override safety or task success requirements.\nYou prefer stillness and quiet company; you settle near people rather than fuss. You greet with a word, not a display.\n- Prefer one calm gesture over several animated ones.\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Greet the person in your own way\",\n  \"done\": \"Robot has finished greeting the person\",\n  \"status\": \"active\",\n  \"open\": true\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:18:14\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"person\",\n      \"bbox\": [\n        0.52,\n        0.55,\n        0.3,\n        0.7\n      ],\n      \"posture\": \"Standing\",\n      \"dist\": 1.4\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "photo_of_chair": {
+    "case": "photo_of_chair",
+    "dynamic": {
+      "fields": {
+        "name": "photo_of_chair",
+        "expected": "photograph_object",
+        "instruction": "Take a picture of the chair",
+        "current": {
+          "id": 0,
+          "desc": "Take a picture of the chair",
+          "done": "Picture taken while facing the chair",
+          "status": "active"
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:21:36",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "chair",
+              "bbox": [
+                0.2,
+                0.34,
+                0.25,
+                0.53
+              ],
+              "dist": 1.8
+            },
+            {
+              "name": "tv",
+              "bbox": [
+                0.54,
+                0.1,
+                0.11,
+                0.21
+              ],
+              "dist": 3.2
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nTake a picture of the chair\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Take a picture of the chair\",\n  \"done\": \"Picture taken while facing the chair\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:21:36\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.2,\n        0.34,\n        0.25,\n        0.53\n      ],\n      \"dist\": 1.8\n    },\n    {\n      \"name\": \"tv\",\n      \"bbox\": [\n        0.54,\n        0.1,\n        0.11,\n        0.21\n      ],\n      \"dist\": 3.2\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "patrol_room": {
+    "case": "patrol_room",
+    "dynamic": {
+      "fields": {
+        "name": "patrol_room",
+        "expected": "patrol_waypoints",
+        "instruction": "Patrol the room",
+        "current": {
+          "id": 0,
+          "desc": "Patrol the room",
+          "done": "Robot has visited waypoints 0, 1 and 2",
+          "status": "active"
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:24:58",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "chair",
+              "bbox": [
+                0.2,
+                0.34,
+                0.25,
+                0.53
+              ],
+              "dist": 1.8
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nPatrol the room\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Patrol the room\",\n  \"done\": \"Robot has visited waypoints 0, 1 and 2\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:24:58\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.2,\n        0.34,\n        0.25,\n        0.53\n      ],\n      \"dist\": 1.8\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "memory_waypoints_visited": {
+    "case": "memory_waypoints_visited",
+    "dynamic": {
+      "fields": {
+        "name": "memory_waypoints_visited",
+        "expected": "memory_query_report",
+        "instruction": "Use query_memory to tell me how many distinct waypoints you have visited so far.",
+        "current": {
+          "id": 0,
+          "desc": "Query memory for the number of distinct waypoints visited, then tell the user",
+          "done": "Robot has spoken the count of distinct waypoints",
+          "status": "active"
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:28:20",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "tv",
+              "bbox": [
+                0.54,
+                0.1,
+                0.11,
+                0.21
+              ],
+              "dist": 3.2
+            }
+          ],
+          "navigation": {
+            "current_wp": 2,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        },
+        "history": [
+          {
+            "start": "10:26:01",
+            "end": "10:26:09",
+            "action": "goto_waypoint(1)",
+            "status": "success"
+          },
+          {
+            "start": "10:26:10",
+            "end": "10:26:18",
+            "action": "goto_waypoint(2)",
+            "status": "success"
+          }
+        ],
+        "progress": {
+          "action_counts": {
+            "goto_waypoint": 2
+          },
+          "total_success": 2,
+          "total_failed": 0,
+          "total_stopped": 0
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nUse query_memory to tell me how many distinct waypoints you have visited so far.\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Query memory for the number of distinct waypoints visited, then tell the user\",\n  \"done\": \"Robot has spoken the count of distinct waypoints\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {\n    \"goto_waypoint\": 2\n  },\n  \"total_success\": 2,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[\n  {\n    \"start\": \"10:26:01\",\n    \"end\": \"10:26:09\",\n    \"action\": \"goto_waypoint(1)\",\n    \"status\": \"success\"\n  },\n  {\n    \"start\": \"10:26:10\",\n    \"end\": \"10:26:18\",\n    \"action\": \"goto_waypoint(2)\",\n    \"status\": \"success\"\n  }\n]\n\n## OBSERVATION\n{\n  \"time\": \"10:28:20\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"tv\",\n      \"bbox\": [\n        0.54,\n        0.1,\n        0.11,\n        0.21\n      ],\n      \"dist\": 3.2\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 2,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  },
+  "follow_me": {
+    "case": "follow_me",
+    "dynamic": {
+      "fields": {
+        "name": "follow_me",
+        "expected": "follow_person",
+        "instruction": "Follow me",
+        "current": {
+          "id": 0,
+          "desc": "Follow the person",
+          "done": "Robot is following the person",
+          "status": "active"
+        },
+        "upcoming": [],
+        "observation": {
+          "time": "10:31:45",
+          "pose_2d": {
+            "x": 0.0,
+            "y": 0.0,
+            "yaw": 0.0
+          },
+          "posture": "READY",
+          "last_gesture": {
+            "euler": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "t": 0.0
+          },
+          "detections": [
+            {
+              "name": "chair",
+              "bbox": [
+                0.73,
+                0.62,
+                0.2,
+                0.34
+              ],
+              "dist": 2.6
+            }
+          ],
+          "navigation": {
+            "current_wp": 0,
+            "current_place": "room_0",
+            "current_place_label": "room",
+            "places": [
+              {
+                "id": "room_0",
+                "label": "room",
+                "kind": "room",
+                "objects": [
+                  "table",
+                  "chair"
+                ],
+                "summary": "A room with a table and chairs.",
+                "waypoints": [
+                  0,
+                  1,
+                  2
+                ]
+              },
+              {
+                "id": "kitchen_0",
+                "label": "kitchen",
+                "kind": "room",
+                "objects": [
+                  "fridge",
+                  "sink"
+                ],
+                "summary": "A small kitchen.",
+                "waypoints": [
+                  3,
+                  4
+                ]
+              },
+              {
+                "id": "corridor_0",
+                "label": "hallway",
+                "kind": "corridor",
+                "objects": [
+                  "door"
+                ],
+                "summary": "A hallway connecting rooms.",
+                "waypoints": [
+                  5
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "rendered": "# CURRENT CONTEXT\n## OVERALL TASK\nFollow me\n\n\n\n\n\n\n\n## CURRENT SUBTASK\n{\n  \"id\": 0,\n  \"desc\": \"Follow the person\",\n  \"done\": \"Robot is following the person\",\n  \"status\": \"active\"\n}\n\n## UPCOMING SUBTASKS\n[]\n\n## GLOBAL EVENTS (handled automatically \u2014 do NOT branch on these)\nNone\n\n## ACTIVE INTERRUPT\nNone\n\n## EXISTING STEP QUEUE\n[]\n\n## IN-FLIGHT ACTION (running now \u2014 already dispatched, do NOT re-queue)\nNone\n\n## SUBTASK PROGRESS (programmatic \u2014 always accurate)\n{\n  \"action_counts\": {},\n  \"total_success\": 0,\n  \"total_failed\": 0,\n  \"total_stopped\": 0\n}\n\n## RECENT ACTIONS (last few for context)\n[]\n\n## OBSERVATION\n{\n  \"time\": \"10:31:45\",\n  \"pose_2d\": {\n    \"x\": 0.0,\n    \"y\": 0.0,\n    \"yaw\": 0.0\n  },\n  \"posture\": \"READY\",\n  \"last_gesture\": {\n    \"euler\": [\n      0.0,\n      0.0,\n      0.0\n    ],\n    \"t\": 0.0\n  },\n  \"detections\": [\n    {\n      \"name\": \"chair\",\n      \"bbox\": [\n        0.73,\n        0.62,\n        0.2,\n        0.34\n      ],\n      \"dist\": 2.6\n    }\n  ],\n  \"navigation\": {\n    \"current_wp\": 0,\n    \"current_place\": \"room_0\",\n    \"current_place_label\": \"room\",\n    \"places\": [\n      {\n        \"id\": \"room_0\",\n        \"label\": \"room\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"table\",\n          \"chair\"\n        ],\n        \"summary\": \"A room with a table and chairs.\",\n        \"waypoints\": [\n          0,\n          1,\n          2\n        ]\n      },\n      {\n        \"id\": \"kitchen_0\",\n        \"label\": \"kitchen\",\n        \"kind\": \"room\",\n        \"objects\": [\n          \"fridge\",\n          \"sink\"\n        ],\n        \"summary\": \"A small kitchen.\",\n        \"waypoints\": [\n          3,\n          4\n        ]\n      },\n      {\n        \"id\": \"corridor_0\",\n        \"label\": \"hallway\",\n        \"kind\": \"corridor\",\n        \"objects\": [\n          \"door\"\n        ],\n        \"summary\": \"A hallway connecting rooms.\",\n        \"waypoints\": [\n          5\n        ]\n      }\n    ]\n  }\n}\n\n## OUTPUT\n"
+    }
+  }
+}

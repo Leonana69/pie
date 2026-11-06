@@ -1,0 +1,8 @@
+[package]
+name = "plan-bench-common"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+inferlet = { path = "../../../../../../crates/inferlet" }
+serde = { version = "1.0", features = ["derive"] }

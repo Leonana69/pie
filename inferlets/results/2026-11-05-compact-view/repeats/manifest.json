@@ -1,0 +1,28 @@
+{
+  "date": "2026-11-05T06:04:39.669551+00:00",
+  "rounds": 2,
+  "orders": [
+    [
+      "control",
+      "compact"
+    ],
+    [
+      "compact",
+      "control"
+    ]
+  ],
+  "within_run_repeats": 3,
+  "concurrency": 1,
+  "cache_build_included": false,
+  "binary_sha256": "899c7ca08c2b8a828d3ae2370f7c1473c06eec7c299679329f3bad2fc8019d59",
+  "s1_modes": [
+    "neither",
+    "mask_only"
+  ],
+  "result_hashes": {
+    "comparison.json": "171680b9ec77a2e17c674cc47eeb1e88baf0f8072f920973a836e2cfa961f5e7",
+    "REPORT.txt": "f89b7b7cd23ce900012ebe44bf91022ecb96daf418aabc4c29a393e177fc6b3e",
+    "repeat.py": "9f59f7fdab84a528781b0d4d9888aff7acaffc478cc86218c5158324166b09be",
+    "analyze.py": "bebe95123e5e01a33f5dd7250ee8a47c629551c963ffc2e7a57a7eea2ac2a214"
+  }
+}

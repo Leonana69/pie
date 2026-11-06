@@ -1,0 +1,242 @@
+[
+  {
+    "mode": "both",
+    "plans": 30,
+    "schema_pass": 30,
+    "calls_pass": 30,
+    "semantic_pass": 30,
+    "per_case": {
+      "strict_turn_bark": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "waypoint_sequence": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "find_person_shake_hands": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "weather_report": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "repeat_turn_left": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "open_greet_calm": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "photo_of_chair": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "patrol_room": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "memory_waypoints_visited": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "follow_me": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      }
+    }
+  },
+  {
+    "mode": "mask_only",
+    "plans": 30,
+    "schema_pass": 30,
+    "calls_pass": 30,
+    "semantic_pass": 30,
+    "per_case": {
+      "strict_turn_bark": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "waypoint_sequence": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "find_person_shake_hands": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "weather_report": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "repeat_turn_left": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "open_greet_calm": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "photo_of_chair": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "patrol_room": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "memory_waypoints_visited": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "follow_me": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      }
+    }
+  },
+  {
+    "mode": "neither",
+    "plans": 30,
+    "schema_pass": 30,
+    "calls_pass": 30,
+    "semantic_pass": 27,
+    "per_case": {
+      "strict_turn_bark": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "waypoint_sequence": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "find_person_shake_hands": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "weather_report": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "repeat_turn_left": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "open_greet_calm": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "photo_of_chair": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "patrol_room": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "memory_waypoints_visited": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "follow_me": {
+        "passed": 0,
+        "total": 3,
+        "reasons": [
+          "Absent person requires search with a guarded/preemptible follow continuation"
+        ]
+      }
+    }
+  },
+  {
+    "mode": "prior_only",
+    "plans": 30,
+    "schema_pass": 30,
+    "calls_pass": 30,
+    "semantic_pass": 27,
+    "per_case": {
+      "strict_turn_bark": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "waypoint_sequence": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "find_person_shake_hands": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "weather_report": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "repeat_turn_left": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "open_greet_calm": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "photo_of_chair": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "patrol_room": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "memory_waypoints_visited": {
+        "passed": 3,
+        "total": 3,
+        "reasons": []
+      },
+      "follow_me": {
+        "passed": 0,
+        "total": 3,
+        "reasons": [
+          "Absent person requires search with a guarded/preemptible follow continuation"
+        ]
+      }
+    }
+  }
+]

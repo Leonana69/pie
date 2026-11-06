@@ -1,0 +1,88 @@
+Compact-view repeatability check — 2026-11-05
+
+Two additional independent baseline/compact comparisons on Qwen3.8-27B FP8,
+BF16 KV, one H200, concurrency 1. Each version has warmup followed by three
+measured repetitions. Original cache construction is excluded from timings.
+Round 1 order: control then compact. Round 2 order: compact then control.
+Same binary, model checkpoint, configuration and inputs as the previous test.
+Only PIE_COMPACT_VIEW changes (0 versus 1); PIE_COMPACT_MASK=0 for both.
+
+Conclusion: positive decode benefit repeated, but its magnitude is not constant.
+The isolated attention latency reduction is stable around 28%. Full-model decode
+benefit is small (0.62–1.00% raw), and S1 mask-only decode gains are 0.33–0.60%.
+Prefill improvement did not reproduce consistently. Two paired comparisons
+do not establish significance or a universal guarantee across workloads.
+
+ROUND 1
+Fixed-input 10K cache / 9K masked, 256 decode steps per repetition:
+  Decode steps/s: 86.6285 -> 87.4971
+  Raw gain: 1.003%
+  Normalized by same-run unmasked control: 1.030%
+  Control repetitions: [86.612245770213, 86.60706007478491, 86.66633579310349]
+  Compact repetitions: [87.51356702574995, 87.48599470543235, 87.49176063859628]
+  One-token query prefill ms: 15.1959 -> 17.3572
+  Unmasked control speed change: -0.027%
+S1 mask-only, 10 unique cases x 3 repetitions:
+  prefill_tok_s: 5360.6870 -> 5407.0727
+  decode_tok_s: 82.6721 -> 83.1678
+  request_tok_s: 67.5146 -> 67.9552
+  mean_prefill_ms: 146.7909 -> 145.5316
+  mean_total_ms: 734.6555 -> 729.8926
+  Decode gain: 0.600%
+  Prefill gain: 0.865%
+  Output-token-identical pairs: 30/30
+  Frozen rubric pass: 30/30 -> 30/30
+Isolated attention (rotating 16 KV pools; amortized metadata build included):
+  Masked latency us: 23.5019 -> 16.7889
+  Masked latency reduction: 28.563%
+  Compact path gap over its physically short 1K: 2.609%
+
+ROUND 2
+Fixed-input 10K cache / 9K masked, 256 decode steps per repetition:
+  Decode steps/s: 86.9257 -> 87.4679
+  Raw gain: 0.624%
+  Normalized by same-run unmasked control: 1.405%
+  Control repetitions: [86.94164948993723, 86.920171835462, 86.91528985188698]
+  Compact repetitions: [87.46819119714965, 87.49893357256781, 87.43654662782227]
+  One-token query prefill ms: 15.1068 -> 15.9293
+  Unmasked control speed change: -0.771%
+S1 mask-only, 10 unique cases x 3 repetitions:
+  prefill_tok_s: 5483.2351 -> 5450.9804
+  decode_tok_s: 82.8830 -> 83.1576
+  request_tok_s: 67.9565 -> 68.0578
+  mean_prefill_ms: 143.5102 -> 144.3594
+  mean_total_ms: 729.8786 -> 728.7920
+  Decode gain: 0.331%
+  Prefill gain: -0.588%
+  Output-token-identical pairs: 30/30
+  Frozen rubric pass: 30/30 -> 30/30
+Isolated attention (rotating 16 KV pools; amortized metadata build included):
+  Masked latency us: 23.3032 -> 16.7018
+  Masked latency reduction: 28.328%
+  Compact path gap over its physically short 1K: 2.048%
+
+Interpretation and limitations:
+The fixed-input compact result is particularly repeatable: six measurements
+range 87.437–87.514 steps/s. Baseline throughput shifted between rounds.
+Normalization divides the masked compact/control speed ratio by the unmasked
+compact/control speed ratio. It is a diagnostic correction, not a confidence
+interval or proof that all frequency/runtime effects cancel.
+The earlier raw +1.46% and S1 +1.00% decode gains were not reproduced at the
+same magnitude. Report a small repeatable benefit, not a fixed percentage.
+S1 prefill changes sign (+0.87%, -0.59%). Fixed-input one-token query latency
+is higher with compact in both new rounds; this is not 10K prefix rebuild time.
+All S1 output tokens match within each pair; rubric mask-only 30/30 in all runs.
+The neither mode also has 30/30 identical outputs per pair and 27/30 rubric
+passes. No prior-plan modes were rerun in this focused repeatability check.
+The numerical-equivalence limitations in the original report still apply.
+
+Reproduction and artifacts:
+Original implementation/report: /workspace/pie-compact-view-20261105/REPORT.txt
+Runner: repeat.py (contains original service PID; inspect before rerunning)
+Analysis: python3 analyze.py
+Raw results: round-{1,2}/{control,compact}/{mask90,json-only}
+Raw microbenchmark logs: round-{1,2}/micro-{control,compact}.log
+Full numerical comparison: comparison.json
+Run configuration and binary hash: manifest.json
+Original service restoration/health: restored-service.json
+No source changes or deployment were performed in this repeat test.

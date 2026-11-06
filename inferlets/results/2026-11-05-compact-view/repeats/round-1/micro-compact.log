@@ -1,0 +1,35 @@
+    Finished `release` profile [optimized] target(s) in 0.26s
+     Running tests/kernels_cuda/main.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-ee38464148fa8f48)
+
+running 1 test
+test attn::fa2_skip::compact_view_latency ... MICRO_PLAN label=all_visible_10k len=10001 padded=66 chunk=192 tile_q=16 split=true
+VIEW pages=626 chunks=40 chunk_tokens=256
+MICRO label=all_visible_10k rotating=false rep=0 us=21.711567
+MICRO label=all_visible_10k rotating=false rep=1 us=21.718317
+MICRO label=all_visible_10k rotating=false rep=2 us=21.718983
+MICRO label=all_visible_10k rotating=true rep=0 us=25.044701
+MICRO label=all_visible_10k rotating=true rep=1 us=25.041817
+MICRO label=all_visible_10k rotating=true rep=2 us=25.043785
+MICRO_OUTPUT label=all_visible_10k first=[-0.00089263916, -0.009521484, 0.0017471313, 0.006591797, 0.004852295, 0.009399414, -0.0048217773, 0.0029449463]
+MICRO_PLAN label=mask90_10k len=10001 padded=66 chunk=192 tile_q=16 split=true
+VIEW pages=64 chunks=8 chunk_tokens=128
+MICRO label=mask90_10k rotating=false rep=0 us=16.092234
+MICRO label=mask90_10k rotating=false rep=1 us=16.094217
+MICRO label=mask90_10k rotating=false rep=2 us=16.092649
+MICRO label=mask90_10k rotating=true rep=0 us=16.793167
+MICRO label=mask90_10k rotating=true rep=1 us=16.786800
+MICRO label=mask90_10k rotating=true rep=2 us=16.786850
+MICRO_OUTPUT label=mask90_10k first=[-0.001045227, -0.018676758, -0.018676758, 0.013427734, -0.018188477, 0.006072998, -0.02746582, -0.027954102]
+MICRO_PLAN label=compact_1k len=1001 padded=66 chunk=128 tile_q=16 split=true
+VIEW pages=63 chunks=8 chunk_tokens=128
+MICRO label=compact_1k rotating=false rep=0 us=15.784534
+MICRO label=compact_1k rotating=false rep=1 us=15.781667
+MICRO label=compact_1k rotating=false rep=2 us=15.781734
+MICRO label=compact_1k rotating=true rep=0 us=16.358334
+MICRO label=compact_1k rotating=true rep=1 us=16.366800
+MICRO label=compact_1k rotating=true rep=2 us=16.361134
+MICRO_OUTPUT label=compact_1k first=[-0.003189087, -0.01574707, -0.013671875, -0.01965332, 0.005493164, 0.014465332, -0.037597656, 0.020751953]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 145 filtered out; finished in 1.63s
+

@@ -1,0 +1,2 @@
+name, temperature.gpu, clocks.current.sm [MHz], clocks.current.memory [MHz], power.draw [W]
+NVIDIA H200, 51, 1980 MHz, 3201 MHz, 142.58 W

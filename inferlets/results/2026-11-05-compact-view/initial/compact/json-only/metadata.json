@@ -1,0 +1,48 @@
+{
+  "assistant_prefix": "{\"queue\":",
+  "output_validation": "json.loads of entire output, no prose stripped",
+  "trace_recording": false,
+  "concurrency": 1,
+  "repeats": 3,
+  "max_tokens": 1024,
+  "dataset_hashes": {
+    "01_strict_turn_bark.json": "37704c04b5cef62ce97beea2705ba54026e97dec6b6ddbb9d2b56553d570f5f2",
+    "02_waypoint_sequence.json": "1e5ec0b4619786e495bc2532b8b512e9b1dfd709a04cf3f1472d49481c4332aa",
+    "03_find_person_shake_hands.json": "35c306a01b9f1b0f8f6337b33b8a1f7f51083b09f87d73a74796b5d5ddcf162c",
+    "04_weather_report.json": "96cedba734424898031fa087e86a32a42b25a2930ecb1615a129829020730eb7",
+    "05_repeat_turn_left.json": "315fafdc6be19149b88ab3233a429d1f789b1f055c041304a073112becb32781",
+    "06_open_greet_calm.json": "1eef7a627b26e677448b59d0cc1b80963e7528d9a18f91e42bfd1187480cb161",
+    "07_photo_of_chair.json": "2df9f31d623abedd622eab70015c6744cf63e6fc1fecfc2a0ab7831128057c4f",
+    "08_patrol_room.json": "47737d9774679415237b7ab98a695480a7244e69943b2ff69bc549476a399c19",
+    "09_memory_waypoints_visited.json": "9bf6df41e749ef85a897498cc54f730e615f1f5bcc2502a4707d2b8276062bc5",
+    "10_follow_me.json": "ff8bb1caf88d0e1dd0bdeab9d95489fd1fef9c7d1be66f4ff3d61836df71e93c"
+  },
+  "wasm_sha256": "ff4f5e603f0962fbdf2e8620db688ff350019ef97a9e6d6bc9d7eddc7860af08",
+  "modes": {
+    "neither": {
+      "strategy": 1,
+      "shared_mask": false,
+      "speculate": false,
+      "draft_len": 8
+    },
+    "mask_only": {
+      "strategy": 5,
+      "shared_mask": true,
+      "speculate": false,
+      "draft_len": 8
+    },
+    "prior_only": {
+      "strategy": 1,
+      "shared_mask": false,
+      "speculate": true,
+      "draft_len": 8
+    },
+    "both": {
+      "strategy": 5,
+      "shared_mask": true,
+      "speculate": true,
+      "draft_len": 8
+    }
+  },
+  "prior_source": "/workspace/pie-feature-bench-20261103/prior-s1-draft8/inputs.json"
+}

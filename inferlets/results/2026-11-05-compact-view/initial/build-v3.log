@@ -1,0 +1,6 @@
+   Compiling kernels-cuda v0.6.0 (/tmp/pie-compact-view-20261105/crates/kernels-cuda)
+   Compiling engine-cuda v0.6.0 (/tmp/pie-compact-view-20261105/crates/engine-cuda)
+   Compiling runtime v0.6.0 (/tmp/pie-compact-view-20261105/crates/runtime)
+   Compiling worker v0.6.0 (/tmp/pie-compact-view-20261105/crates/worker)
+   Compiling pie v0.6.0 (/tmp/pie-compact-view-20261105)
+    Finished `release` profile [optimized] target(s) in 1m 49s

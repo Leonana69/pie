@@ -1,0 +1,8 @@
+{
+  "normalized_mask_gain_pct": 0.6637738221215939,
+  "new_attention_gap_to_short_pct": 2.687438219190552,
+  "attention_latency_reduction_pct": 29.241279034592893,
+  "estimated_16_layer_saving_ms": 0.1111003573333333,
+  "old_model_latency_gap_pct": 2.3608805485036077,
+  "new_model_latency_gap_pct": 1.6559272597763464
+}

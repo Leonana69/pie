@@ -1,0 +1,142 @@
+Compact visible-KV attention prototype — 2026-11-05
+
+Result
+Implemented and tested on Qwen3.8-27B FP8, BF16 KV, one H200, concurrency 1.
+The compact view substantially closes the attention-kernel gap, but yields a
+small full-model decode improvement. Cache construction is excluded throughout
+all headline timings. Three measured repetitions follow warmup.
+
+Implementation
+PIE_COMPACT_VIEW=1 enables a GPU prepass that compacts original physical KV page
+IDs and exact visibility bits. The attention kernel visits retained pages and
+reduces only live split chunks. No KV tensor copying, position renumbering,
+selected-prefix rebuilding, or recurrent-state replacement occurs. A partially
+visible 16-token page remains, with exact per-token masking. Metadata is rebuilt
+once per forward plan and shared across compatible full-attention operations;
+it is not yet cached across requests or decode steps. The prepass remains part
+of the timed work. The 10K/9K-hidden fixture retains 64 pages and uses 8 live
+chunks versus 53 old chunks; padded launch capacity remains 66 slots.
+
+Supported fast path: single request, single query row, 16-token pages, BF16 KV,
+head dimension 128/256, full-width attention, split-KV, CTA query tile 16, no
+sliding window, relative bias, or sinks. Other cases use the existing path.
+Source pointer identity guards prevent reusing a view for different explicit
+masks or KV geometry. Original final-page length is preserved to avoid touching
+unwritten tail values. Entirely hidden masks return zero output.
+
+Attention microbenchmark (microseconds per attention call)
+                           Control       Compact view
+All-visible 10K             27.5766          25.2341
+10K with 9K hidden          23.7465          16.8027
+Physically short 1K         18.6372          16.3630
+
+Masked attention latency decreases 29.24%. Its gap above the corresponding
+short-cache path drops from 5.1093 us to 0.4397 us; new masked latency is 2.69%
+above short. These tests use 24 query heads, 4 KV heads, dimension 256, and
+16 rotating KV pools. CUDA graphs contain 64 calls with metadata rebuilt once
+per 16 calls. Timed CUDA events include the amortized prepass, excluding
+allocation, JIT, warmup, and original cache construction. Each repetition has
+30 graph replays. These are isolated operator timings, not NSYS measurements.
+
+Controlled full-model decode (steps/s; one predicted token per forward step)
+                           Control       Compact view       Raw change
+Unmasked 10K                85.1082          85.7847             +0.79%
+All-visible mask 10K        85.9090          86.3740             +0.54%
+10K with 9K hidden          86.5947          87.8623             +1.46%
+Physically short 1K         88.6390          89.3173             +0.77%
+
+Normalizing the masked speed ratio by the unmasked speed ratio gives +0.664%.
+This normalization is a diagnostic, not a statistical confidence interval.
+Runs were sequential (candidate then a fresh control), not randomized paired
+interleaving; the unaffected controls shifted around 0.8%. Do not attribute
+the entire raw 1.46% improvement to the optimization.
+Masked vs short per-step latency gap shrinks from 2.36% to 1.66%.
+
+Separate one-token query prefill latency (milliseconds; construction excluded)
+                           Control       Compact view
+Unmasked 10K                15.1013          15.1652
+All-visible mask 10K        15.7478          15.5076
+10K with 9K hidden          15.6188          15.9149
+Physically short 1K         15.7754          15.5854
+This measures one query token after cache reuse, not throughput of rebuilding
+10K tokens. No convincing improvement in this query latency was measured.
+
+The fixed-input benchmark builds a 10,000-token S1-derived cache once, forks
+it for each measured request, times a one-token query and 256 subsequent
+single-row decode steps. Inputs repeat a fixed valid token; predictions are
+computed and drained but not fed back. Speculation and EOS stopping are off.
+The 9,000 hidden prompt tokens remain hidden while the decoded tail is visible.
+The physically short case uses the original 1K prefix snapshot: it also changes
+hybrid recurrent history, so it is a diagnostic, not an equivalent request.
+
+Why end-to-end gain is small
+Only 16 of this model's 64 layers use full attention; the other 48 use gated
+delta/recurrent processing. Saving 6.9438 us across 16 attention layers predicts
+about 0.1111 ms saved, against roughly 11.548 ms per control decode step (about
+1%). This is a rough transfer of microbenchmarks, not an additive model profile.
+Most model work is outside the optimized attention operation. The residual
+compact-vs-short kernel difference would save only about 0.007 ms across 16
+layers if entirely removed. The remaining full-model gap cannot all be assigned
+to this kernel; it includes other execution effects and the changed short-cache
+recurrent history. No layer-level full-model profiler attribution was done.
+
+S1 robot plan ablation (10 cases x 3 repeats; warm cache; actual generation)
+Mode        Prefill tok/s old -> new   Decode tok/s old -> new  Rubric old/new
+Neither       5665.1 -> 5664.3             82.19 -> 82.19          27/30,27/30
+Mask only     5377.9 -> 5473.3             82.65 -> 83.48          30/30,30/30
+Prior only    9084.3 -> 9149.9            236.04 -> 238.63          27/30,27/30
+Both          7968.0 -> 8352.1            231.69 -> 232.37          27/30,30/30
+
+Mask-only outputs are token-identical for all 30 requests; warm request latency
+improves 734.32 -> 725.97 ms (warm output throughput +1.15%). Neither and prior-
+only outputs are also identical. Both changes the follow_me plan in each repeat
+(27/30 identical outputs), adding a visible-person follow branch before search.
+It passes the existing frozen rubric, but has more output tokens (1434 -> 1488).
+Thus both's output throughput +2.87% is not equivalent to faster task completion:
+mean request latency increases 300.75 -> 303.36 ms and requests/s falls slightly.
+Prior-only is still faster than both. Multi-row speculative verification falls
+back to the existing path; this optimization primarily targets single-row decode.
+These are ten unique cases, repeated, not thirty independent tasks. All plans
+parse and pass the existing schema/call checks. There was no robot execution
+validation or broad model-quality evaluation.
+
+Correctness and numerical limitations
+Three GPU test cases passed. Coverage includes shuffled pages, contiguous and
+fragmented masks, all-visible/all-hidden cases, partial final pages, poisoned
+hidden pages and unwritten tails, head widths 128/256, and multi-row fallbacks.
+The new view tests compare with a CPU selected-key reference at lengths 10001
+and 10257. Largest absolute error is 0.0004560724, below tolerance 0.003.
+Additional graph tests mutate masks at the same device addresses to all-hidden
+and back, replay the captured prepass+attention, and verify both updated page
+counts and outputs. These pass: graph replay does not retain stale mask tables.
+
+This implementation is NOT bitwise equivalent. In the fixed-input model test,
+control vs compact argmax differs at 46/257 positions for mask90 and 1/257 for
+all-visible masks, consistently in each repeat. Unmasked and short cases are
+identical. Changed partition/reduction order is a plausible source of numerical
+differences and amplification through recurrent state, but a full-model logit
+comparison was not performed and the exact cause is not proven. Do not claim
+universal output equivalence from the passing operator tests or small S1 set.
+
+Artifacts and reproduction
+Worktree: /tmp/pie-compact-view-20261105
+Base: 47b511e29a218631dc331a359e303c956924018f
+Complete patch: compact-view.patch (includes inherited shared-mask changes)
+Binary: bin/pie (final v3 production source; final added graph checks are tests)
+Control and candidate use this SAME binary, PIE_COMPACT_VIEW=0 vs 1;
+PIE_COMPACT_MASK=0 for both. No fetch, push, PR, or original checkout edits.
+Config: /workspace/pie-feature-bench-20261103/pie-config.toml
+Checkpoint: /dev/shm/pie-feature-20261103/pie-fp8.zt
+Build: bash build-runtime.sh
+GPU tests: bash test-gpu.sh (test-gpu-final.log)
+Microbenchmark: bash micro.sh 0 / bash micro.sh 1 (micro-final-*.log)
+Suites: python3 suite.py control / python3 suite.py compact
+Suite output directories must not already exist. Scripts launch and stop test
+servers on the configured port; do not run while another service owns it.
+Analysis: python3 analyze.py -> comparison.json
+Raw results: control/{mask90,json-only}, compact/{mask90,json-only}
+Older control-v1 and compact-aborted-v2 are excluded from final comparisons.
+
+Original service was restored with launch-skip.sh. Health check HTTP 200 with
+model default is recorded in restored-service.json. Candidate is opt-in and
+has not been deployed as the normal service. Manifest records artifact hashes.

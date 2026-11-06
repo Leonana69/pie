@@ -1,0 +1,32 @@
+    Finished `release` profile [optimized] target(s) in 0.28s
+     Running tests/kernels_cuda/main.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-ee38464148fa8f48)
+
+running 1 test
+test attn::fa2_skip::compact_view_latency ... MICRO_PLAN label=all_visible_10k len=10001 padded=66 chunk=192 tile_q=16 split=true
+MICRO label=all_visible_10k rotating=false rep=0 us=24.100433
+MICRO label=all_visible_10k rotating=false rep=1 us=24.096851
+MICRO label=all_visible_10k rotating=false rep=2 us=24.098318
+MICRO label=all_visible_10k rotating=true rep=0 us=27.486851
+MICRO label=all_visible_10k rotating=true rep=1 us=27.487600
+MICRO label=all_visible_10k rotating=true rep=2 us=27.480383
+MICRO_OUTPUT label=all_visible_10k first=[-0.0008544922, -0.009521484, 0.0017623901, 0.006652832, 0.004852295, 0.009399414, -0.0048217773, 0.0029754639]
+MICRO_PLAN label=mask90_10k len=10001 padded=66 chunk=192 tile_q=16 split=true
+MICRO label=mask90_10k rotating=false rep=0 us=23.109650
+MICRO label=mask90_10k rotating=false rep=1 us=23.108250
+MICRO label=mask90_10k rotating=false rep=2 us=23.103117
+MICRO label=mask90_10k rotating=true rep=0 us=23.508450
+MICRO label=mask90_10k rotating=true rep=1 us=23.495417
+MICRO label=mask90_10k rotating=true rep=2 us=23.501783
+MICRO_OUTPUT label=mask90_10k first=[-0.0010604858, -0.018554688, -0.018676758, 0.0134887695, -0.018310547, 0.00592041, -0.02758789, -0.027954102]
+MICRO_PLAN label=compact_1k len=1001 padded=66 chunk=128 tile_q=16 split=true
+MICRO label=compact_1k rotating=false rep=0 us=18.344835
+MICRO label=compact_1k rotating=false rep=1 us=18.339266
+MICRO label=compact_1k rotating=false rep=2 us=18.340265
+MICRO label=compact_1k rotating=true rep=0 us=18.872002
+MICRO label=compact_1k rotating=true rep=1 us=18.864634
+MICRO label=compact_1k rotating=true rep=2 us=18.866385
+MICRO_OUTPUT label=compact_1k first=[-0.003189087, -0.01574707, -0.013671875, -0.01965332, 0.005493164, 0.014465332, -0.037597656, 0.020751953]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 145 filtered out; finished in 1.81s
+

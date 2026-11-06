@@ -1,0 +1,20 @@
+   Compiling kernels-cuda v0.6.0 (/tmp/pie-compact-view-20261105/crates/kernels-cuda)
+    Finished `release` profile [optimized] target(s) in 11.51s
+     Running tests/kernels_cuda/main.rs (/tmp/pie-feature-update-20261103/native-target/release/deps/kernels_cuda-ee38464148fa8f48)
+
+running 4 tests
+test attn::fa2_skip::compact_block_lookup_matches_selected_keys_and_skips_poison ... ok
+test attn::fa2_skip::compact_view_exact_pages_and_boundaries ... VIEW_REFERENCE len=10001 pattern=0 max_abs=0.0004560724
+VIEW_REFERENCE len=10001 pattern=1 max_abs=0.00022214651
+VIEW_REFERENCE len=10001 pattern=2 max_abs=0.00011776574
+VIEW_REFERENCE len=10001 pattern=3 max_abs=0
+VIEW_REFERENCE len=10257 pattern=0 max_abs=0.00029204786
+VIEW_REFERENCE len=10257 pattern=1 max_abs=0.0002300851
+VIEW_REFERENCE len=10257 pattern=2 max_abs=0.000095955096
+VIEW_REFERENCE len=10257 pattern=3 max_abs=0
+ok
+test attn::fa2_skip::compact_view_latency ... ignored
+test attn::fa2_skip::masked_split_chunks_match_selected_keys_before_qk ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 142 filtered out; finished in 3.51s
+

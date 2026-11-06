@@ -1,0 +1,391 @@
+{
+  "accuracy": [
+    {
+      "mode": "both",
+      "plans": 30,
+      "schema_pass": 30,
+      "calls_pass": 30,
+      "semantic_pass": 27,
+      "per_case": {
+        "strict_turn_bark": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "waypoint_sequence": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "find_person_shake_hands": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "weather_report": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "repeat_turn_left": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "open_greet_calm": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "photo_of_chair": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "patrol_room": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "memory_waypoints_visited": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "follow_me": {
+          "passed": 0,
+          "total": 3,
+          "reasons": [
+            "Absent person requires search with a guarded/preemptible follow continuation"
+          ]
+        }
+      }
+    },
+    {
+      "mode": "mask_only",
+      "plans": 30,
+      "schema_pass": 30,
+      "calls_pass": 30,
+      "semantic_pass": 30,
+      "per_case": {
+        "strict_turn_bark": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "waypoint_sequence": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "find_person_shake_hands": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "weather_report": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "repeat_turn_left": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "open_greet_calm": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "photo_of_chair": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "patrol_room": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "memory_waypoints_visited": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "follow_me": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        }
+      }
+    },
+    {
+      "mode": "neither",
+      "plans": 30,
+      "schema_pass": 30,
+      "calls_pass": 30,
+      "semantic_pass": 27,
+      "per_case": {
+        "strict_turn_bark": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "waypoint_sequence": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "find_person_shake_hands": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "weather_report": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "repeat_turn_left": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "open_greet_calm": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "photo_of_chair": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "patrol_room": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "memory_waypoints_visited": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "follow_me": {
+          "passed": 0,
+          "total": 3,
+          "reasons": [
+            "Absent person requires search with a guarded/preemptible follow continuation"
+          ]
+        }
+      }
+    },
+    {
+      "mode": "prior_only",
+      "plans": 30,
+      "schema_pass": 30,
+      "calls_pass": 30,
+      "semantic_pass": 27,
+      "per_case": {
+        "strict_turn_bark": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "waypoint_sequence": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "find_person_shake_hands": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "weather_report": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "repeat_turn_left": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "open_greet_calm": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "photo_of_chair": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "patrol_room": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "memory_waypoints_visited": {
+          "passed": 3,
+          "total": 3,
+          "reasons": []
+        },
+        "follow_me": {
+          "passed": 0,
+          "total": 3,
+          "reasons": [
+            "Absent person requires search with a guarded/preemptible follow continuation"
+          ]
+        }
+      }
+    }
+  ],
+  "pairs": [
+    {
+      "baseline": "neither",
+      "candidate": "mask_only",
+      "tokens_equal": 24,
+      "json_equal": 24
+    },
+    {
+      "baseline": "neither",
+      "candidate": "prior_only",
+      "tokens_equal": 30,
+      "json_equal": 30
+    },
+    {
+      "baseline": "mask_only",
+      "candidate": "both",
+      "tokens_equal": 27,
+      "json_equal": 27
+    },
+    {
+      "baseline": "prior_only",
+      "candidate": "both",
+      "tokens_equal": 27,
+      "json_equal": 27
+    }
+  ],
+  "per_repeat": {
+    "neither": [
+      {
+        "repeat": 0,
+        "including_build_tok_s": 56.172862911532384,
+        "mean_prefill_ms": 138.5536765,
+        "decode_tok_s": 82.11642551176766,
+        "mean_total_ms": 680.4671819,
+        "output_tokens": 455,
+        "verifier_steps": 455
+      },
+      {
+        "repeat": 1,
+        "including_build_tok_s": 56.152377136271284,
+        "mean_prefill_ms": 139.6691367,
+        "decode_tok_s": 82.31777613893547,
+        "mean_total_ms": 680.2571128,
+        "output_tokens": 455,
+        "verifier_steps": 455
+      },
+      {
+        "repeat": 2,
+        "including_build_tok_s": 56.109496927069806,
+        "mean_prefill_ms": 138.489189,
+        "decode_tok_s": 82.12605185759963,
+        "mean_total_ms": 680.3391743999999,
+        "output_tokens": 455,
+        "verifier_steps": 455
+      }
+    ],
+    "mask_only": [
+      {
+        "repeat": 0,
+        "including_build_tok_s": 57.35482580421495,
+        "mean_prefill_ms": 146.9846652,
+        "decode_tok_s": 82.6482453056135,
+        "mean_total_ms": 735.018928,
+        "output_tokens": 496,
+        "verifier_steps": 496
+      },
+      {
+        "repeat": 1,
+        "including_build_tok_s": 57.528953321539305,
+        "mean_prefill_ms": 144.91282719999998,
+        "decode_tok_s": 82.67238396803202,
+        "mean_total_ms": 732.7753958999999,
+        "output_tokens": 496,
+        "verifier_steps": 496
+      },
+      {
+        "repeat": 2,
+        "including_build_tok_s": 57.292312516085836,
+        "mean_prefill_ms": 147.064969,
+        "decode_tok_s": 82.63704658647892,
+        "mean_total_ms": 735.1789203999999,
+        "output_tokens": 496,
+        "verifier_steps": 496
+      }
+    ],
+    "prior_only": [
+      {
+        "repeat": 0,
+        "including_build_tok_s": 112.74850788352089,
+        "mean_prefill_ms": 86.49135570000001,
+        "decode_tok_s": 236.22597199391086,
+        "mean_total_ms": 274.8703033,
+        "output_tokens": 455,
+        "verifier_steps": 92
+      },
+      {
+        "repeat": 1,
+        "including_build_tok_s": 112.63308912088326,
+        "mean_prefill_ms": 86.35952499999999,
+        "decode_tok_s": 236.72419299862153,
+        "mean_total_ms": 274.3420013,
+        "output_tokens": 455,
+        "verifier_steps": 92
+      },
+      {
+        "repeat": 2,
+        "including_build_tok_s": 112.0556059774177,
+        "mean_prefill_ms": 87.0137569,
+        "decode_tok_s": 235.16805762054983,
+        "mean_total_ms": 276.2401359,
+        "output_tokens": 455,
+        "verifier_steps": 92
+      }
+    ],
+    "both": [
+      {
+        "repeat": 0,
+        "including_build_tok_s": 111.68637473414569,
+        "mean_prefill_ms": 97.1903686,
+        "decode_tok_s": 233.40149868987476,
+        "mean_total_ms": 297.7032199,
+        "output_tokens": 478,
+        "verifier_steps": 97
+      },
+      {
+        "repeat": 1,
+        "including_build_tok_s": 110.53062380146882,
+        "mean_prefill_ms": 99.9969672,
+        "decode_tok_s": 230.5519888377407,
+        "mean_total_ms": 302.9880593,
+        "output_tokens": 478,
+        "verifier_steps": 97
+      },
+      {
+        "repeat": 2,
+        "including_build_tok_s": 110.66041705834107,
+        "mean_prefill_ms": 99.0858045,
+        "decode_tok_s": 231.14800233228334,
+        "mean_total_ms": 301.55348549999997,
+        "output_tokens": 478,
+        "verifier_steps": 97
+      }
+    ]
+  },
+  "distinct_plans": 12
+}

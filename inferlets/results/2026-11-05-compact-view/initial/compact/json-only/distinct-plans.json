@@ -1,0 +1,763 @@
+[
+  {
+    "case": "strict_turn_bark",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "turn_left(180)",
+            "if": "always"
+          }
+        ],
+        "done": true
+      },
+      {
+        "br": [
+          {
+            "act": "bark()",
+            "if": "always"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "waypoint_sequence",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "goto_waypoint(1)",
+            "if": "always"
+          }
+        ],
+        "done": true
+      },
+      {
+        "br": [
+          {
+            "act": "goto_waypoint(2)",
+            "if": "always"
+          }
+        ],
+        "done": true
+      },
+      {
+        "br": [
+          {
+            "act": "goto_waypoint(3)",
+            "if": "always"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "find_person_shake_hands",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "goto_object('person')",
+            "if": "visible('person')"
+          }
+        ],
+        "done": true
+      },
+      {
+        "br": [
+          {
+            "act": "shake_hand()",
+            "if": "visible('person')"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "weather_report",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "web_search(\"current weather in Boston today\")",
+            "if": "always"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "repeat_turn_left",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "turn_left(90)",
+            "if": "always"
+          }
+        ],
+        "unit": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "open_greet_calm",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "speak('Hello.')",
+            "if": "always"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "neither",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "photo_of_chair",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "face_toward('chair')",
+            "if": "visible('chair')"
+          }
+        ]
+      },
+      {
+        "br": [
+          {
+            "act": "take_picture()",
+            "if": "visible('chair')"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "patrol_room",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "goto_waypoint(1)",
+            "if": "always"
+          }
+        ]
+      },
+      {
+        "br": [
+          {
+            "act": "goto_waypoint(2)",
+            "if": "always"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "memory_waypoints_visited",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "query_memory(\"How many distinct waypoints have I visited so far?\")",
+            "if": "always"
+          }
+        ]
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "neither",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "follow_me",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "search('person')",
+            "if": "always"
+          }
+        ],
+        "preempt": true
+      }
+    ],
+    "passed": false,
+    "failures": [
+      "Absent person requires search with a guarded/preemptible follow continuation"
+    ],
+    "occurrences": [
+      [
+        "neither",
+        0
+      ],
+      [
+        "prior_only",
+        0
+      ],
+      [
+        "prior_only",
+        1
+      ],
+      [
+        "neither",
+        1
+      ],
+      [
+        "prior_only",
+        2
+      ],
+      [
+        "neither",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "open_greet_calm",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "speak('Hello.')",
+            "if": "always"
+          }
+        ]
+      },
+      {
+        "br": [
+          {
+            "act": "sit_down()",
+            "if": "always"
+          }
+        ],
+        "done": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  },
+  {
+    "case": "follow_me",
+    "queue": [
+      {
+        "br": [
+          {
+            "act": "follow('person')",
+            "if": "visible('person')"
+          },
+          {
+            "act": "search('person')",
+            "if": "always"
+          }
+        ],
+        "preempt": true
+      }
+    ],
+    "passed": true,
+    "failures": [],
+    "occurrences": [
+      [
+        "mask_only",
+        0
+      ],
+      [
+        "both",
+        0
+      ],
+      [
+        "mask_only",
+        1
+      ],
+      [
+        "both",
+        1
+      ],
+      [
+        "both",
+        2
+      ],
+      [
+        "mask_only",
+        2
+      ]
+    ]
+  }
+]

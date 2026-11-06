@@ -1,0 +1,11 @@
+run-mask90.py: CLI --help passed
+run-s1.py: CLI --help passed
+initial: aggregate recomputation byte-identical
+repeats: aggregate recomputation byte-identical
+initial/compact/json-only: 120 outputs, rubric matches archived scores
+initial/control/json-only: 120 outputs, rubric matches archived scores
+repeats/round-1/compact/json-only: 60 outputs, rubric matches archived scores
+repeats/round-1/control/json-only: 60 outputs, rubric matches archived scores
+repeats/round-2/compact/json-only: 60 outputs, rubric matches archived scores
+repeats/round-2/control/json-only: 60 outputs, rubric matches archived scores
+Frozen payloads match measured initial inputs exactly
