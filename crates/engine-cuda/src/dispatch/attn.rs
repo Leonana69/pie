@@ -129,8 +129,8 @@ impl Run<'_> {
             }
             Attn::PlanPrefill {
                 kv_indptr,
-                kv_indices: _,
-                last_page_len: _,
+                kv_indices,
+                last_page_len,
                 kv_len: _,
                 q_heads: _,
                 kv_heads: _,
@@ -145,7 +145,7 @@ impl Run<'_> {
                     debug_assert_eq!(seat.live.rows, self.total_tokens());
                     match self.declared(*plan) {
                         StructKind::AttnPrefillPlan => {
-                            let built = plan::plan_prefill(
+                            let mut built = plan::plan_prefill(
                                 self.qo_indptr_host(),
                                 seat.kv_indptr,
                                 seat.kv_len,
@@ -185,6 +185,14 @@ impl Run<'_> {
                                 );
                             }
                             built.stage(self.ctx())?;
+                            if kernels_cuda::attn::compact_view::enabled() {
+                                if let Some(spans) = spans {
+                                    built.compact_view = kernels_cuda::attn::compact_view::build(
+                                        self.ctx(), &built, self.qo_indptr(),
+                                        self.tensor(*kv_indices), self.tensor(*kv_indptr),
+                                        self.tensor(*last_page_len), self.mask_bits(), spans)?;
+                                }
+                            }
                             StructSlot::Prefill(built)
                         }
                         other => panic!(

@@ -1429,7 +1429,9 @@ impl FrameShell for Shell {
         }
         super::btrace::mark("windows_of");
 
-        let staged = crate::mask::stage(&masks)?;
+        static COMPACT_MASK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            cfg!(feature = "cuda") && std::env::var("PIE_COMPACT_MASK").is_ok_and(|v| v == "1"));
+        let staged = if *COMPACT_MASK { crate::mask::stage_compact(&masks)? } else { crate::mask::stage(&masks)? };
         let mask_injects: Vec<crate::inputs::MaskInject> = match &staged {
             Some(staged) => pending_mask_injects
                 .iter()

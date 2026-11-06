@@ -582,6 +582,28 @@ pub(crate) fn lower_attn_mask_evaluated(
     if query_rows == 0 {
         return Err("attention-mask requires at least one query row".to_string());
     }
+    // A seeded [1, keys] mask is a shared visibility row for one lane.
+    // The engine's Extent mask intersects it with each row's causal bound.
+    // Explicit [query_rows, keys] masks retain their existing interpretation.
+    let shape = match &binding.source {
+        PortSource::Const { shape, .. } => *shape,
+        PortSource::Channel(c) => container.channels[*c as usize].shape,
+    };
+    if shape.dims().len() == 2 && shape.dims()[0] == 1 && query_rows > 1 {
+        if qo_indptr.len() != 2 {
+            return Err(
+                "shared attention-mask row currently requires exactly one lane".to_string(),
+            );
+        }
+        if dense.is_empty() || dense.len() != shape.dims()[1] as usize {
+            return Err("shared attention-mask row has an invalid key extent".to_string());
+        }
+        let mask = RunMask::from_slice(dense);
+        return Ok(FireAttnMask::Host {
+            masks: vec![::engine::Mask::new(mask.buffer, mask.total_size)],
+            mask_indptr: vec![0, 1],
+        });
+    }
     if dense.len() % query_rows != 0 {
         return Err(format!(
             "attention-mask has {} cells for {query_rows} query rows",
@@ -807,6 +829,51 @@ mod tests {
     use eta_ir::registry::Stage;
     use eta_ir::types::Shape;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn shared_mask_lowers_to_one_extent_without_duplicating_query_rows() {
+        let c = decode(1, &[(Port::AttnMask, Shape::matrix(1, 6), Dtype::Bool)]);
+        let keep = vec![true, false, false, true, true, true];
+        let values = [(
+            Port::AttnMask,
+            Ok(eta_compiler::eval::interp::Value::Bool(keep.clone())),
+        )];
+        let got = lower_attn_mask_evaluated(&c, &[0, 3], &values).unwrap();
+        let run = RunMask::from_slice(&keep);
+        assert_eq!(
+            got,
+            FireAttnMask::Host {
+                masks: vec![::engine::Mask::new(run.buffer, run.total_size)],
+                mask_indptr: vec![0, 1],
+            }
+        );
+        assert!(
+            lower_attn_mask_evaluated(&c, &[0, 1, 3], &values)
+                .unwrap_err()
+                .contains("exactly one lane")
+        );
+    }
+
+    #[test]
+    fn explicit_mask_rows_keep_the_existing_interpretation() {
+        let c = decode(1, &[(Port::AttnMask, Shape::matrix(3, 6), Dtype::Bool)]);
+        let rows = vec![
+            true, false, false, true, false, false, true, false, false, true, true, false, true,
+            false, false, true, true, true,
+        ];
+        let values = [(
+            Port::AttnMask,
+            Ok(eta_compiler::eval::interp::Value::Bool(rows)),
+        )];
+        let FireAttnMask::Host { masks, mask_indptr } =
+            lower_attn_mask_evaluated(&c, &[0, 3], &values).unwrap()
+        else {
+            panic!("host mask expected")
+        };
+        assert_eq!(masks.len(), 3);
+        assert_eq!(mask_indptr, vec![0, 3]);
+        assert_ne!(masks[0], masks[2]);
+    }
 
     fn chan(shape: Shape, dtype: Dtype) -> ChannelDecl {
         ChannelDecl {

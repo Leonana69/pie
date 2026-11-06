@@ -17,6 +17,7 @@ pub enum DecodeArm {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefillArm {
+    CompactView,
     CausalFullSoftcap,
     NoneFullSoftcap,
     CausalFull,
@@ -88,6 +89,7 @@ pub(crate) fn prefill_symbol(
         PrefillArm::CausalWindow => ("kCausal", "VariantWindow", "PrefillParams"),
         PrefillArm::CustomSoftcap => ("kCustom", "VariantCustomSoftcap", "PrefillParams"),
         PrefillArm::Custom => ("kCustom", "VariantCustom", "PrefillParams"),
+        PrefillArm::CompactView => ("kCustom", "VariantCompactView", "PrefillParams"),
         PrefillArm::CausalRelBiasFull => ("kCausal", "VariantRelBiasFull", "PrefillRelParams"),
         PrefillArm::CausalRelBiasWindow => ("kCausal", "VariantRelBiasWindow", "PrefillRelParams"),
     };

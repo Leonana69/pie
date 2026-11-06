@@ -35,6 +35,23 @@ struct DefaultAttention : AttentionVariantBase {
   static constexpr bool skips_decode_window = use_sliding_window && !use_custom_mask;
 
   uint8_t* custom_mask_ptr;
+  const uint32_t* visible_next = nullptr;
+  uint32_t shared_have = 0, visible_blocks = 0;
+  __device__ __forceinline__ bool HasCompactMask() const { return visible_next != nullptr; }
+  __device__ __forceinline__ uint32_t NextVisibleBlock(uint32_t block) const {
+    return block < visible_blocks ? visible_next[block] : visible_blocks;
+  }
+  // A warp's whole key span can bypass per-logit masking when every bit is
+  // visible and its last key precedes the earliest query's causal boundary.
+  template <uint32_t N>
+  __device__ __forceinline__ bool FullyVisible(uint32_t q, uint32_t k) const {
+    if constexpr (!use_custom_mask || use_sliding_window) return false;
+    if (!visible_next || (k % 8) != 0 || k + N > kv_len || k + N > shared_have + q + 1) return false;
+    bool full = true;
+#pragma unroll
+    for (uint32_t i = 0; i < N / 8; ++i) full &= custom_mask_ptr[k / 8 + i] == 255;
+    return full;
+  }
   uint32_t qo_len, kv_len;
   uint32_t window_left;
   float sm_scale_log2;
@@ -57,7 +74,17 @@ struct DefaultAttention : AttentionVariantBase {
     }
     if constexpr (use_custom_mask) {
       if constexpr (has_maybe_mask_indptr_v<Params>) {
-        custom_mask_ptr = params.maybe_custom_mask + params.maybe_mask_indptr[batch_idx];
+        const int32_t offset = params.maybe_mask_indptr[batch_idx];
+        if (offset < 0) {
+          const uint8_t* header = params.maybe_custom_mask + (-int64_t(offset) - 1);
+          shared_have = reinterpret_cast<const uint32_t*>(header)[0];
+          visible_blocks = reinterpret_cast<const uint32_t*>(header)[1];
+          custom_mask_ptr = const_cast<uint8_t*>(header + 8);
+          const uint32_t table_at = (8 + (kv_len + 7) / 8 + 3) & ~3u;
+          visible_next = reinterpret_cast<const uint32_t*>(header + table_at);
+        } else {
+          custom_mask_ptr = params.maybe_custom_mask + offset;
+        }
       } else {
         custom_mask_ptr = params.maybe_custom_mask;
       }
@@ -82,7 +109,8 @@ struct DefaultAttention : AttentionVariantBase {
       if (qo_idx >= qo_len || kv_idx >= kv_len) {
         mask = false;
       } else {
-        const uint64_t offset = static_cast<uint64_t>(qo_idx) * kv_len + kv_idx;
+        const uint64_t offset = visible_next ? kv_idx : static_cast<uint64_t>(qo_idx) * kv_len + kv_idx;
+        mask &= (!visible_next || kv_idx <= shared_have + qo_idx);
         mask &= ((custom_mask_ptr[offset / 8] >> (offset % 8)) & 1);
       }
     }

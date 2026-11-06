@@ -623,6 +623,8 @@ impl ForwardPass {
     }
 
     /// Per row, the rows it attends: kv slots if the lanes read kv, else its group's rows.
+    /// For one lane, a host-known `[1, keys]` mask shares visibility across query
+    /// rows; the engine still applies each row's normal causal bound.
     pub fn mask(&self, rows: &Channel) -> Result<(), String> {
         self.ensure_ports_available(&[Port::AttnMask])?;
         let wit = rows.wit();

@@ -145,6 +145,7 @@ impl DecodePlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefillPlan {
+    pub compact_view: Option<crate::attn::compact_view::View>,
     pub info: PrefillPlanInfo,
     pub int_upload: Vec<u8>,
     pub int_bytes: usize,
@@ -493,6 +494,7 @@ pub fn plan_prefill(
     }
 
     Ok(PrefillPlan {
+        compact_view: None,
         info: built.info,
         int_upload: built.int_upload,
         int_bytes: built.int_bytes,

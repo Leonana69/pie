@@ -1233,6 +1233,10 @@ __device__ __forceinline__ void logits_mask(
   constexpr uint32_t NUM_MMA_KV = KTraits::NUM_MMA_KV;
   using DTypeQKAccum = typename KTraits::DTypeQKAccum;
   constexpr MaskMode MASK_MODE = KTraits::MASK_MODE;
+  if constexpr (MASK_MODE == MaskMode::kCustom) {
+    if (kv_idx_base + NUM_MMA_KV * 16 <= chunk_end &&
+        variant.template FullyVisible<NUM_MMA_KV * 16>(qo_packed_idx_base / group_size, kv_idx_base)) return;
+  }
   uint32_t q[NUM_MMA_Q][2], r[NUM_MMA_Q][2];
 #pragma unroll
   for (uint32_t mma_q = 0; mma_q < NUM_MMA_Q; ++mma_q) {
@@ -2754,18 +2758,23 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
     // before loading Q/K/V: a false result skips both QK and PV. Keep chunk
     // zero on the ordinary path (attention variants may attach sinks there).
     // Partially visible chunks retain the existing element-wise mask.
-    if constexpr (MASK_MODE == MaskMode::kCustom) {
+    if constexpr (MASK_MODE == MaskMode::kCustom && !AttentionVariant::compact_view) {
       if (partition_kv && kv_tile_idx != 0 && chunk_size != 0) {
         const uint32_t q_begin = (qo_tile_idx * CTA_TILE_Q) / group_size;
         const uint32_t thread = warp_idx * WARP_SIZE + lane_idx;
         const uint64_t cells = uint64_t(qo_upper_bound - q_begin) * chunk_size;
-        const uint8_t* bits = params.maybe_custom_mask + params.maybe_mask_indptr[request_idx];
         bool visible = false;
-        for (uint64_t cell = thread; cell < cells && !visible; cell += KTraits::NUM_THREADS) {
-          const uint32_t row = q_begin + cell / chunk_size;
-          const uint32_t key = chunk_start + cell % chunk_size;
-          const uint64_t offset = uint64_t(row) * kv_len + key;
-          visible = ((bits[offset / 8] >> (offset % 8)) & 1) != 0;
+        if (variant.HasCompactMask()) {
+          const uint32_t key = variant.NextVisibleBlock(chunk_start / 64) * 64;
+          visible = key < min(chunk_end, kv_len - qo_len + qo_upper_bound);
+        } else {
+          const uint8_t* bits = params.maybe_custom_mask + params.maybe_mask_indptr[request_idx];
+          for (uint64_t cell = thread; cell < cells && !visible; cell += KTraits::NUM_THREADS) {
+            const uint32_t row = q_begin + cell / chunk_size;
+            const uint32_t key = chunk_start + cell % chunk_size;
+            const uint64_t offset = uint64_t(row) * kv_len + key;
+            visible = ((bits[offset / 8] >> (offset % 8)) & 1) != 0;
+          }
         }
         if (!__syncthreads_or(visible)) {
           // The split reducer still consumes this work item's partial. Publish
@@ -2886,6 +2895,20 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
 
       uint32_t skipped_tiles = 0;
       auto next_visible_tile = [&](uint32_t candidate, uint32_t end) {
+        if constexpr (AttentionVariant::compact_view) return candidate;
+        if constexpr (MASK_MODE == MaskMode::kCustom) {
+          if (variant.HasCompactMask()) {
+            if (candidate >= end) return end;
+            const uint32_t first_k = chunk_start + candidate * CTA_TILE_KV;
+            const uint32_t key = variant.NextVisibleBlock(first_k / 64) * 64;
+            const uint32_t bound = min(chunk_end, kv_len - qo_len + qo_upper_bound);
+            if (key >= bound) return end;
+            // A partially visible 64-key boundary block can precede first_k;
+            // retaining this tile is conservative and the logits mask is exact.
+            const uint32_t target = key > chunk_start ? (key - chunk_start) / CTA_TILE_KV : 0;
+            return max(candidate, min(target, end));
+          }
+        }
         if constexpr (MASK_MODE == MaskMode::kCustom && CTA_TILE_KV == 64) {
           const uint32_t first_q = (qo_tile_idx * CTA_TILE_Q) / group_size;
           const uint32_t thread = warp_idx * WARP_SIZE + lane_idx;

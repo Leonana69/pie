@@ -19,6 +19,7 @@ pub mod qkv_append;
 pub mod ragged;
 
 pub mod selected;
+pub mod compact_view;
 
 pub mod score;
 
@@ -362,6 +363,26 @@ fn fa2_prefill_with(
     if let Some((bits, indptr)) = &mask {
         params.maybe_custom_mask = bits.ptr;
         params.maybe_mask_indptr = indptr.ptr;
+    }
+    if compact_view::enabled() && mask.is_some() && rel.is_none() && sinks.is_none()
+        && window.is_none() && q.data.rows == 1 && kv::native_bf16(pool)
+        && (pool.live == [head_dim; 2] || pool.live == [0, 0])
+    {
+        let (bits, spans) = mask.unwrap();
+        let source = [q.indptr.ptr, pool.page_indices.ptr, pool.page_indptr.ptr,
+            pool.last_page_lens.ptr, bits.ptr, spans.ptr];
+        // Explicit per-op masks/pools may differ from the forward's global mask.
+        let view = match plan.compact_view.filter(|view| view.source == source) {
+            Some(view) => Some(view),
+            None => {
+                let (bits, spans) = mask.unwrap();
+                compact_view::build(ctx, plan, q.indptr, pool.page_indices,
+                    pool.page_indptr, pool.last_page_lens, bits, spans)?
+            }
+        };
+        if let Some(view) = view {
+            return compact_view::run(ctx, op, plan, params, split, view);
+        }
     }
     // A bf16 pool's live widths, read out of its wider heads where the
     // profile says (`kernel.sdpa.fa2_live`): the padding past them is zeros

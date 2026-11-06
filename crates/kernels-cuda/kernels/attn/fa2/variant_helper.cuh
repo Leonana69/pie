@@ -73,6 +73,10 @@ DEFINE_HAS_MEMBER(v_scale)
   }
 
 struct AttentionVariantBase {
+  static constexpr bool compact_view = false;
+  __device__ __forceinline__ bool HasCompactMask() const { return false; }
+  template <uint32_t N> __device__ __forceinline__ bool FullyVisible(uint32_t q, uint32_t k) const { return false; }
+  __device__ __forceinline__ uint32_t NextVisibleBlock(uint32_t block) const { return block; }
   constexpr static bool use_softmax = true;
   REGISTER_LOGITS_TRANSFORM(params, logits, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx,
                             { return logits; })

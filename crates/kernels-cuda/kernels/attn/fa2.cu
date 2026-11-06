@@ -33,6 +33,22 @@ using VariantFullSoftcap = ::pie::attn::fa2::DefaultAttention<false, false, true
 
 using VariantCustom = ::pie::attn::fa2::DefaultAttention<true, true, false, false>;
 
+// Single-row exact token mask over a compact list of visible pages.
+struct VariantCompactView : DefaultAttention<true, false, false, false> {
+  using Base = DefaultAttention<true, false, false, false>;
+  static constexpr bool compact_view = true;
+  template <typename P>
+  __device__ __host__ VariantCompactView(const P& p, uint32_t r, uint8_t* smem) : Base(p,r,smem) {}
+  template <uint32_t N>
+  __device__ __forceinline__ bool FullyVisible(uint32_t q, uint32_t k) const {
+    if (q >= qo_len || k % 8 || k + N > kv_len) return false;
+    bool full = true;
+#pragma unroll
+    for (uint32_t i=0;i<N/8;++i) full &= custom_mask_ptr[k/8+i] == 255;
+    return full;
+  }
+};
+
 using VariantCustomSoftcap = ::pie::attn::fa2::DefaultAttention<true, true, true, false>;
 
 using DecodeParams = ::pie::attn::fa2::BatchDecodeParams<DTypeQ, DTypeKV, DTypeO, IdType>;
