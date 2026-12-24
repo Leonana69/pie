@@ -236,6 +236,19 @@ impl pie::inferlet::model::Host for ProcessCtx {
     async fn rs_state_size(&mut self) -> Result<u64> {
         Ok(model::model().rs_caps().state_size)
     }
+
+    async fn takes_rows_back(&mut self) -> Result<bool> {
+        let model = model::model();
+        Ok(if model.rs_caps().has_state() {
+            state_takes_rows_back(&crate::store::registry::all_for_model(0))
+        } else {
+            !model
+                .classes()
+                .classes
+                .iter()
+                .any(|class| class.reads_state)
+        })
+    }
 }
 
 /// Whether a pass of `lane` lands its rows on a sequence, which binds where
@@ -286,8 +299,40 @@ pub(crate) fn prefill_share(budget: usize, live: usize, page: usize) -> u32 {
     share.clamp(page.min(budget.max(1)), budget.max(1)) as u32
 }
 
+fn state_takes_rows_back(stores: &[crate::store::registry::Stores]) -> bool {
+    !stores.is_empty() && stores.iter().all(|s| s.rs.lock().unwrap().holds_unfolded())
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn state_takes_rows_back_where_truncate_accepts_it() {
+        use crate::store::{registry, rs, shared};
+        use std::sync::{Arc, Mutex};
+        assert!(!super::state_takes_rows_back(&[]));
+        for (bytes, buf, back) in [(4096, true, true), (4096, false, false), (0, false, false)] {
+            let mut facts = shared::tests::facts();
+            facts.record_bytes = bytes;
+            if buf {
+                let mut buffer = facts.shapes[0].clone();
+                buffer.id = ::engine::chunk::ShapeId(1);
+                buffer.role = ::engine::chunk::SlotRole::RsBuffer;
+                facts.shapes.push(buffer);
+                facts.act_chunks.clear();
+            }
+            let pool = Arc::new(Mutex::new(shared::SharedPool::new(&facts).unwrap()));
+            let stores = registry::shared_stores(&pool, 16, 256);
+            let got = super::state_takes_rows_back(std::slice::from_ref(&stores));
+            assert_eq!(got, back);
+            let mut store = stores.rs.lock().unwrap();
+            let ws = store.create_working_set(rs::RsGeometry {
+                state_size: 4096,
+                buffer_page_tokens: 16,
+            });
+            assert_eq!(store.folds_as_run(), bytes > 0 && !buf);
+            assert_eq!(store.truncate(ws, 0).is_ok(), back);
+        }
+    }
+
     /// A padded input its program bounds reaches
     /// the guest as both, not as its multiple alone.
     #[test]
