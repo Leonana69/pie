@@ -269,10 +269,15 @@ struct Rig {
 
 /// A gateway with a worker for each of `models`.
 async fn rig(models: &[&str]) -> Rig {
+    rig_with(models, None).await
+}
+
+async fn rig_with(models: &[&str], auth_token_file: Option<std::path::PathBuf>) -> Rig {
     let ctrl = controller::embed(controller::Config::default());
     let gw_cfg = gateway::Config {
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        auth_token_file,
         ..gateway::Config::default()
     };
     let gw = gateway::bind(gw_cfg, EmbeddedControl(ctrl.clone()))
@@ -616,4 +621,58 @@ async fn a_body_that_streams_is_answered_while_it_comes() {
         let back = until(&mut socket, b"hi").await;
         assert!(back.ends_with(&[kind, 2, b'h', b'i']), "{back:?}");
     }
+}
+
+/// The status each client route answers to `auth` as its `Authorization`.
+async fn statuses(addr: SocketAddr, auth: Option<&str>) -> Vec<(&'static str, u16)> {
+    let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let json = "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    let auth = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
+    let mut out = Vec::new();
+    for route in [
+        "POST /_pie/run",
+        "GET /_pie/ws",
+        "GET /_pie/health",
+        "GET /_pie/no/such",
+        "GET /v1/models",
+        "GET /_pie/blobs/00",
+    ] {
+        let rest = if route.ends_with("/ws") { ws } else { json };
+        let head = format!("{route} HTTP/1.1\r\nHost: x\r\nx-pie-identity: u\r\n{auth}{rest}");
+        let (mut stream, mut status) = (TcpStream::connect(addr).await.unwrap(), [0u8; 12]);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.read_exact(&mut status).await.expect("a status line");
+        let status: u16 = String::from_utf8_lossy(&status[9..]).parse().unwrap();
+        out.push((route, status));
+    }
+    out
+}
+
+/// A token file shuts every client route to requests without it, but held bodies.
+#[tokio::test]
+async fn a_token_file_closes_every_client_route_to_requests_without_it() {
+    let open = statuses(rig(&["alpha"]).await.listen_addr, None).await;
+    assert!(open.iter().all(|(_, status)| *status != 401), "{open:?}");
+    let file = std::env::temp_dir().join(format!("gateway-token-{}", std::process::id()));
+    std::fs::write(&file, "secret\n").unwrap();
+    let gated = rig_with(&["alpha"], Some(file.clone())).await;
+    for auth in [None, Some("Bearer wrong"), Some("bearer secret")] {
+        let got = statuses(gated.listen_addr, auth).await;
+        for ((route, status), (_, was)) in got.iter().zip(&open) {
+            let passes = auth == Some("bearer secret") || route.contains("/_pie/blobs/");
+            assert_eq!(*status, if passes { *was } else { 401 }, "{route} {auth:?}");
+        }
+    }
+    // A file with no token, or none at all, refuses to start, naming the file.
+    std::fs::write(&file, " \n").unwrap();
+    let at = "listen = \"127.0.0.1:0\"\nworker_listen = \"127.0.0.1:0\"\n";
+    for refused in [file.clone(), file.with_extension("missing")] {
+        let cfg = gateway::Config::parse(&format!("{at}auth_token_file = {refused:?}")).unwrap();
+        let ctrl = EmbeddedControl(controller::embed(controller::Config::default()));
+        let why = format!("{:#}", gateway::bind(cfg, ctrl).await.err().unwrap());
+        assert!(why.contains(&*refused.to_string_lossy()), "{why}");
+        assert!(!why.contains("secret"), "{why}");
+    }
+    std::fs::remove_file(&file).unwrap();
 }

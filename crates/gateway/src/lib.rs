@@ -10,6 +10,7 @@ pub mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -45,6 +46,10 @@ pub struct Config {
     /// Unset, it is this host's address on the route to the controller.
     #[serde(default)]
     pub advertise: Option<IpAddr>,
+    /// A file holding the token client requests must carry as
+    /// `Authorization: Bearer <token>`. Unset, no token is asked for.
+    #[serde(default)]
+    pub auth_token_file: Option<PathBuf>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -64,6 +69,7 @@ impl Default for Config {
             worker_listen: default_worker_listen(),
             controller: default_controller(),
             advertise: None,
+            auth_token_file: None,
         }
     }
 }
@@ -437,6 +443,19 @@ fn toward(controller: &str, unspecified: IpAddr) -> IpAddr {
 }
 
 pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gateway> {
+    let token = match &config.auth_token_file {
+        Some(path) => {
+            let token = std::fs::read_to_string(path)
+                .with_context(|| format!("read gateway auth token {}", path.display()))?;
+            anyhow::ensure!(
+                !token.trim().is_empty(),
+                "gateway auth token file {} is empty",
+                path.display()
+            );
+            Some(blake3::hash(token.trim().as_bytes()))
+        }
+        None => None,
+    };
     let routing_rx = control.routing_watch();
 
     let sink: Arc<dyn controller::DirectorySink> = Arc::new(control.clone());
@@ -529,7 +548,8 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
     );
 
     let app = Router::new()
-        .merge(ingress::router(state.clone()))
+        .merge(ingress::router(state.clone(), token))
+        // Outside the token: workers fetch held bodies by their hash.
         .merge(blob::router(blobs));
     tracing::info!(%listen_addr, "pie-gateway client-facing edge up");
 

@@ -22,9 +22,9 @@
 //! A request whose worker is lost before its head is sent runs again; once
 //! the client has the head it is not.
 //!
-//! These paths carry no authentication of their own: a request runs as the
-//! tenant of the identity its edge verified (`x-pie-identity`), else as
-//! tenant `default`. Hints (props,
+//! These paths check no identity of their own (a configured token is checked
+//! before any path is): a request runs as the tenant of the identity its
+//! edge verified (`x-pie-identity`), else as tenant `default`. Hints (props,
 //! to the runtime) come from `x-plex-hint-<name>` headers (JSON if it
 //! parses); `x-plex-session` names the session; `x-pie-model` names the
 //! model.
@@ -54,8 +54,8 @@ const SESSION_HEADER: &str = "x-plex-session";
 const CORR: u32 = 1;
 
 /// Headers no driver is handed: the connection's own, the body's length
-/// (the body crosses whole), credentials (these paths carry no
-/// authentication, and a driver has no use for a client's keys), and the
+/// (the body crosses whole), credentials (a driver has no use for a
+/// client's keys, nor for the gateway's token), and the
 /// gateway's own `x-plex-*`, which it reads itself.
 const UNFORWARDED: &[&str] = &[
     "authorization",

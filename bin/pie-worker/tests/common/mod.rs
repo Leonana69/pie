@@ -388,6 +388,7 @@ impl TestCluster {
                     worker_listen: any,
                     controller: controller_addr.to_string(),
                     advertise: None,
+                    auth_token_file: None,
                 })
                 .await
                 .expect("start TestCluster gateway");
