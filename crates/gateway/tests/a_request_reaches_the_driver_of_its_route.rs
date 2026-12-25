@@ -32,6 +32,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+mod auth_token;
+
 #[derive(Clone)]
 struct EmbeddedControl(controller::Handle);
 
@@ -269,6 +271,7 @@ struct Rig {
     served: Served,
     /// The requests a worker was told to end.
     cancelled: Arc<AtomicU32>,
+    blobs: Arc<gateway::blob::GatewayOriginStore>,
     _gateway: gateway::GatewayHandle,
     _ctrl: controller::Handle,
 }
@@ -278,23 +281,23 @@ const MOST: usize = 8 << 20;
 
 /// A gateway with a worker for each of `models`.
 async fn rig(models: &[&str]) -> Rig {
-    rig_of(models, gateway::Beat::default()).await
+    rig_of(models, gateway::Config::default()).await
 }
 
-async fn rig_of(models: &[&str], beat: gateway::Beat) -> Rig {
+async fn rig_of(models: &[&str], config: gateway::Config) -> Rig {
     let ctrl = controller::embed(controller::Config::default());
     let gw_cfg = gateway::Config {
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         max_upload: MOST,
-        beat,
-        ..gateway::Config::default()
+        ..config
     };
     let gw = gateway::bind(gw_cfg, EmbeddedControl(ctrl.clone()))
         .await
         .expect("bind gateway");
     let listen_addr = gw.listen_addr;
     let worker_addr = gw.worker_addr;
+    let blobs = gw.state.blobs.clone();
     let gateway = gw.into_handle();
     let (served, cancelled) = (Served::default(), Arc::<AtomicU32>::default());
 
@@ -366,6 +369,7 @@ async fn rig_of(models: &[&str], beat: gateway::Beat) -> Rig {
         listen_addr,
         served,
         cancelled,
+        blobs,
         _gateway: gateway,
         _ctrl: ctrl,
     }
@@ -652,16 +656,22 @@ async fn until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
 
 /// A WebSocket at `path`, opened.
 async fn socket_at(rig: &Rig, path: &str) -> TcpStream {
+    let (socket, head) = socket_head(rig, path, None).await;
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    socket
+}
+
+async fn socket_head(rig: &Rig, path: &str, auth: Option<&str>) -> (TcpStream, Vec<u8>) {
     let mut socket = TcpStream::connect(rig.listen_addr).await.unwrap();
+    let auth = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
     let head = format!(
         "GET {path} HTTP/1.1\r\nHost: x\r\nX-Pie-Identity: t/u\r\nConnection: Upgrade\r\n\
          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n"
     );
     socket.write_all(head.as_bytes()).await.unwrap();
     let head = until(&mut socket, b"\r\n\r\n").await;
-    assert!(head.starts_with(b"HTTP/1.1 101"));
-    socket
+    (socket, head)
 }
 
 /// A body of no stated length and a socket's messages reach the driver as
@@ -698,7 +708,14 @@ async fn a_socket_whose_client_answers_no_ping_is_ended() {
         every: Duration::from_millis(100),
         within: Duration::from_millis(500),
     };
-    let rig = rig_of(&["alpha"], beat).await;
+    let rig = rig_of(
+        &["alpha"],
+        gateway::Config {
+            beat,
+            ..Default::default()
+        },
+    )
+    .await;
     let (mut there, mut gone) = (
         socket_at(&rig, "/live").await,
         socket_at(&rig, "/live").await,
