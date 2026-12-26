@@ -868,9 +868,12 @@ impl Deployment {
             ep: 1,
             ..self.deploy.clone()
         };
-        (self.with(whole).adapting(BTreeMap::new()))
-            .lowering(SHAPES_ON)
-            .joins
+        let one = self.with(whole).adapting(BTreeMap::new());
+        let Ok(mut trace) = one.recorded(SHAPES_ON) else {
+            return Vec::new();
+        };
+        let (shape, _) = resolved(&mut trace, 1);
+        crate::pack::joins_as(&trace, &shape)
     }
 
     /// This deployment of a release as `platform` serves the artifact an import
