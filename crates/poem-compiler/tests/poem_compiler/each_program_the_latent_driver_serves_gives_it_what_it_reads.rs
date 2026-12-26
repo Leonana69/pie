@@ -1113,6 +1113,23 @@ const NO_STEPS: [(&str, &str); 4] = [
     ),
 ];
 
+/// The epsilon models a request may name a `sampler` of state which (`sampling.solvers`), each
+/// one the driver steps a flow with by its name alone (`inferlet::model::Solver::offered`), its
+/// release's own, Euler, among them; they state no schedule fact, so the driver steps a flow.
+#[test]
+fn an_epsilon_program_states_the_solvers_a_request_may_name() {
+    for entry in ["sdxl(size=base_1p0)", "sd15(size=base)"] {
+        let meta = meta(&opened(entry));
+        assert_eq!(
+            meta["sampling"]["solvers"],
+            serde_json::json!(["euler", "euler_ancestral", "dpmpp_2m"]),
+            "{entry}"
+        );
+        assert!(meta["sampling"]["solver"].is_null(), "{entry}");
+        assert!(meta["schedule"].is_null(), "{entry}");
+    }
+}
+
 /// Every latent program answers a request of a prompt alone with a step count, as the driver
 /// reads one where the request names none (`drivers/latent` `picture_sampling`, and its
 /// clips' the same): its schedule's pinned sigmas, else its release's `sampling.steps`. A

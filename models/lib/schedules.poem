@@ -213,6 +213,10 @@ def stream_flow_sigmas(arm, width, train_steps, shift = None, pinned = None, str
 # (`epsilon_sigmas`), its denoiser the velocity of its `eps`
 # (`epsilon_velocity`), each over the same betas.
 
+# The solvers a request may step such a flow with (`sampling.solvers`): over
+# `s = σ / (1 + σ)` each takes the step its makers' code takes over `σ`.
+EPSILON_SOLVERS = ["euler", "euler_ancestral", "dpmpp_2m"]
+
 def scaled_linear_betas(start, end, train_steps = TRAIN_STEPS):
     """diffusers' `scaled_linear` betas: `linspace(sqrt(start), sqrt(end),
     train_steps)²`."""

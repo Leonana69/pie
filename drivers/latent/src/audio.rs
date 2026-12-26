@@ -282,6 +282,7 @@ pub async fn generate(
             made: &made,
             items: 1,
             seed: req.seed,
+            solver: None,
             sched: &sched,
             cells: frames,
             guidance,

@@ -130,8 +130,12 @@ pub enum Solver {
     /// `FlowMatchEulerDiscreteScheduler`): `"euler"`, and what a model
     /// stating no solver steps with.
     Euler,
+    /// Euler steps past the sigma landed on, brought back up to it with
+    /// noise of the step's own (k-diffusion's `sample_euler_ancestral` at
+    /// `eta` 1), over a flow: `"euler_ancestral"`.
+    EulerAncestral,
     /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a v model's
-    /// sigmas: `"dpmpp_2m"`.
+    /// sigmas, or a flow's: `"dpmpp_2m"`.
     Dpmpp2m,
     /// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a
     /// flow's sigmas: `{"kind": "unipc", "order", "variant",
@@ -164,10 +168,10 @@ impl Solver {
             .as_str()
             .or_else(|| stated.get("kind")?.as_str())
             .ok_or("`sampling.solver` is a solver's name, or an object naming it (`kind`)")?;
+        if let Some(solver) = Solver::named(kind) {
+            return Ok(solver);
+        }
         match kind {
-            "euler" => Ok(Solver::Euler),
-            "dpmpp_2m" => Ok(Solver::Dpmpp2m),
-            "midpoint" => Ok(Solver::Midpoint),
             "unipc" => {
                 let stated = |key: &str| {
                     stated
@@ -195,10 +199,54 @@ impl Solver {
                 })
             }
             other => Err(format!(
-                "`sampling.solver` names `{other}`; this sampler steps `euler`, `dpmpp_2m`, \
-                 `unipc` and `midpoint`"
+                "`sampling.solver` names `{other}`; this sampler steps `euler`, \
+                 `euler_ancestral`, `dpmpp_2m`, `unipc` and `midpoint`"
             )),
         }
+    }
+
+    /// The solver a name alone states, one that takes no parameters.
+    fn named(name: &str) -> Option<Solver> {
+        Some(match name {
+            "euler" => Solver::Euler,
+            "euler_ancestral" => Solver::EulerAncestral,
+            "dpmpp_2m" => Solver::Dpmpp2m,
+            "midpoint" => Solver::Midpoint,
+            _ => return None,
+        })
+    }
+
+    /// The solvers a request may name, each by its name: the release's own
+    /// ([`Solver::of`]) first, then those `meta` states the model samples
+    /// with as well (`sampling.solvers`, names alone).
+    ///
+    /// # Errors
+    ///
+    /// As [`Solver::of`], and a `sampling.solvers` that is not a list of
+    /// names of solvers that take no parameters.
+    pub fn offered(meta: &Value) -> Result<Vec<(String, Solver)>, String> {
+        let own = at(meta, &["sampling", "solver"])
+            .and_then(|s| s.as_str().or_else(|| s.get("kind")?.as_str()))
+            .unwrap_or("euler");
+        let mut offered = vec![(own.to_string(), Solver::of(meta)?)];
+        let Some(stated) = at(meta, &["sampling", "solvers"]) else {
+            return Ok(offered);
+        };
+        let names = stated
+            .as_array()
+            .ok_or("`sampling.solvers` is a list of solvers' names")?;
+        for name in names {
+            let (name, solver) = name
+                .as_str()
+                .and_then(|name| Some((name, Solver::named(name)?)))
+                .ok_or_else(|| {
+                    format!("`sampling.solvers` names {name}, no solver a name alone states")
+                })?;
+            if offered.iter().all(|(held, _)| held != name) {
+                offered.push((name.to_string(), solver));
+            }
+        }
+        Ok(offered)
     }
 }
 
