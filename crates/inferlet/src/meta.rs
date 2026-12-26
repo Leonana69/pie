@@ -137,6 +137,19 @@ pub enum Solver {
     /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a v model's
     /// sigmas, or a flow's: `"dpmpp_2m"`.
     Dpmpp2m,
+    /// The stochastic DPM-Solver++ over a flow, each step two evaluations
+    /// (k-diffusion's `sample_dpmpp_sde`): `"dpmpp_sde"`. It and the three
+    /// after it run at k-diffusion's own defaults (`eta` and `s_noise` 1).
+    DpmppSde,
+    /// Its multistep form of second order (`sample_dpmpp_2m_sde`, the
+    /// midpoint one), an evaluation a step: `"dpmpp_2m_sde"`.
+    Dpmpp2mSde,
+    /// Its multistep form of third order (`sample_dpmpp_3m_sde`), an
+    /// evaluation a step: `"dpmpp_3m_sde"`.
+    Dpmpp3mSde,
+    /// DPM-Solver++ 2S with ancestral steps, each two evaluations
+    /// (`sample_dpmpp_2s_ancestral`): `"dpmpp_2s_ancestral"`.
+    Dpmpp2sAncestral,
     /// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a
     /// flow's sigmas: `{"kind": "unipc", "order", "variant",
     /// "lower_order_final"}`, the config's `solver_order`, `solver_type`
@@ -211,24 +224,33 @@ impl Solver {
             "euler" => Solver::Euler,
             "euler_ancestral" => Solver::EulerAncestral,
             "dpmpp_2m" => Solver::Dpmpp2m,
+            "dpmpp_sde" => Solver::DpmppSde,
+            "dpmpp_2m_sde" => Solver::Dpmpp2mSde,
+            "dpmpp_3m_sde" => Solver::Dpmpp3mSde,
+            "dpmpp_2s_ancestral" => Solver::Dpmpp2sAncestral,
             "midpoint" => Solver::Midpoint,
             _ => return None,
         })
     }
 
-    /// The solvers a request may name, each by its name: the release's own
-    /// ([`Solver::of`]) first, then those `meta` states the model samples
-    /// with as well (`sampling.solvers`, names alone).
+    /// The samplers a request may name, each by its name: the release's own
+    /// solver ([`Solver::of`]) first, then those `meta` states the model
+    /// samples with as well (`sampling.solvers`, names alone), each a
+    /// solver's, or its with `_karras` after it.
     ///
     /// # Errors
     ///
     /// As [`Solver::of`], and a `sampling.solvers` that is not a list of
     /// names of solvers that take no parameters.
-    pub fn offered(meta: &Value) -> Result<Vec<(String, Solver)>, String> {
+    pub fn offered(meta: &Value) -> Result<Vec<(String, Sampler)>, String> {
         let own = at(meta, &["sampling", "solver"])
             .and_then(|s| s.as_str().or_else(|| s.get("kind")?.as_str()))
             .unwrap_or("euler");
-        let mut offered = vec![(own.to_string(), Solver::of(meta)?)];
+        let sampler = Sampler {
+            solver: Solver::of(meta)?,
+            karras: false,
+        };
+        let mut offered = vec![(own.to_string(), sampler)];
         let Some(stated) = at(meta, &["sampling", "solvers"]) else {
             return Ok(offered);
         };
@@ -236,17 +258,41 @@ impl Solver {
             .as_array()
             .ok_or("`sampling.solvers` is a list of solvers' names")?;
         for name in names {
-            let (name, solver) = name
+            let (name, sampler) = name
                 .as_str()
-                .and_then(|name| Some((name, Solver::named(name)?)))
+                .and_then(|name| Some((name, Sampler::named(name)?)))
                 .ok_or_else(|| {
                     format!("`sampling.solvers` names {name}, no solver a name alone states")
                 })?;
             if offered.iter().all(|(held, _)| held != name) {
-                offered.push((name.to_string(), solver));
+                offered.push((name.to_string(), sampler));
             }
         }
         Ok(offered)
+    }
+}
+
+/// What a request's `sampler` names: a solver, and the sigmas it steps over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampler {
+    pub solver: Solver,
+    /// Over Karras et al.'s spacing of the sigmas the model was trained at
+    /// (`_karras`, [`TrainedSigmas::karras`]), not its release's schedule.
+    ///
+    /// [`TrainedSigmas::karras`]: crate::latent::TrainedSigmas::karras
+    pub karras: bool,
+}
+
+impl Sampler {
+    fn named(name: &str) -> Option<Sampler> {
+        let (solver, karras) = match name.strip_suffix("_karras") {
+            Some(solver) => (solver, true),
+            None => (name, false),
+        };
+        Some(Sampler {
+            solver: Solver::named(solver)?,
+            karras,
+        })
     }
 }
 

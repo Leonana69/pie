@@ -214,8 +214,25 @@ def stream_flow_sigmas(arm, width, train_steps, shift = None, pinned = None, str
 # (`epsilon_velocity`), each over the same betas.
 
 # The solvers a request may step such a flow with (`sampling.solvers`): over
-# `s = σ / (1 + σ)` each takes the step its makers' code takes over `σ`.
-EPSILON_SOLVERS = ["euler", "euler_ancestral", "dpmpp_2m"]
+# `s = σ / (1 + σ)` each takes the step its makers' code takes over `σ`. A
+# `_karras` one steps over Karras's spacing of the sigmas the model was trained
+# at, which its betas, stated beside these, tell (`sampling.betas`).
+# `dpmpp_3m_sde` is left out but for its Karras form: over timesteps evenly
+# spaced its last steps grow too fast for its third order, k-diffusion's too,
+# and it lands with noise left at any count these models are sampled at.
+EPSILON_SOLVERS = [
+    "euler",
+    "euler_ancestral",
+    "dpmpp_2m",
+    "dpmpp_2m_karras",
+    "dpmpp_sde",
+    "dpmpp_sde_karras",
+    "dpmpp_2m_sde",
+    "dpmpp_2m_sde_karras",
+    "dpmpp_3m_sde_karras",
+    "dpmpp_2s_ancestral",
+    "dpmpp_2s_ancestral_karras",
+]
 
 def scaled_linear_betas(start, end, train_steps = TRAIN_STEPS):
     """diffusers' `scaled_linear` betas: `linspace(sqrt(start), sqrt(end),
@@ -224,9 +241,18 @@ def scaled_linear_betas(start, end, train_steps = TRAIN_STEPS):
         fail("scaled-linear betas run from 0 < start < end < 1 over 2 steps at least")
     return struct(start = start, end = end, train_steps = train_steps)
 
+def epsilon_solvers(betas):
+    """What an epsilon model over `betas` states of how a request may step it
+    (its `sampling`): the solvers it may name, and the betas."""
+    return {
+        "solvers": EPSILON_SOLVERS,
+        "betas": {"kind": "scaled_linear", "start": betas.start, "end": betas.end, "train_steps": betas.train_steps},
+    }
+
 def epsilon_sigma(t, width, betas):
-    """`σ_t` of the timesteps `t` (f32 whole numbers, `width` a row) under
-    `betas`: `ᾱ_t = Π_{i ≤ t} (1 - β_i)` exactly, its log the sum of
+    """`σ_t` of the timesteps `t` (f32, `width` a row) under `betas`, of one
+    between two whole numbers as k-diffusion reads it, the log of `σ` a line
+    between theirs. Of a whole one, `ᾱ_t = Π_{i ≤ t} (1 - β_i)` exactly, its log the sum of
     `log(1 - β_i)` over the `train_steps` betas each column masks to
     `i ≤ t` (`β_i = (sqrt(start) + i · d)²`), and `σ_t² = 1/ᾱ_t - 1`
     (`expm1(-log ᾱ_t)`, its series where `-log ᾱ_t` is small)."""
@@ -241,8 +267,14 @@ def epsilon_sigma(t, width, betas):
     keep = ((u * u) * -1.0 + 1.0).log()
     masked = i.le(t.gather_cols(j)).select(keep, 0.0 * i)
     x = ops.elemwise.reduce_sum_head(masked, steps) * -1.0
-    sigma_sq = x.lt(1e-2).select(x * (x * (x * (1.0 / 6.0) + 0.5) + 1.0), x.exp() - 1.0)
-    return sigma_sq.max(0.0).sqrt()
+    square = lambda x: x.lt(1e-2).select(x * (x * (x * (1.0 / 6.0) + 0.5) + 1.0), x.exp() - 1.0)
+    sigma_sq = square(x)
+    # The next whole timestep's sum is this one's and a term more; a whole
+    # `t` is no way towards it, and its `σ` is times 1.
+    whole = t.floor()
+    after = (whole + 1.0) * d + a
+    grown = square(x - ((after * after) * -1.0 + 1.0).log()) / sigma_sq
+    return sigma_sq.max(0.0).sqrt() * ((t - whole) * 0.5 * grown.log()).exp()
 
 def epsilon_sigmas(arm, width, betas, spacing = "leading", offset = 0):
     """An epsilon model's schedule of `n` steps (`steps`) over `betas`: its

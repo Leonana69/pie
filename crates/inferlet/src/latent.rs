@@ -2,7 +2,7 @@ use crate::eta::{
     Channel, ForwardPass, Pipeline, broadcast, gather, max_elem, min_elem, normal, reduce_sum,
     reshape, sqrt,
 };
-use crate::model::{ScheduleFact, ScheduleKind};
+use crate::model::{ScheduleFact, ScheduleKind, Solver};
 use crate::pieces::{Mark, Pieces};
 use eta_dsl::Tensor;
 
@@ -11,9 +11,9 @@ pub use conditions::conditioned;
 
 pub mod prelude {
     pub use super::{
-        Ancestral, DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule,
-        SamplingSchedule, Trace, UniPc, apg, at, cfg_combine, conditioned, cut, cut_prompt,
-        dynamic_shift, euler_step, noise, rng_state,
+        Ancestral, DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, KSteps, PromptTemplate, ReadSchedule,
+        SamplingSchedule, Trace, TrainedSigmas, UniPc, apg, at, cfg_combine, conditioned, cut,
+        cut_prompt, dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -708,6 +708,331 @@ impl Ancestral {
     }
 }
 
+/// The sigmas an epsilon model was trained at, one a timestep, as its betas
+/// make them (`sampling.betas`): what stands between them is read as
+/// k-diffusion's `DiscreteSchedule` and the model's own `denoise` do, the
+/// log of the sigma a line between two whole timesteps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainedSigmas {
+    logs: Vec<f64>,
+}
+
+impl TrainedSigmas {
+    /// Those of the betas `meta` states; `None` where it states none.
+    ///
+    /// # Errors
+    ///
+    /// Betas of a kind not read here, or without their numbers.
+    pub fn of(meta: &serde_json::Value) -> Result<Option<TrainedSigmas>, String> {
+        let betas = &meta["sampling"]["betas"];
+        if betas.is_null() {
+            return Ok(None);
+        }
+        let number = |key: &str| {
+            (betas[key].as_f64()).ok_or_else(|| format!("`sampling.betas` states no `{key}`"))
+        };
+        if betas["kind"] != "scaled_linear" {
+            return Err(format!(
+                "`sampling.betas` are `scaled_linear`, not {}",
+                betas["kind"]
+            ));
+        }
+        let (start, end) = (number("start")?.sqrt(), number("end")?.sqrt());
+        let steps = (betas["train_steps"].as_u64())
+            .and_then(|steps| u32::try_from(steps).ok())
+            .filter(|&steps| steps > 1)
+            .ok_or("`sampling.betas` states no `train_steps`")?;
+        let mut kept = 1.0;
+        let logs = (0..steps)
+            .map(|i| {
+                let root = start + (end - start) * f64::from(i) / f64::from(steps - 1);
+                kept *= 1.0 - root * root;
+                ((1.0 - kept) / kept).ln() / 2.0
+            })
+            .collect();
+        Ok(Some(TrainedSigmas { logs }))
+    }
+
+    /// The timestep `sigma` stands at, the first or the last past either end.
+    #[must_use]
+    pub fn timestep(&self, sigma: f64) -> f64 {
+        let log = sigma.ln();
+        let above = self.logs.partition_point(|&held| held < log);
+        if above == 0 {
+            return 0.0;
+        }
+        let Some(&high) = self.logs.get(above) else {
+            return (self.logs.len() - 1) as f64;
+        };
+        let low = self.logs[above - 1];
+        (above - 1) as f64 + (log - low) / (high - low)
+    }
+
+    /// The schedule of `steps` steps Karras et al. space from the last
+    /// trained sigma to the first (k-diffusion's `get_sigmas_karras`, its
+    /// `rho` 7), a flow's: denser towards the picture than the timesteps are.
+    #[must_use]
+    pub fn karras(&self, steps: u32) -> SamplingSchedule {
+        const RHO: f64 = 7.0;
+        let end = |log: Option<&f64>| (log.copied().unwrap_or(0.0) / RHO).exp();
+        let (most, least) = (end(self.logs.last()), end(self.logs.first()));
+        let sigmas = (0..steps.max(1)).map(|i| {
+            let along = f64::from(i) / f64::from(steps.max(2) - 1);
+            (most + along * (least - most)).powf(RHO)
+        });
+        let mut sched = SamplingSchedule {
+            sigmas: Vec::new(),
+            train_steps: u32::try_from(self.logs.len()).unwrap_or(u32::MAX),
+            timesteps: Vec::new(),
+            experts: Vec::new(),
+        };
+        for sigma in sigmas {
+            sched.sigmas.push(flow_of(sigma));
+            sched.timesteps.push(self.timestep(sigma) as f32);
+        }
+        sched.sigmas.push(0.0);
+        sched.timesteps.push(0.0);
+        sched
+    }
+}
+
+/// `σ` as a flow's sigma, `σ / (1 + σ)`, and a flow's as `σ`.
+fn flow_of(sigma: f64) -> f32 {
+    (sigma / (1.0 + sigma)) as f32
+}
+
+fn sigma_of(flow: f32) -> f64 {
+    let s = f64::from(flow);
+    s / (1.0 - s)
+}
+
+/// The evaluations `solver` makes of `sched`, where they are more than its
+/// steps: the midpoint rule's half way along each; the stochastic
+/// DPM-Solver++'s half way between the logs of its two sigmas, at the
+/// timestep `trained` reads there; an ancestral 2S's at the sigma the step
+/// lands on, which is half way to the one it steps down to. The last two
+/// evaluate the step onto 0 once.
+///
+/// # Errors
+///
+/// A solver whose half way needs the trained sigmas of a model stating none.
+pub fn evaluations(
+    solver: Solver,
+    sched: &SamplingSchedule,
+    trained: Option<&TrainedSigmas>,
+) -> Result<Option<SamplingSchedule>, String> {
+    let half_way: &dyn Fn(usize) -> Result<(f32, f32), String> = match solver {
+        Solver::Midpoint => return Ok(Some(sched.halved())),
+        Solver::Dpmpp2sAncestral => &|i| Ok((sched.sigmas[i + 1], sched.timestep(i as u32 + 1))),
+        Solver::DpmppSde => &|i| {
+            let trained = trained.ok_or(
+                "a stochastic DPM-Solver++ steps through sigmas between those of its schedule, \
+                 and this model states none it was trained at (`sampling.betas`)",
+            )?;
+            let sigma = (sigma_of(sched.sigmas[i]) * sigma_of(sched.sigmas[i + 1])).sqrt();
+            Ok((flow_of(sigma), trained.timestep(sigma) as f32))
+        },
+        _ => return Ok(None),
+    };
+    let steps = sched.steps() as usize;
+    let mut out = SamplingSchedule {
+        sigmas: Vec::with_capacity(2 * steps),
+        train_steps: sched.train_steps,
+        timesteps: Vec::with_capacity(2 * steps),
+        experts: Vec::new(),
+    };
+    for i in 0..steps {
+        let own = (sched.sigmas[i], sched.timestep(i as u32));
+        let half = (i + 1 < steps).then(|| half_way(i)).transpose()?;
+        for (sigma, timestep) in std::iter::once(own).chain(half) {
+            out.sigmas.push(sigma);
+            out.timesteps.push(timestep);
+            out.experts.extend(sched.experts.get(i));
+        }
+    }
+    out.sigmas.push(0.0);
+    out.timesteps.push(0.0);
+    Ok(Some(out))
+}
+
+/// The steps k-diffusion takes with noise and more than one evaluation, over
+/// a flow's sigmas, as scalar tables an entry an evaluation ([`evaluations`]):
+/// evaluation `k` lands the sample on `x · x_k + start · x_{k-1} + now · D_k
+/// + before · D_{k-1} + older · D_{k-2} + fresh · n_k + held · n_{k-1}`, `x_k`
+/// the sample it read, `D_k` what it denoised it to and `n_k` its unit noise.
+/// k-diffusion's run over `σ = s / (1 - s)`, whose `x` is the flow's over
+/// `1 - s`. The step onto 0 lands on the denoised.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KSteps {
+    pub x: Vec<f32>,
+    pub start: Vec<f32>,
+    pub now: Vec<f32>,
+    pub before: Vec<f32>,
+    pub older: Vec<f32>,
+    pub fresh: Vec<f32>,
+    pub held: Vec<f32>,
+}
+
+/// An entry of each of [`KSteps`]' tables, over `σ`.
+#[derive(Clone, Copy, Default)]
+struct KStep {
+    x: f64,
+    start: f64,
+    now: f64,
+    before: f64,
+    older: f64,
+    fresh: f64,
+    held: f64,
+}
+
+impl KSteps {
+    /// The tables of `solver` over the steps of `sigmas` (descending, ending
+    /// in 0); `None` for a solver that has tables of its own.
+    ///
+    /// # Errors
+    ///
+    /// Sigmas from pure noise (`s` 1), whose `σ` is past every number.
+    pub fn of(solver: Solver, sigmas: &[f32]) -> Result<Option<KSteps>, String> {
+        let of_step: fn(&[f64], usize, &mut KSteps) = match solver {
+            Solver::DpmppSde => KSteps::sde,
+            Solver::Dpmpp2sAncestral => KSteps::ancestral_2s,
+            Solver::Dpmpp2mSde => KSteps::sde_2m,
+            Solver::Dpmpp3mSde => KSteps::sde_3m,
+            _ => return Ok(None),
+        };
+        if sigmas.first().is_some_and(|&first| first >= 1.0) {
+            return Err(format!(
+                "{solver:?} steps from a noise's sigma, and this schedule starts at pure noise"
+            ));
+        }
+        let sigmas: Vec<f64> = sigmas.iter().map(|&s| sigma_of(s)).collect();
+        let mut tables = KSteps::default();
+        for (i, pair) in sigmas.windows(2).enumerate() {
+            if pair[1] > 0.0 {
+                of_step(&sigmas, i, &mut tables);
+            } else {
+                let denoised = KStep {
+                    now: 1.0,
+                    ..KStep::default()
+                };
+                tables.push(pair[0], pair[0], 0.0, denoised);
+            }
+        }
+        Ok(Some(tables))
+    }
+
+    /// An evaluation at `at` of a step from `from`, landing at `to`.
+    fn push(&mut self, from: f64, at: f64, to: f64, step: KStep) {
+        let landed = 1.0 + to;
+        self.x.push((step.x * (1.0 + at) / landed) as f32);
+        self.start.push((step.start * (1.0 + from) / landed) as f32);
+        self.now.push((step.now / landed) as f32);
+        self.before.push((step.before / landed) as f32);
+        self.older.push((step.older / landed) as f32);
+        self.fresh.push((step.fresh / landed) as f32);
+        self.held.push((step.held / landed) as f32);
+    }
+
+    fn sde(sigmas: &[f64], i: usize, tables: &mut KSteps) {
+        let (from, to) = (sigmas[i], sigmas[i + 1]);
+        let half = (from * to).sqrt();
+        let (kept, up) = ancestral(from, half);
+        let first = KStep {
+            x: kept,
+            now: 1.0 - kept,
+            fresh: up,
+            ..KStep::default()
+        };
+        tables.push(from, from, half, first);
+        // One path of noise runs through the step, over its sigmas: the whole
+        // step's is its first half's, then the rest's.
+        let (kept, up) = ancestral(from, to);
+        let second = KStep {
+            start: kept,
+            now: 1.0 - kept,
+            held: up * ((from - half) / (from - to)).sqrt(),
+            fresh: up * ((half - to) / (from - to)).sqrt(),
+            ..KStep::default()
+        };
+        tables.push(from, half, to, second);
+    }
+
+    fn ancestral_2s(sigmas: &[f64], i: usize, tables: &mut KSteps) {
+        let (from, to) = (sigmas[i], sigmas[i + 1]);
+        let first = KStep {
+            x: to / from,
+            now: 1.0 - to / from,
+            ..KStep::default()
+        };
+        tables.push(from, from, to, first);
+        let (kept, up) = ancestral(from, to);
+        let second = KStep {
+            start: kept,
+            now: 1.0 - kept,
+            fresh: up,
+            ..KStep::default()
+        };
+        tables.push(from, to, to, second);
+    }
+
+    fn sde_2m(sigmas: &[f64], i: usize, tables: &mut KSteps) {
+        let (from, to) = (sigmas[i], sigmas[i + 1]);
+        let mut step = KStep::multistep(from, to);
+        if i > 0 {
+            let ratio = (sigmas[i - 1] / from).ln() / (from / to).ln();
+            let slope = step.now / (2.0 * ratio);
+            step.now += slope;
+            step.before = -slope;
+        }
+        tables.push(from, from, to, step);
+    }
+
+    fn sde_3m(sigmas: &[f64], i: usize, tables: &mut KSteps) {
+        let (from, to) = (sigmas[i], sigmas[i + 1]);
+        let mut step = KStep::multistep(from, to);
+        let h = (from / to).ln();
+        // The slopes of the denoised are taken at `phi_2`, the second at
+        // `phi_3`, over twice the step (`eta` 1).
+        let phi_2 = (-2.0 * h).exp_m1() / (2.0 * h) + 1.0;
+        let phi_3 = phi_2 / (2.0 * h) - 0.5;
+        if i > 1 {
+            let r0 = (sigmas[i - 1] / from).ln() / h;
+            let r1 = (sigmas[i - 2] / sigmas[i - 1]).ln() / h;
+            // (what each of `D_k - D_{k-1}` and `D_{k-1} - D_{k-2}` weighs)
+            let bend = (phi_2 * r0 - phi_3) / (r0 + r1);
+            let (last, before) = ((phi_2 + bend) / r0, -bend / r1);
+            step.now += last;
+            step.before = before - last;
+            step.older = -before;
+        } else if i > 0 {
+            let slope = phi_2 * h / (sigmas[i - 1] / from).ln();
+            step.now += slope;
+            step.before = -slope;
+        }
+        tables.push(from, from, to, step);
+    }
+}
+
+impl KStep {
+    /// A stochastic DPM-Solver++'s first order step at `eta` 1.
+    fn multistep(from: f64, to: f64) -> KStep {
+        let (kept, up) = ancestral(from, to);
+        KStep {
+            x: kept,
+            now: 1.0 - kept,
+            fresh: up,
+            ..KStep::default()
+        }
+    }
+}
+
+/// What a step from `from` to `to` at `eta` 1 keeps of its sample, and the
+/// noise it adds: it steps down to `to² / from`, and back up to `to`.
+fn ancestral(from: f64, to: f64) -> (f64, f64) {
+    let ratio = to / from;
+    (ratio * ratio, to * (1.0 - ratio * ratio).max(0.0).sqrt())
+}
+
 /// DPM-Solver++ 2M over a flow schedule, as per-fire scalar tables indexed
 /// by `DenoiseLoop`'s fire `k` (fire 0 is the seed and steps nowhere; fire
 /// `k` steps from `sigmas[k-1]` to `sigmas[k]`). With `x0 = x - sigma_s * v`
@@ -1034,22 +1359,31 @@ mod tests {
 
     #[test]
     fn a_request_may_name_the_release_s_solver_and_those_the_model_states() {
-        use crate::meta::Solver;
+        use crate::meta::Sampler;
         let offered = |sampling: serde_json::Value| {
             Solver::offered(&serde_json::json!({ "sampling": sampling }))
         };
-        let named = |name: &str, solver| (name.to_string(), solver);
+        let sampler = |name: &str, solver, karras| (name.to_string(), Sampler { solver, karras });
+        let named = |name: &str, solver| sampler(name, solver, false);
         assert_eq!(
             Solver::offered(&serde_json::json!({})),
             Ok(vec![named("euler", Solver::Euler)])
         );
         // The release's own first, once.
         assert_eq!(
-            offered(serde_json::json!({"solvers": ["dpmpp_2m", "euler", "euler_ancestral"]})),
+            offered(serde_json::json!({"solvers": [
+                "dpmpp_2m", "euler", "euler_ancestral", "dpmpp_2m_karras", "dpmpp_sde",
+                "dpmpp_2m_sde", "dpmpp_3m_sde_karras", "dpmpp_2s_ancestral"
+            ]})),
             Ok(vec![
                 named("euler", Solver::Euler),
                 named("dpmpp_2m", Solver::Dpmpp2m),
                 named("euler_ancestral", Solver::EulerAncestral),
+                sampler("dpmpp_2m_karras", Solver::Dpmpp2m, true),
+                named("dpmpp_sde", Solver::DpmppSde),
+                named("dpmpp_2m_sde", Solver::Dpmpp2mSde),
+                sampler("dpmpp_3m_sde_karras", Solver::Dpmpp3mSde, true),
+                named("dpmpp_2s_ancestral", Solver::Dpmpp2sAncestral),
             ])
         );
         let unipc = serde_json::json!({
@@ -1060,6 +1394,7 @@ mod tests {
         for wrong in [
             serde_json::json!("euler"),
             serde_json::json!(["ddim"]),
+            serde_json::json!(["ddim_karras"]),
             serde_json::json!(["unipc"]),
             serde_json::json!([1]),
         ] {
@@ -1118,6 +1453,187 @@ mod tests {
             x
         });
         close(dpm, [0.552_553_099, -0.439_401_825, 0.542_327_438]);
+    }
+
+    /// SDXL's betas, and SD 1.5's.
+    fn trained() -> TrainedSigmas {
+        let betas = serde_json::json!({
+            "kind": "scaled_linear", "start": 0.00085, "end": 0.012, "train_steps": 1000
+        });
+        TrainedSigmas::of(&serde_json::json!({"sampling": {"betas": betas}}))
+            .unwrap()
+            .unwrap()
+    }
+
+    // k-diffusion 0.1.1's `sample_dpmpp_sde`, `sample_dpmpp_2m_sde`,
+    // `sample_dpmpp_3m_sde` and `sample_dpmpp_2s_ancestral` at their defaults
+    // over these `σ`, from 0.7 of the first, the denoised of `x` at `σ`
+    // `0.8 tanh(0.3 x) + 0.1 sin σ`, their noise the path
+    // `sin 3σ + 0.5 cos 7σ + 0.2 σ` over its interval's root: the sample
+    // each step lands on, and the sigmas evaluated.
+    #[test]
+    fn a_flow_steps_with_noise_as_k_diffusion_s_solvers_do() {
+        const SIGMAS: [f64; 7] = [14.6146, 6.0, 2.5, 1.0, 0.3, 0.0292, 0.0];
+        let path = |s: f64| (3.0 * s).sin() + 0.5 * (7.0 * s).cos() + 0.2 * s;
+        let noise = |from: f64, to: f64| (path(to) - path(from)) / (from - to).abs().sqrt();
+        let sched = SamplingSchedule::from_sigmas(SIGMAS.map(flow_of).to_vec(), 1);
+        let cases: [(Solver, [f64; 6]); 4] = [
+            (
+                Solver::DpmppSde,
+                [
+                    -2.563_184_517,
+                    0.673_499_606,
+                    -0.844_072_428,
+                    -0.144_007_055,
+                    0.007_762_643,
+                    0.004_782_616,
+                ],
+            ),
+            (
+                Solver::Dpmpp2mSde,
+                [
+                    -2.080_871_281,
+                    0.275_751_459,
+                    -0.208_524_588,
+                    -0.086_003_231,
+                    -0.016_627_016,
+                    -0.001_070_866,
+                ],
+            ),
+            (
+                Solver::Dpmpp3mSde,
+                [
+                    -2.080_871_281,
+                    0.122_555_243,
+                    0.534_288_353,
+                    0.003_314_858,
+                    -0.781_485_746,
+                    -0.181_274_564,
+                ],
+            ),
+            (
+                Solver::Dpmpp2sAncestral,
+                [
+                    -2.248_997_374,
+                    1.003_573_678,
+                    -0.274_296_877,
+                    -0.056_439_244,
+                    0.004_040_498,
+                    0.003_889_304,
+                ],
+            ),
+        ];
+        for (solver, want) in cases {
+            let t = KSteps::of(solver, &sched.sigmas).unwrap().unwrap();
+            let read = evaluations(solver, &sched, Some(&trained())).unwrap();
+            let two = read.is_some();
+            let read = read.unwrap_or_else(|| sched.clone());
+            assert_eq!(t.x.len(), read.steps() as usize, "{solver:?}");
+            let at: Vec<f64> = read.sigmas.iter().map(|&s| sigma_of(s)).collect();
+            let (mut x, mut last, mut landed) = (0.7 * SIGMAS[0] / (1.0 + SIGMAS[0]), 0.0, vec![]);
+            let (mut before, mut older, mut held) = (0.0, 0.0, 0.0);
+            for k in 0..t.x.len() {
+                let sigma = at[k];
+                let now = 0.8 * (0.3 * x * (1.0 + sigma)).tanh() + 0.1 * sigma.sin();
+                // (an ancestral 2S's noise is its whole step's)
+                let from = if solver == Solver::Dpmpp2sAncestral && k % 2 == 1 {
+                    at[k - 1]
+                } else {
+                    sigma
+                };
+                let fresh = if at[k + 1] < from {
+                    noise(from, at[k + 1])
+                } else {
+                    0.0
+                };
+                let to = [
+                    (&t.x, x),
+                    (&t.start, last),
+                    (&t.now, now),
+                    (&t.before, before),
+                    (&t.older, older),
+                    (&t.fresh, fresh),
+                    (&t.held, held),
+                ]
+                .iter()
+                .map(|(table, of)| f64::from(table[k]) * of)
+                .sum();
+                (last, x, older, before, held) = (x, to, before, now, fresh);
+                if !two || k % 2 == 1 || k + 1 == t.x.len() {
+                    landed.push(x * (1.0 + at[k + 1]));
+                }
+            }
+            assert_eq!(landed.len(), want.len(), "{solver:?}");
+            for (got, want) in landed.iter().zip(want) {
+                assert!(
+                    (got - want).abs() < 2e-5,
+                    "{solver:?}: {landed:?}, not {want:?}"
+                );
+            }
+        }
+        // From pure noise there is no `σ` to step from.
+        assert!(KSteps::of(Solver::DpmppSde, &[1.0, 0.5, 0.0]).is_err());
+        assert_eq!(KSteps::of(Solver::Euler, &[0.9, 0.5, 0.0]), Ok(None));
+    }
+
+    // k-diffusion 0.1.1's `DiscreteSchedule` and `get_sigmas_karras` over
+    // the same betas.
+    #[test]
+    fn a_sigma_between_the_trained_ones_is_read_as_k_diffusion_does() {
+        let trained = trained();
+        for (sigma, timestep) in [
+            (14.0, 991.884_418),
+            (5.0, 795.173_078),
+            (0.5, 169.314_771),
+            (0.03, 0.080_863),
+            (20.0, 999.0),
+            (0.01, 0.0),
+        ] {
+            let got = trained.timestep(sigma);
+            assert!(
+                (got - timestep).abs() < 1e-3,
+                "{sigma}: {got}, not {timestep}"
+            );
+        }
+        let sched = trained.karras(6);
+        assert_eq!((sched.steps(), sched.timesteps.len()), (6, 7));
+        let want = [
+            14.614_642, 6.082_156, 2.232_160, 0.692_573, 0.169_758, 0.029_167, 0.0,
+        ];
+        for (got, want) in sched.sigmas.iter().map(|&s| sigma_of(s)).zip(want) {
+            assert!((got - want).abs() < 2e-5, "{got}, not {want}");
+        }
+        assert!((sched.timesteps[0] - 999.0).abs() < 1e-3);
+        assert!(sched.timesteps[5].abs() < 1e-3);
+        assert_eq!(trained.karras(1).steps(), 1);
+        // Half way along a step is read between two whole timesteps; the
+        // step onto 0 is one evaluation.
+        let read = evaluations(Solver::DpmppSde, &sched, Some(&trained))
+            .unwrap()
+            .unwrap();
+        assert_eq!((read.steps(), read.timesteps.len()), (11, 12));
+        assert!(
+            (trained.timestep((14.614_642f64 * 6.082_156).sqrt()) - f64::from(read.timesteps[1]))
+                .abs()
+                < 1e-3
+        );
+        assert!(evaluations(Solver::DpmppSde, &sched, None).is_err());
+        let read = evaluations(Solver::Dpmpp2sAncestral, &sched, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.sigmas[1..3], [sched.sigmas[1]; 2]);
+        assert_eq!(read.timesteps[1..3], [sched.timesteps[1]; 2]);
+        // A model states its betas whole, or none.
+        let of = |sampling: serde_json::Value| {
+            TrainedSigmas::of(&serde_json::json!({ "sampling": sampling }))
+        };
+        assert_eq!(of(serde_json::json!({})), Ok(None));
+        for wrong in [
+            serde_json::json!({"kind": "cosine"}),
+            serde_json::json!({"kind": "scaled_linear", "start": 0.1, "end": 0.2}),
+        ] {
+            assert!(of(serde_json::json!({ "betas": wrong })).is_err());
+        }
     }
 
     #[test]

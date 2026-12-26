@@ -1115,14 +1115,32 @@ const NO_STEPS: [(&str, &str); 4] = [
 
 /// The epsilon models a request may name a `sampler` of state which (`sampling.solvers`), each
 /// one the driver steps a flow with by its name alone (`inferlet::model::Solver::offered`), its
-/// release's own, Euler, among them; they state no schedule fact, so the driver steps a flow.
+/// release's own, Euler, among them; they state no schedule fact, so the driver steps a flow. Beside
+/// them stand the betas a `_karras` one's sigmas, and a stochastic step's half way, are read from.
 #[test]
 fn an_epsilon_program_states_the_solvers_a_request_may_name() {
     for entry in ["sdxl(size=base_1p0)", "sd15(size=base)"] {
         let meta = meta(&opened(entry));
         assert_eq!(
             meta["sampling"]["solvers"],
-            serde_json::json!(["euler", "euler_ancestral", "dpmpp_2m"]),
+            serde_json::json!([
+                "euler",
+                "euler_ancestral",
+                "dpmpp_2m",
+                "dpmpp_2m_karras",
+                "dpmpp_sde",
+                "dpmpp_sde_karras",
+                "dpmpp_2m_sde",
+                "dpmpp_2m_sde_karras",
+                "dpmpp_3m_sde_karras",
+                "dpmpp_2s_ancestral",
+                "dpmpp_2s_ancestral_karras"
+            ]),
+            "{entry}"
+        );
+        assert_eq!(
+            meta["sampling"]["betas"],
+            serde_json::json!({"kind": "scaled_linear", "start": 0.00085, "end": 0.012, "train_steps": 1000}),
             "{entry}"
         );
         assert!(meta["sampling"]["solver"].is_null(), "{entry}");
