@@ -5,8 +5,10 @@
 
 pub mod ids;
 pub mod system;
+mod v7;
 
 use crate::args::Args;
+use crate::tools::xml::{definition as retojson, tojson};
 use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 use inferlet::date::ymd;
@@ -189,19 +191,13 @@ impl Variant {
         let tools: &[String] = if self.tools { &req.tools } else { &[] };
         let mut p = Pieces::new();
         if matches!(self.format, Format::V7 | Format::V15) {
-            p.control(BOS);
-            if let Some(text) = &default {
-                p.control("[SYSTEM_PROMPT]")
-                    .control(text)
-                    .control("[/SYSTEM_PROMPT]")
-                    .close();
-            }
+            self.opening(&mut p, default.as_deref());
             if self.format == Format::V15 {
-                v15(&mut p, &turns, tools, &v15_settings(req)?);
+                v15(self, &mut p, &turns, tools, &v15_settings(req)?);
             } else {
                 self.v7(&mut p, &turns, tools)?;
             }
-            p.close();
+            self.cue(&mut p, false);
             return Ok(p);
         }
 
@@ -304,12 +300,7 @@ impl Variant {
         let last_user = turns.iter().rposition(|t| t.role == Role::User);
         for (at, turn) in turns.iter().enumerate() {
             match turn.role {
-                Role::System => {
-                    p.control("[SYSTEM_PROMPT]")
-                        .data(&turn.text())
-                        .control("[/SYSTEM_PROMPT]")
-                        .close();
-                }
+                Role::System => self.system(p, &turn.text()),
                 Role::User => {
                     if last_user == Some(at) && !tools.is_empty() {
                         let tools = tools.iter().map(|tool| v7_tool(tool)).collect();
@@ -317,23 +308,9 @@ impl Variant {
                             .data(&tojson(&Value::Array(tools)))
                             .control("[/AVAILABLE_TOOLS]");
                     }
-                    p.control("[INST]");
-                    for (pictures, text) in &turn.parts {
-                        for span in *pictures {
-                            p.span(span.clone());
-                        }
-                        p.data(text);
-                    }
-                    p.control("[/INST]");
+                    self.user_parts(p, &turn.parts);
                 }
-                Role::Assistant => {
-                    p.data(&turn.text());
-                    if !turn.calls.is_empty() {
-                        p.control(TOOL_CALLS);
-                        calls(p, &turn.calls, &mut ids);
-                    }
-                    p.control(EOS).close();
-                }
+                Role::Assistant => v7::assistant(p, &turn.text(), &turn.calls, &mut ids),
                 Role::Tool => {
                     p.control("[TOOL_RESULTS]")
                         .control(&ids.answer(turn.message)?)
@@ -510,19 +487,14 @@ fn v1(p: &mut Pieces, turns: &[Turn], system: Option<&str>) {
 /// V15's turns: V7's, with the tools and the `settings` ahead of the first
 /// user turn, reasoning replayed, calls without ids and each run of results
 /// in the order of the calls they answer.
-fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
+fn v15(variant: &Variant, p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
     let first_user = turns.iter().position(|t| t.role == Role::User);
     let mut called: Vec<&str> = Vec::new();
     let mut at = 0;
     while at < turns.len() {
         let turn = &turns[at];
         match turn.role {
-            Role::System => {
-                p.control("[SYSTEM_PROMPT]")
-                    .data(&turn.text())
-                    .control("[/SYSTEM_PROMPT]")
-                    .close();
-            }
+            Role::System => variant.system(p, &turn.text()),
             Role::User => {
                 if first_user == Some(at) {
                     if !tools.is_empty() {
@@ -535,14 +507,7 @@ fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
                         .data(settings)
                         .control("[/MODEL_SETTINGS]");
                 }
-                p.control("[INST]");
-                for (pictures, text) in &turn.parts {
-                    for span in *pictures {
-                        p.span(span.clone());
-                    }
-                    p.data(text);
-                }
-                p.control("[/INST]");
+                variant.user_parts(p, &turn.parts);
             }
             Role::Assistant => {
                 let reasoning = &turn.message.reasoning;
@@ -757,26 +722,5 @@ fn parse_v15_calls(text: &str) -> Option<CallList> {
         .collect()
 }
 
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
-/// JSON text as `tojson` writes it; text that is not JSON stays.
-fn retojson(text: &str) -> String {
-    serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
-}
+#[cfg(test)]
+mod turn_parts_tests;
