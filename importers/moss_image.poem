@@ -1,0 +1,91 @@
+# How a release of MOSS-Image is read onto the program
+# `models/moss_image.poem` makes: OpenMOSS' diffusers pipeline, its DiT under
+# `dit.`, its Qwen 3.5 text encoder under `te.` (transformers'
+# `Qwen3_5Model`, its vision tower passed over) and its VAE, FLUX.2's, under
+# `vae.`. Each weight is read under its canonical name, the path of its field
+# in the model's state. Read against, by its config and every tensor's name
+# and shape:
+#   5b   OpenMOSS-Team/MOSS-Image-SFT, OpenMOSS-Team/MOSS-Image-Base
+# A DiT saved by ComfyUI is read in the release's place, under
+# `model.diffusion_model.`: its blocks' q, k and v are one tensor, and its
+# blocks' projections may be ComfyUI's rotated int8.
+
+load("../models/moss_image.poem", "config")
+load("./flux2.poem", "read_vae")
+load("./lib/codec.poem", "convrot_read", "convrot_stored", "told")
+load("./lib/staged.poem", _staged = "reads")
+load("./qwen35.poem", "read_safetensors")
+
+COMFY = "dit.model.diffusion_model."
+
+def checkpoints_of(c):
+    def biased(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def rows(b, reads, legs, name, each):
+        """The projections `legs`, `each` rows of the tensor `name` in turn."""
+        if convrot_stored(name):
+            convrot_read(b, reads, legs, name)
+        elif len(legs) == 1:
+            reads.read(legs[0], name)
+        else:
+            for i, w in enumerate(legs):
+                reads.read_over(w, name, lambda e: e.slice(0, i * each, each))
+
+    def read_dit(b, reads, d, p):
+        biased(reads, d.x_embed, p + "video_embedder")
+        biased(reads, d.context_embed, p + "text_embedder.proj")
+        for i, l in enumerate(d.refiner):
+            n = lambda leaf: "{}text_embedder.blocks.{}.{}".format(p, i, leaf)
+            reads.read(l.norm1.w, n("norm1.weight"))
+            biased(reads, l.qkv, n("qkv"))
+            reads.read(l.q_norm.w, n("q_norm.weight"))
+            reads.read(l.k_norm.w, n("k_norm.weight"))
+            biased(reads, l.out, n("proj"))
+            reads.read(l.norm2.w, n("norm2.weight"))
+            biased(reads, l.ffn_gate, n("ffn_gate"))
+            biased(reads, l.ffn_up, n("ffn_up"))
+            biased(reads, l.ffn_down, n("ffn_down"))
+        biased(reads, d.t_embed_1, p + "time_embedding.0")
+        biased(reads, d.t_embed_2, p + "time_embedding.2")
+        biased(reads, d.modulation, p + "shared_block_modulation")
+        for i, l in enumerate(d.blocks):
+            n = lambda leaf: "{}layers.{}.{}.weight".format(p, i, leaf)
+            reads.read(l.norm1.w, n("norm1"))
+            rows(b, reads, [l.out], n("proj.o"), c.dim)
+            if has(n("proj.qkv")):
+                rows(b, reads, [l.q, l.k, l.v], n("proj.qkv"), c.dim)
+            else:
+                for leg, name in [(l.q, "q"), (l.k, "k"), (l.v, "v")]:
+                    rows(b, reads, [leg], n("proj." + name), c.dim)
+            reads.read(l.q_norm.w, n("q_norm"))
+            reads.read(l.k_norm.w, n("k_norm"))
+            reads.read(l.norm2.w, n("norm2"))
+            # The up side's rows first, then the gate's.
+            rows(b, reads, [l.ffn_up, l.ffn_gate], n("proj.ffn_up_gate"), c.inter)
+            rows(b, reads, [l.ffn_down], n("proj.ffn_down"), c.dim)
+        reads.read(d.norm_out.w, p + "final_norm_video.weight")
+        biased(reads, d.mod_out, p + "video_head_modulation")
+        reads.read(d.proj_out, p + "final_linear_video.weight")
+
+    def read(b, m):
+        reads = _staged(b)
+        read_dit(b, reads, m.dit, COMFY if has(COMFY + "video_embedder.weight") else "dit.")
+        read_safetensors(b, m.te, "te.language_model.", None, False)
+        read_vae(reads, m.vae)
+
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda checkpoint: has("dit.shared_block_modulation.weight") or has(COMFY + "shared_block_modulation.weight"),
+            extra = read,
+        ),
+    ]
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    return checkpoints_of(config(**m.args))

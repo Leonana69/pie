@@ -422,7 +422,9 @@ def vae(c):
         bn_mean = weight([in_ch]),
         quant_conv = conv3d(2 * vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
-        decoder = vae_decoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
+        # (a release may ship a decoder narrower than its encoder:
+        # AutoencoderKLFlux2's `decoder_block_out_channels`)
+        decoder = vae_decoder(getattr(c, "vae_decoder_blocks", c.vae_blocks), c.vae_layers_per_block, c.vae_groups),
         encoder = vae_encoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups, pixels = c.largest),
     )
 
