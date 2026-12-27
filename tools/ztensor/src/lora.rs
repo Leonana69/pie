@@ -157,9 +157,102 @@ fn layers(source: &ztensor::Source) -> Result<BTreeMap<&str, Layer<'_>>> {
     Ok(layers)
 }
 
+/// A part of a LoRA's layer a program holds as a weight of its own: its rows
+/// and columns there.
+#[derive(Debug)]
+struct Part {
+    weight: poem::Weight,
+    rows: (u64, u64),
+    columns: (u64, u64),
+}
+
+/// The rows and the columns a weight is of a layer, `None` for all of them.
+type Cut = [Option<(u64, u64)>; 2];
+
+/// What an importer states a weight by, read: its layer, and the rows and
+/// columns of it that the weight is, `None` for all.
+///
+/// `layer.weight` is the whole, `layer.weight[0:8]` eight of its rows,
+/// `layer.weight[:, 0:8]` eight of its columns, `layer.weight[:, 3]` the one.
+fn stated_part(name: &str) -> Result<Option<(&str, Cut)>> {
+    let (whole, cut) = match name
+        .strip_suffix(']')
+        .and_then(|name| name.rsplit_once('['))
+    {
+        Some((whole, cut)) => (whole, Some(cut)),
+        None => (name, None),
+    };
+    // (a norm's scale and a bias are no product of factors)
+    let Some(layer) = whole.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let run = |text: &str| {
+        let (from, to) = match text.split_once(':') {
+            Some((from, to)) => (from.parse().ok()?, to.parse().ok()?),
+            None => {
+                let at: u64 = text.parse().ok()?;
+                (at, at.checked_add(1)?)
+            }
+        };
+        (from < to).then_some((from, to))
+    };
+    let cut = match cut {
+        None => Some([None, None]),
+        Some(cut) => match cut.strip_prefix(":, ") {
+            Some(columns) => run(columns).map(|columns| [None, Some(columns)]),
+            None => run(cut).map(|rows| [Some(rows), None]),
+        },
+    };
+    let cut = cut.ok_or_else(|| anyhow!("`{name}` is no part of a layer"))?;
+    Ok(Some((layer, cut)))
+}
+
+impl Part {
+    /// The part `[rows, columns]` of a layer that `weight` is; `None` for one
+    /// of another shape, which no product of factors adds to.
+    fn of(weight: poem::Weight, cut: Cut) -> Option<Part> {
+        let [rows, columns] = match (&weight.shape[..], cut) {
+            (&[rows, columns], _) => [rows, columns],
+            // (one column of a layer is a weight of one axis)
+            (&[rows], [_, Some((from, to))]) if to - from == 1 => [rows, 1],
+            _ => return None,
+        };
+        let [rows, columns] =
+            [(cut[0], rows), (cut[1], columns)].map(|(cut, held)| cut.unwrap_or((0, held)));
+        Some(Part {
+            weight,
+            rows,
+            columns,
+        })
+    }
+
+    fn sides(&self) -> [u64; 2] {
+        [self.rows, self.columns].map(|(from, to)| to - from)
+    }
+
+    fn meets(&self, other: &Part) -> bool {
+        let over = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
+        over(self.rows, other.rows) && over(self.columns, other.columns)
+    }
+}
+
+/// The rows and columns of the layer `parts` are, where they are it whole:
+/// each of its places in one of them, and each part as large as its weight.
+fn sides_of(parts: &[Part]) -> Option<[u64; 2]> {
+    let rows = parts.iter().map(|part| part.rows.1).max()?;
+    let columns = parts.iter().map(|part| part.columns.1).max()?;
+    let area = |[rows, columns]: [u64; 2]| rows * columns;
+    let whole = (parts.iter().enumerate()).all(|(at, part)| {
+        area(part.sides()) == part.weight.shape.iter().product::<u64>()
+            && parts[..at].iter().all(|other| !part.meets(other))
+    });
+    let held: u64 = parts.iter().map(|part| area(part.sides())).sum();
+    (whole && held == rows * columns).then_some([rows, columns])
+}
+
 /// The weights a program takes a LoRA's layers for, each layer as
-/// [`spelled`].
-struct Names(BTreeMap<String, poem::Weight>);
+/// [`spelled`]: one, or the parts of it that are each a weight.
+struct Names(BTreeMap<String, Vec<Part>>);
 
 impl Names {
     /// Those `program`'s importer states; None where it states none.
@@ -167,27 +260,31 @@ impl Names {
         let Some(stated) = program.lora_names()? else {
             return Ok(None);
         };
-        let mut names: BTreeMap<String, poem::Weight> = BTreeMap::new();
+        let mut names: BTreeMap<String, Vec<Part>> = BTreeMap::new();
         for (name, weight) in stated {
-            // (a norm's scale and a bias are no product of factors)
-            let Some(layer) = name.strip_suffix(".weight") else {
+            let read = stated_part(&name).with_context(|| program.entry().to_string())?;
+            let Some((layer, cut)) = read else { continue };
+            let Some(part) = Part::of(weight, cut) else {
                 continue;
             };
-            if weight.shape.len() != 2 {
-                continue;
+            let parts = names.entry(spelled(layer)).or_default();
+            // (several names are often spelled alike)
+            let same = |held: &Part| {
+                held.weight.name == part.weight.name
+                    && (held.rows, held.columns) == (part.rows, part.columns)
+            };
+            if !parts.iter().any(same) {
+                parts.push(part);
             }
-            let layer = spelled(layer);
-            match names.get(&layer) {
-                Some(other) if other.name != weight.name => bail!(
-                    "`{}`: a LoRA's `{layer}` is both `{}` and `{}`",
+        }
+        for (layer, parts) in &names {
+            if sides_of(parts).is_none() {
+                let held: Vec<&str> = parts.iter().map(|part| &*part.weight.name).collect();
+                bail!(
+                    "`{}`: a LoRA's `{layer}` is stated as `{}`, which are not it whole and once",
                     program.entry(),
-                    other.name,
-                    weight.name
-                ),
-                Some(_) => {}
-                None => {
-                    names.insert(layer, weight);
-                }
+                    held.join("` and `")
+                );
             }
         }
         Ok(Some(Names(names)))
@@ -473,14 +570,14 @@ struct Landed<'a> {
     bytes: Cow<'a, [u8]>,
 }
 
-/// The planes `layer`'s LoRA lands on `weight` as.
+/// The planes `layer`'s LoRA lands as, on the weights that are its `parts`.
 fn landed<'a>(
     source: &'a ztensor::Source,
     stated: &Stated,
     name: &str,
     layer: &Layer<'_>,
-    weight: &poem::Weight,
-) -> Result<[Landed<'a>; 2]> {
+    parts: &[Part],
+) -> Result<Vec<Landed<'a>>> {
     let (Some(down), Some(up)) = (layer.down, layer.up) else {
         bail!("it holds one factor of `{name}`'s two, or its `alpha` alone");
     };
@@ -494,7 +591,10 @@ fn landed<'a>(
     let (Some([rank, columns]), Some([rows, across])) = (sides(&down), sides(&up)) else {
         bail!("its `{name}` is no pair of matrices");
     };
-    if rank == 0 || across != rank || [rows, columns] != weight.shape[..] {
+    let Some(whole) = sides_of(parts) else {
+        bail!("its `{name}` is no weight of the model");
+    };
+    if rank == 0 || across != rank || [rows, columns] != whole {
         let made_for = made_for(source).map_or_else(
             || "it was made for another model".to_string(),
             |base| format!("its file says it was made for `{base}`"),
@@ -503,8 +603,8 @@ fn landed<'a>(
             "its `{name}` is {:?} x {:?}, and `{}` is {:?}: {made_for}",
             up.shape(),
             down.shape(),
-            weight.name,
-            weight.shape
+            parts[0].weight.name,
+            whole
         );
     }
     let scale = match layer.alpha {
@@ -535,21 +635,49 @@ fn landed<'a>(
             }
         }
     };
-    let [at_a, at_b] = PLANES.map(|plane| format!("{}{plane}", weight.name));
-    Ok([
-        Landed {
+    let bytes_of = |leaf| if leaf == Leaf::F32 { 4 } else { 2 };
+    let mut planes = Vec::with_capacity(2 * parts.len());
+    for part in parts {
+        // A part's rows are the second factor's, its columns the first's.
+        let down = columns_of(&down, columns, part.columns, bytes_of(a))?;
+        let pitch = rank * bytes_of(b);
+        let run = usize::try_from(part.rows.0 * pitch)?..usize::try_from(part.rows.1 * pitch)?;
+        let up = match &up {
+            Cow::Borrowed(all) => Cow::Borrowed(&all[run]),
+            Cow::Owned(all) => Cow::Owned(all[run].to_vec()),
+        };
+        let [at_a, at_b] = PLANES.map(|plane| format!("{}{plane}", part.weight.name));
+        let [rows, columns] = part.sides();
+        planes.push(Landed {
             name: at_a,
             shape: [rank, columns],
             leaf: a,
             bytes: down,
-        },
-        Landed {
+        });
+        planes.push(Landed {
             name: at_b,
             shape: [rows, rank],
             leaf: b,
             bytes: up,
-        },
-    ])
+        });
+    }
+    Ok(planes)
+}
+
+/// The columns `from..to` of the rows `all` holds, each of `columns`.
+fn columns_of<'a>(
+    all: &Cow<'a, [u8]>,
+    columns: u64,
+    (from, to): (u64, u64),
+    element: u64,
+) -> Result<Cow<'a, [u8]>> {
+    if (from, to) == (0, columns) {
+        return Ok(all.clone());
+    }
+    let pitch: usize = (columns * element).try_into()?;
+    let run = usize::try_from(from * element)?..usize::try_from(to * element)?;
+    let rows = all.chunks_exact(pitch);
+    Ok(rows.flat_map(|row| &row[run.clone()]).copied().collect())
 }
 
 /// Imports the LoRA `opened`, of `source`, as `args` ask.
@@ -579,14 +707,16 @@ pub fn import(
         let mut planes = Vec::with_capacity(2 * layers.len());
         let mut landed_by: BTreeMap<&str, &str> = BTreeMap::new();
         for (name, layer) in &layers {
-            let weight = &target.names.0[&spelled(name)];
-            if let Some(other) = landed_by.insert(&weight.name, name) {
-                bail!(
-                    "its `{other}` and `{name}` are one layer, `{}`",
-                    weight.name
-                );
+            let parts = &target.names.0[&spelled(name)];
+            for Part { weight, .. } in parts {
+                if let Some(other) = landed_by.insert(&weight.name, name) {
+                    bail!(
+                        "its `{other}` and `{name}` are one layer, `{}`",
+                        weight.name
+                    );
+                }
             }
-            planes.extend(landed(opened, &stated, name, layer, weight)?);
+            planes.extend(landed(opened, &stated, name, layer, parts)?);
         }
         Ok((target.spelling, layers.len(), planes))
     };
@@ -848,6 +978,92 @@ mod tests {
         std::fs::write(peft.join("adapter_config.json"), config).unwrap();
         imported(&peft, "sdxl.poem", &out).unwrap();
         assert_eq!(planes(&out)["unet.mid_attn.blocks.0.attn2_k.lora_b"].2, 3.0);
+    }
+
+    /// A layer the model holds as a weight a column lands on each: its column
+    /// of the first factor, the whole of the second.
+    #[test]
+    fn a_layer_of_several_weights_lands_on_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, out) = (dir.path().join("a.safetensors"), dir.path().join("a.zt"));
+        let stem = "transformer.text_fusion.projector";
+        let [down, up, alpha] =
+            [".lora_A.weight", ".lora_B.weight", ".alpha"].map(|end| format!("{stem}{end}"));
+        let tensors: [Tensor<'_>; 3] = [
+            (&down, Leaf::BF16, &[2, 12], 3.0),
+            (&up, Leaf::BF16, &[1, 2], 5.0),
+            (&alpha, Leaf::F32, &[], 1.0),
+        ];
+        release(&from, &[], &tensors);
+        imported(&from, "krea2.poem", &out).unwrap();
+        let held = planes(&out);
+        assert_eq!(held.len(), 24);
+        for tap in 0..12 {
+            let of = |plane: &str| held[&format!("dit.txtfusion.proj_w.{tap}{plane}")].clone();
+            assert_eq!(of(".lora_a"), (vec![2, 1], Leaf::BF16, 3.0));
+            assert_eq!(of(".lora_b"), (vec![1, 2], Leaf::BF16, 2.5));
+        }
+        let short: [Tensor<'_>; 2] = [
+            (&down, Leaf::BF16, &[2, 11], 3.0),
+            (&up, Leaf::BF16, &[1, 2], 5.0),
+        ];
+        release(&from, &[], &short);
+        let why = format!("{:#}", imported(&from, "krea2.poem", &out).unwrap_err());
+        assert!(why.contains("[1, 12]"), "{why}");
+    }
+
+    /// The parts of a layer an importer states are read as they are written,
+    /// each with its own rows or columns, and are to be it whole and once.
+    #[test]
+    fn a_layers_parts_are_it_whole_and_once() {
+        let part = |name: &str, shape: &[u64]| {
+            let (layer, cut) = stated_part(name).unwrap().unwrap();
+            assert_eq!(layer, "x");
+            Part::of(
+                poem::Weight::sym("w", shape.to_vec(), poem::Dtype::Bf16),
+                cut,
+            )
+            .unwrap()
+        };
+        let halves = || {
+            vec![
+                part("x.weight[0:4]", &[4, 6]),
+                part("x.weight[4:8]", &[4, 6]),
+            ]
+        };
+        assert_eq!(sides_of(&halves()), Some([8, 6]));
+        let beside = [
+            part("x.weight[:, 0:2]", &[3, 2]),
+            part("x.weight[:, 2]", &[3]),
+        ];
+        assert_eq!(sides_of(&beside), Some([3, 3]));
+        assert_eq!(sides_of(&[part("x.weight", &[8, 6])]), Some([8, 6]));
+        for wrong in [
+            vec![part("x.weight[4:8]", &[4, 6])],
+            vec![
+                part("x.weight[0:4]", &[4, 6]),
+                part("x.weight[2:6]", &[4, 6]),
+            ],
+            vec![part("x.weight[0:4]", &[5, 6])],
+            vec![part("x.weight", &[8, 6]), part("x.weight[0:4]", &[4, 6])],
+            vec![],
+        ] {
+            assert_eq!(sides_of(&wrong), None, "{wrong:?}");
+        }
+        for wrong in [
+            "x.weight[4:4]",
+            "x.weight[a]",
+            "x.weight[:, 1:]",
+            "x.weight[1, 2]",
+        ] {
+            assert!(stated_part(wrong).is_err(), "{wrong}");
+        }
+        assert!(stated_part("x.bias").unwrap().is_none());
+
+        // Rows are cut off the second factor, columns off the first.
+        let all = Cow::Owned((0u8..12).collect::<Vec<_>>());
+        let cut = columns_of(&all, 3, (1, 3), 2).unwrap();
+        assert_eq!(cut.as_ref(), [2, 3, 4, 5, 8, 9, 10, 11]);
     }
 
     /// What is no plain LoRA of the model is refused by what it is, before

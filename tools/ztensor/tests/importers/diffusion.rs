@@ -1436,3 +1436,93 @@ fn flux2_vae(t: &mut crate::common::Tensors, encoder: [usize; 4], decoder: [usiz
     }
     conv(t, "decoder.conv_out", 3, decoder[0], 3);
 }
+
+/// A LoRA of Krea 2 names every layer of its transformer as either codebase
+/// does, whatever the tool puts before them; the projector over the encoder's
+/// taps, one row there, is a weight a tap here.
+#[test]
+fn krea2_loras_name_its_layers() {
+    let program = crate::common::program("krea2.poem", &["size=12b"]);
+    let names = (program.lora_names())
+        .expect("its importer names them")
+        .expect("it reads LoRAs");
+    let is = |name: &str, weight: &str, shape: &[u64]| {
+        for tool in ["diffusion_model.", "lora_unet_", "transformer.", ""] {
+            let held = &names[&format!("{tool}{name}")];
+            assert_eq!((&*held.name, &held.shape[..]), (weight, shape), "{name}");
+        }
+    };
+    for (own, theirs, weight, shape) in [
+        ("first", "img_in", "dit.first.w", [6144, 64]),
+        (
+            "tmlp.2",
+            "time_embed.linear_2",
+            "dit.tmlp_2.w",
+            [6144, 6144],
+        ),
+        ("tproj.1", "time_mod_proj", "dit.tproj.w", [36864, 6144]),
+        (
+            "txtmlp.1",
+            "txt_in.linear_1",
+            "dit.txtfusion.txt_fc1.w",
+            [6144, 2560],
+        ),
+        (
+            "last.linear",
+            "final_layer.linear",
+            "dit.last_linear.w",
+            [64, 6144],
+        ),
+        (
+            "blocks.27.attn.wv",
+            "transformer_blocks.27.attn.to_v",
+            "dit.blocks.27.wv",
+            [1536, 6144],
+        ),
+        (
+            "blocks.0.attn.wo",
+            "transformer_blocks.0.attn.to_out.0",
+            "dit.blocks.0.wo",
+            [6144, 6144],
+        ),
+        (
+            "blocks.3.mlp.down",
+            "transformer_blocks.3.ff.down",
+            "dit.blocks.3.mlp.down",
+            [6144, 16384],
+        ),
+        (
+            "txtfusion.refiner_blocks.1.attn.gate",
+            "text_fusion.refiner_blocks.1.attn.to_gate",
+            "dit.txtfusion.refiners.1.gate",
+            [2560, 2560],
+        ),
+        (
+            "txtfusion.layerwise_blocks.0.mlp.up",
+            "text_fusion.layerwise_blocks.0.ff.up",
+            "dit.txtfusion.layerwise.0.mlp.up",
+            [6912, 2560],
+        ),
+    ] {
+        is(&format!("{own}.weight"), weight, &shape);
+        is(&format!("{theirs}.weight"), weight, &shape);
+    }
+    for tap in 0..12 {
+        let weight = format!("dit.txtfusion.proj_w.{tap}");
+        is(
+            &format!("txtfusion.projector.weight[:, {tap}]"),
+            &weight,
+            &[1],
+        );
+        is(
+            &format!("text_fusion.projector.weight[:, {tap}]"),
+            &weight,
+            &[1],
+        );
+    }
+    // Every product of the transformer, and nothing else.
+    let mut held: Vec<&str> = names.values().map(|weight| &*weight.name).collect();
+    held.sort_unstable();
+    held.dedup();
+    assert_eq!(held.len(), 8 * (28 + 2 + 2) + 7 + 12);
+}

@@ -4,7 +4,7 @@
 
 load("./lib/codec.poem", "told", "weight")
 load("../models/krea2.poem", "config")
-load("./lib/staged.poem", "via")
+load("./lib/staged.poem", "reads", "via")
 
 def checkpoints_of(c):
 
@@ -168,3 +168,52 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(c)
+
+def loras(b, s, m):
+    """The names a LoRA of the family gives the weights it adds to, those of
+    its transformer alone: Krea's own names and diffusers'. Before them stands what the tool that wrote it puts there:
+    kohya's `lora_unet_`, ComfyUI's `diffusion_model.`, diffusers'
+    `transformer.`, or nothing. A `.` in one stands for kohya's `_` too."""
+    r = reads(b)
+    d = s.dit
+    fusion = d.txtfusion
+
+    def layer(w, names):
+        for name in names:
+            for p in ["diffusion_model.", "lora_unet_", "transformer.", ""]:
+                r.read(w, p + name)
+
+    def block(w, own, theirs):
+        for leg, a, z in [
+            (w.wq, "attn.wq", "attn.to_q"),
+            (w.wk, "attn.wk", "attn.to_k"),
+            (w.wv, "attn.wv", "attn.to_v"),
+            (w.wo, "attn.wo", "attn.to_out.0"),
+            (w.wo, "attn.wo", "attn.to_out"),
+            (w.gate, "attn.gate", "attn.to_gate"),
+            (w.mlp.gate, "mlp.gate", "ff.gate"),
+            (w.mlp.up, "mlp.up", "ff.up"),
+            (w.mlp.down, "mlp.down", "ff.down"),
+        ]:
+            layer(leg, [own + a + ".weight", theirs + z + ".weight"])
+
+    for proj, own, theirs in [
+        (d.first, "first", "img_in"),
+        (d.tmlp_0, "tmlp.0", "time_embed.linear_1"),
+        (d.tmlp_2, "tmlp.2", "time_embed.linear_2"),
+        (d.tproj, "tproj.1", "time_mod_proj"),
+        (fusion.txt_fc1, "txtmlp.1", "txt_in.linear_1"),
+        (fusion.txt_fc2, "txtmlp.3", "txt_in.linear_2"),
+        (d.last_linear, "last.linear", "final_layer.linear"),
+    ]:
+        layer(proj.w, [own + ".weight", theirs + ".weight"])
+
+    # One row over the taps, each a weight of its own here.
+    for i, w in enumerate(fusion.proj_w):
+        layer(w, [at + ".projector.weight[:, {}]".format(i) for at in ["txtfusion", "text_fusion"]])
+    for own, blocks in [("layerwise_blocks", fusion.layerwise), ("refiner_blocks", fusion.refiners)]:
+        for i, w in enumerate(blocks):
+            at = "{}.{}.".format(own, i)
+            block(w, "txtfusion." + at, "text_fusion." + at)
+    for i, w in enumerate(d.blocks):
+        block(w, "blocks.{}.".format(i), "transformer_blocks.{}.".format(i))
