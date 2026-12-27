@@ -25,10 +25,10 @@ pub const STOPS: [&str; 2] = ["<|eot|>", "<|end_of_text|>"];
 
 pub const BOS: &str = "<|begin_of_text|>";
 
-const START: &str = "<|start|>";
-const MESSAGE: &str = "<|message|>";
+pub const START: &str = "<|start|>";
+pub const MESSAGE: &str = "<|message|>";
 const EOT: &str = "<|eot|>";
-const EOM: &str = "<|eom|>";
+pub const EOM: &str = "<|eom|>";
 
 /// How a call is spelled in a message to its tool.
 pub const SHAPE: Shape = Shape {
@@ -146,7 +146,7 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
     p.control(BOS);
 
     let (instructions, first) = match req.messages.first() {
-        Some(m) if m.role == Role::System => (instructions(&m.content), 1),
+        Some(m) if m.role == Role::System => (instructions(&esc(&m.content)), 1),
         _ => (String::new(), 0),
     };
     let (year, month, day) = ymd(time);
@@ -205,11 +205,8 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
     Ok(p)
 }
 
-/// A leading system message's text as the template states it: escaped, its
-/// reasoning effort spelled as the strength the model knows.
 fn instructions(text: &str) -> String {
-    esc(text)
-        .replace("Reasoning effort", "Reasoning strength")
+    text.replace("Reasoning effort", "Reasoning strength")
         .replace("Reasoning Effort", "Reasoning Strength")
         .replace("reasoning effort", "reasoning strength")
         .replace("REASONING EFFORT", "REASONING STRENGTH")
