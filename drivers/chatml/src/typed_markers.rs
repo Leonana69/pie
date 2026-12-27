@@ -30,6 +30,7 @@ const FORMATS: &[&str] = &[
     "qwen38",
     "qwen38_max",
     "ornith15",
+    "ornith15_python",
     "nanbeige43",
 ];
 

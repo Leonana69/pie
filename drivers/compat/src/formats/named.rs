@@ -22,6 +22,7 @@ use super::{
 pub const NAMES: &[&str] = &[
     "chatml/nanbeige43",
     "chatml/ornith15",
+    "chatml/ornith15_python",
     "chatml/qwen25",
     "chatml/qwen25_vl",
     "chatml/qwen3",

@@ -456,12 +456,13 @@ def checkpoints(b, s, m):
     # Some repacked copies state an older split than their release (Ornith 1.5's MLX 4-bit, Qwen 2's).
     b.read_tokenizer(s.tokenizer, ["resplit:tokenizer.json:" + QWEN2_SPLIT_REGEX, "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
+    ornith15_words = wording(lacks = ["loop.index0 > ns.last_query_index"])
     states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
         "qwen35": wording(has = ["loop.index0 > ns.last_query_index", "args_value | string if args_value is string"], lacks = ["reasoning_effort"]),
         "qwen35_python": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort", "args_value | string if args_value is string"]),
         "qwen38": wording(has = ["reasoning_effort"]),
         # Ornith's shows every past turn's reasoning.
-        "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
+        "ornith15": ornith15_words, "ornith15_python": ornith15_words,
     })))
     return [
         checkpoint(

@@ -213,6 +213,12 @@ const FORMATS: &[Named] = &[
         vision: Some(Vision::qwen()),
         ..qwen35()
     }),
+    ("ornith15_python", || Variant {
+        preserve_thinking: true,
+        python_scalars: true,
+        vision: Some(Vision::qwen()),
+        ..qwen35()
+    }),
     ("nanbeige43", || Variant {
         preserve_thinking: true,
         tools: ToolSyntax::HermesXml,
@@ -1215,6 +1221,7 @@ mod tests {
             ("qwen35_small", "True", "False", "None"),
             ("qwen35_python", "True", "False", "None"),
             ("qwen35", "true", "false", "null"),
+            ("ornith15_python", "True", "False", "None"),
         ] {
             let model = serde_json::json!({"format": format});
             let variant = Variant::stated(&model, &Value::Null).unwrap();
