@@ -289,19 +289,34 @@ pub async fn picture(
     body: &inferlet::serve::Blob,
 ) -> std::result::Result<Frames, ApiError> {
     let refused = |why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
-    let blob = match reference {
-        Reference::Part(part) => part.blob(body).map_err(|e| refused(e.0))?,
-        Reference::Picture(Picture::Bytes(bytes)) => inferlet::frames::Blob::from_bytes(bytes, ""),
-        Reference::Picture(Picture::Remote(url)) => {
-            let bytes = compat::fetch::get(url).await.map_err(refused)?;
-            inferlet::frames::Blob::from_bytes(&bytes, "")
-        }
-    };
+    let blob = blob_of(reference, body).await.map_err(refused)?;
     let frames = Frames::decode(&blob).map_err(refused)?;
     if frames.count() > 1 {
         return frames.frame(0).map_err(refused);
     }
     Ok(frames)
+}
+
+/// The bytes of a picture a request names as `param`, encoded as sent.
+pub async fn fetched(
+    reference: &Reference,
+    param: &str,
+    body: &inferlet::serve::Blob,
+) -> std::result::Result<inferlet::frames::Blob, ApiError> {
+    (blob_of(reference, body).await).map_err(|why| ApiError::openai(why, Some(param)))
+}
+
+async fn blob_of(
+    reference: &Reference,
+    body: &inferlet::serve::Blob,
+) -> std::result::Result<inferlet::frames::Blob, String> {
+    Ok(match reference {
+        Reference::Part(part) => part.blob(body).map_err(|e| e.0)?,
+        Reference::Picture(Picture::Bytes(bytes)) => inferlet::frames::Blob::from_bytes(bytes, ""),
+        Reference::Picture(Picture::Remote(url)) => {
+            inferlet::frames::Blob::from_bytes(&compat::fetch::get(url).await?, "")
+        }
+    })
 }
 
 /// What one fire of the model's encode (`vae`) seats of a picture's pixels
@@ -355,15 +370,51 @@ pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiErro
     }))
 }
 
+/// The refusal of a picture to start from of `width` x `height`, where this
+/// deployment's encode reads it neither whole nor a tile a fire.
+pub fn start_refusal((width, height): (u32, u32)) -> std::result::Result<Option<ApiError>, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let sc = space.spatial_compression.max(1);
+    let (one_fire, tiling) = encode_seat(&lane("vae.encode", "latents")?, sc)?;
+    let pixels = width * height;
+    let why = match tiling {
+        Some(_) => unseated(one_fire, tiling, sc, pixels),
+        None => (one_fire.filter(|&most| pixels > most))
+            .map(|most| format!("it seats {most} pixels an encode, and this is {pixels}")),
+    };
+    Ok(why.map(|why| {
+        video::invalid(
+            format!(
+                "this deployment starts from no picture drawn at {width}x{height} ({why}): ask \
+                 for a smaller `size`"
+            ),
+            "size",
+        )
+    }))
+}
+
+/// Lane 0 of `pass` encoding, by the VAE `vae` names where it names one.
+fn on_encode(pass: &ForwardPass, vae: Option<&str>) -> Result<()> {
+    on(pass, 0, "vae.encode", "latents")?;
+    if let Some(vae) = vae {
+        pass.switch(0, "vae", vae)?;
+    }
+    Ok(())
+}
+
 /// A picture's latent, `[1, h, w, channels]`, filled by a `vae.encode`
-/// pass on `pipe`; past what one fire of it seats, where the model's meta
+/// pass on `pipe`, of the VAE `by` names (the model's own where `None`); past what one fire of it seats, where the model's meta
 /// states its release's tiled encode (`latent.encode_tile`), a tile a fire
 /// ([`tile`]).
-pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
+pub async fn encode(
+    pipe: &Pipeline,
+    picture: &Frames,
+    by: Option<&str>,
+) -> std::result::Result<Channel, Failed> {
     let (width, height) = (picture.width(), picture.height());
     let all = Channel::seeded([1, height * width * 3], dtype::f32);
     all.set_frames(picture)?;
-    encode_pixels(pipe, all, [height, width]).await
+    encode_pixels(pipe, all, [height, width], by).await
 }
 
 /// [`encode`] of a picture's pixels, `all` (`[1, height * width * 3]`, in
@@ -372,6 +423,7 @@ pub async fn encode_pixels(
     pipe: &Pipeline,
     all: Channel,
     [height, width]: [u32; 2],
+    by: Option<&str>,
 ) -> std::result::Result<Channel, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let (sc, c) = (space.spatial_compression.max(1), space.channels);
@@ -386,10 +438,18 @@ pub async fn encode_pixels(
     {
         // Its tile is the largest one fire seats, the release's at least.
         let tiling = one_fire.map_or(tiling, |most| tiling.seated(most / (sc * sc), lh, lw));
-        return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
+        return encode_tiled(
+            pipe,
+            &tiling,
+            all,
+            [height, width],
+            [sc, c],
+            (by, vae.state),
+        )
+        .await;
     }
     let pass = ForwardPass::new();
-    on(&pass, 0, "vae.encode", "latents")?;
+    on_encode(&pass, by)?;
     let ws = WorkingSet::new();
     if vae.state {
         pass.state(&[&ws], StateGeometry::default())?;
@@ -420,7 +480,7 @@ async fn encode_tiled(
     all: Channel,
     [height, width]: [u32; 2],
     [sc, c]: [u32; 2],
-    stateful: bool,
+    (by, stateful): (Option<&str>, bool),
 ) -> std::result::Result<Channel, Failed> {
     let (lh, lw) = (height / sc, width / sc);
     let mut latent = tile::Pixels {
@@ -436,7 +496,7 @@ async fn encode_tiled(
         for t in &row {
             let ws = WorkingSet::new();
             let pass = ForwardPass::new();
-            on(&pass, 0, "vae.encode", "latents")?;
+            on_encode(&pass, by)?;
             if stateful {
                 pass.state(&[&ws], StateGeometry::default())?;
             }

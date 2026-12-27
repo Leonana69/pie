@@ -1103,6 +1103,7 @@ pub async fn generate(
             by_expert: by_expert.clone(),
             cfg,
             constants: vec![("fps", fps)],
+            start: None,
             zeroed: Vec::new(),
         };
         for reading in &readings {
@@ -1224,6 +1225,7 @@ pub async fn generate(
             by_expert: by_expert.clone(),
             cfg,
             constants: vec![("fps", fps)],
+            start: None,
             zeroed: Vec::new(),
         },
     )

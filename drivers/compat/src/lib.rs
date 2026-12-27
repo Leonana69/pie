@@ -63,6 +63,7 @@ pub mod request;
 pub mod rerank;
 pub mod seq2seq;
 pub mod sse;
+pub mod start;
 pub mod tagged;
 pub mod tools;
 pub mod turn;

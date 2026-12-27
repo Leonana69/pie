@@ -20,6 +20,9 @@
 //! seats, a tile at a time where the model's meta states its release's
 //! tiling: [`tile`]), and each picture back as a PNG. An edit that names
 //! no `size` is the size of its first picture as the model reads it. A
+//! request that names a picture to start from (`init_image`) is denoised
+//! from that picture's latent, over the last of its steps, all of it or where
+//! its `mask` paints ([`start`]). A
 //! denoiser whose latent space states `guidance = "cfg"` is guided free of
 //! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
 //! itself; a request naming no `steps` or `guidance` samples at its
@@ -46,6 +49,7 @@ mod compose;
 mod reference;
 mod restore;
 mod sampler;
+mod start;
 mod tile;
 mod video;
 
@@ -1067,6 +1071,10 @@ async fn serve_restore(
     restorer: &restore::Restore,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (req, form) = image_request(incoming, http).await?;
+    if req.init.is_some() {
+        let why = "this model draws its `images` larger, and starts from no picture";
+        return Err(ApiError::openai(why, Some("init_image")).into());
+    }
     let (png, size) = restore::draw(&req, &form, restorer)
         .await
         .map_err(Failed::into_error)?;
@@ -1087,6 +1095,13 @@ async fn serve_image(
     let stated = sampling().map_err(ApiError::openai_server)?;
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
+    // A picture to start from gives a request naming no size its own.
+    let start = start::open(&req, &form).await.map_err(Failed::into_error)?;
+    if let Some(start) = start.as_ref().filter(|_| !req.sized) {
+        let most = u64::from(req.width) * u64::from(req.height);
+        (req.width, req.height) = start.size(most, picture_step()?);
+        req.sized = true;
+    }
     // Each picture the request edits, laid out as the model reads it.
     let pictures = if req.references.is_empty() {
         reference::Pictures {
@@ -1104,7 +1119,7 @@ async fn serve_image(
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
-    let drawn = generate(&req, &pictures, template, steps, guidance)
+    let drawn = generate(&req, (&pictures, start), template, steps, guidance)
         .await
         .map_err(Failed::into_error)?;
     let trace = (drawn.trace)
@@ -1234,9 +1249,16 @@ fn unsized_latents(
     Ok(step.largest_in_shape(latents, refusal)?.unwrap_or(latents))
 }
 
+/// What a picture's side is a multiple of, in pixels ([`SizeStep`]).
+fn picture_step() -> std::result::Result<u32, String> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let meta = inferlet::meta::meta_value()?;
+    Ok(SizeStep::of(&meta, space.spatial_compression)?.pixels())
+}
+
 async fn generate(
     req: &images::ImageRequest,
-    pictures: &reference::Pictures,
+    (pictures, start): (&reference::Pictures, Option<start::Opened>),
     template: &PromptTemplate,
     steps: u32,
     guidance: f32,
@@ -1332,10 +1354,25 @@ async fn generate(
         return Err(refused.into());
     }
     let (mut width, mut height) = (lw * sc, lh * sc);
+    // (a picture is started from only at a size its request holds by now, so
+    // the size below never moves from under it)
+    let start = match start {
+        None => None,
+        Some(start) => {
+            if let Some(refused) = reference::start_refusal((width, height))? {
+                return Err(refused.into());
+            }
+            Some(start.laid((width, height))?)
+        }
+    };
     let mut lat = [1, lh, lw, c];
     let mut n = lh * lw;
     with_loras(&req.loras)?;
     let mut sched = schedule_of(asked_sampler, steps, n).await?;
+    if start.is_some() {
+        let run = compat::start::steps_run(sched.steps(), req.strength);
+        sched = sched.skip((sched.steps() - run) as usize);
+    }
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());
     }
@@ -1424,7 +1461,10 @@ async fn generate(
                 decl: ref_lane.clone(),
                 sample: None,
                 given: vec![
-                    ("latents".into(), reference::encode(&pipe, picture).await?),
+                    (
+                        "latents".into(),
+                        reference::encode(&pipe, picture, None).await?,
+                    ),
                     (reference::STREAM.into(), Channel::from([k as f32])),
                 ],
             });
@@ -1485,6 +1525,7 @@ async fn generate(
             by_expert: Vec::new(),
             cfg,
             constants: Vec::new(),
+            start: None,
             zeroed: Vec::new(),
         };
         for reading in &readings {
@@ -1572,6 +1613,13 @@ async fn generate(
     let tiled = tiling.filter(|t| t.always || one_fire.is_some_and(|most| n > most));
     // Its tile is the largest one fire seats, the release's at least.
     let tiled = tiled.map(|tiling| one_fire.map_or(tiling, |most| tiling.seated(most, lh, lw)));
+    let begun = match &start {
+        None => None,
+        Some(start) => Some(start.encoded(&pipe, asked_vae, sc).await?),
+    };
+    if let (Some(trace), Some(_)) = (&mut trace, &begun) {
+        trace.passes.push("vae.encode".into());
+    }
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1586,6 +1634,7 @@ async fn generate(
             by_expert: Vec::new(),
             cfg,
             constants: Vec::new(),
+            start: begun,
             zeroed,
         },
     )
@@ -1623,6 +1672,9 @@ async fn generate(
             if let Some((left, top, w, h)) = window {
                 picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
             }
+            if let Some(start) = &start {
+                picture = start.over(picture)?;
+            }
             pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
@@ -1633,6 +1685,9 @@ async fn generate(
         let mut picture = pixels.take_frames(width, height, 1, 24.0)?;
         if let Some((left, top, w, h)) = window {
             picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
+        }
+        if let Some(start) = &start {
+            picture = start.over(picture)?;
         }
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
         pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());

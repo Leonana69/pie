@@ -435,7 +435,7 @@ pub async fn draw(
                     upsample_cubic(&cut, [st, st], tile)
                 };
                 let all = Channel::from_shaped([1, tile * tile * 3], pixels);
-                let x = reference::encode_pixels(&pipe, all, [tile, tile]).await?;
+                let x = reference::encode_pixels(&pipe, all, [tile, tile], None).await?;
                 let stepped = step(&pipe, x, [lt, c], &restore.index, baked, t)?;
                 let (decoded, held) =
                     decode_whole(&pipe, stepped, [lt, lt, c], &decoder, colours, sc)?;

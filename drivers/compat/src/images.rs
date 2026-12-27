@@ -3,9 +3,15 @@
 //!
 //! An edit's pictures are its references: the files of its form (`image[]`,
 //! or `image`), or, in a JSON body, `images`, each `{"image_url": ...}`, a
-//! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
-//! refused: nothing here repaints a region. Beyond the API's own fields a request
-//! may name the sampler's `seed` (0 by default; picture `i` is seeded
+//! base64 `data:` URL or an http(s) one ([`Reference`]).
+//! `init_image` (a file of the form, or one `{"image_url": ...}`) is no
+//! reference but the picture the drawing starts from: laid onto the size
+//! drawn, given the noise of a later step and denoised from there, the
+//! `strength` (0 to 1, 0.6 by default) saying how much of the way is run. A
+//! `mask` beside it, a PNG of its size, is white where it is painted again
+//! and black where it is kept ([`crate::start`]); a `mask` of an edit's
+//! references is refused, as they are not painted on. Beyond the API's own
+//! fields a request may name the sampler's `seed` (0 by default; picture `i` is seeded
 //! `seed + i`), its `steps` and `guidance`, the `sampler` that steps it (one
 //! the model states it samples with), a `negative_prompt` (the empty
 //! one by default) the sampler guides away from, and `trace: true`, which returns
@@ -64,6 +70,13 @@ pub struct ImageRequest {
     pub sized: bool,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
+    /// The picture it starts from, where it names one.
+    pub init: Option<Reference>,
+    /// How much of the way from noise its start is denoised over, in
+    /// (0, 1]; [`crate::start::DEFAULT_STRENGTH`] where it names none.
+    pub strength: f32,
+    /// Where its start is painted again; all of it where it names none.
+    pub mask: Option<Reference>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
@@ -71,7 +84,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 27] = [
+const KEYS: [&str; 29] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -82,6 +95,8 @@ const KEYS: [&str; 27] = [
     "width",
     "height",
     "mask",
+    "init_image",
+    "strength",
     "images",
     "response_format",
     "output_format",
@@ -149,6 +164,12 @@ fn size(text: &str) -> Option<(u32, u32)> {
 }
 
 pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
+    started(fields(body)?)
+}
+
+/// [`parse`], but for what its pictures ask of one another: a form's are not
+/// among its fields. Whether it names a `strength` beside it.
+fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
     let Some(body) = body.as_object() else {
         return Err(ApiError::openai("the body must be a JSON object", None));
     };
@@ -240,35 +261,29 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         .filter(|key| !KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    if !matches!(body.get("mask"), None | Some(Value::Null)) {
-        return Err(invalid(
-            "a `mask` is not served: the pictures are references the prompt edits",
-            "mask",
-        ));
-    }
+    let strength = match body.get("strength") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            (v.as_f64().map(|v| v as f32))
+                .filter(|v| *v > 0.0 && *v <= 1.0)
+                .ok_or_else(|| {
+                    invalid("`strength` must be a number past 0, 1 at most", "strength")
+                })?,
+        ),
+    };
     let references = match body.get("images") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(images)) => images
             .iter()
-            .map(|image| {
-                let url = match image.get("image_url") {
-                    Some(Value::String(url)) => Some(url.as_str()),
-                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
-                    _ => None,
-                };
-                let url = url.ok_or_else(|| {
-                    invalid(
-                        "each of `images` is `{\"image_url\": ...}`, a `data:` or http(s) URL",
-                        "images",
-                    )
-                })?;
-                crate::image::url(url)
-                    .map(Reference::Picture)
-                    .map_err(|why| invalid(why, "images"))
-            })
+            .map(|image| pictured(image, "each of `images`", "images"))
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(invalid("`images` must be an array", "images")),
     };
+    let one = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(image) => pictured(image, &format!("`{key}`"), key).map(Some),
+    };
+    let (init, mask) = (one("init_image")?, one("mask")?);
     match body.get("response_format").and_then(Value::as_str) {
         None | Some("b64_json") => {}
         Some("url") => {
@@ -326,7 +341,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         Some(Value::String(name)) => Some(name.clone()),
         Some(_) => return Err(invalid("`sampler` must be a string", "sampler")),
     };
-    Ok(ImageRequest {
+    let req = ImageRequest {
         prompt,
         negative_prompt,
         vae,
@@ -341,8 +356,52 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         trace,
         sized,
         references,
+        init,
+        strength: strength.unwrap_or(crate::start::DEFAULT_STRENGTH),
+        mask,
         unread,
-    })
+    };
+    Ok((req, strength.is_some()))
+}
+
+/// What a request paints on is the picture it starts from: a `mask`, or a
+/// `strength` (`named`), without one is refused.
+fn started((req, named): (ImageRequest, bool)) -> Result<ImageRequest, ApiError> {
+    if req.init.is_none() {
+        if req.mask.is_some() {
+            return Err(invalid(
+                "a `mask` says where `init_image` is painted again, and this request names none \
+                 (its `images` are references the prompt edits)",
+                "mask",
+            ));
+        }
+        if named {
+            return Err(invalid(
+                "a `strength` says how far `init_image` is changed, and this request names none",
+                "strength",
+            ));
+        }
+    }
+    Ok(req)
+}
+
+/// The picture `image`, `{"image_url": ...}`, names; `what` it is, and the
+/// `param` a refusal names.
+fn pictured(image: &Value, what: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = match image.get("image_url") {
+        Some(Value::String(url)) => Some(url.as_str()),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+        _ => None,
+    };
+    let url = url.ok_or_else(|| {
+        invalid(
+            format!("{what} is `{{\"image_url\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
 }
 
 /// The `loras` a request names, in order.
@@ -394,11 +453,12 @@ pub fn vae_refused(name: &str, held: &[String]) -> ApiError {
 }
 
 /// The form fields read as numbers, as a JSON body states them.
-const NUMBERS: [&str; 8] = [
+const NUMBERS: [&str; 9] = [
     "n",
     "seed",
     "steps",
     "guidance",
+    "strength",
     "width",
     "height",
     "partial_images",
@@ -415,6 +475,7 @@ pub fn parse_form<S: Source + ?Sized>(
     let form = Form::parse(content_type, body)?;
     let mut fields = Map::new();
     let mut references = Vec::new();
+    let (mut init, mut mask) = (None, None);
     for part in &form.parts {
         match part.name.as_str() {
             "image" | "image[]" => {
@@ -423,11 +484,12 @@ pub fn parse_form<S: Source + ?Sized>(
                 }
                 references.push(Reference::Part(part.clone()));
             }
-            "mask" => {
-                return Err(invalid(
-                    "a `mask` is not served: the pictures are references the prompt edits",
-                    "mask",
-                ));
+            name @ ("init_image" | "mask") => {
+                let held = if name == "mask" { &mut mask } else { &mut init };
+                if part.len == 0 || held.is_some() {
+                    return Err(invalid(format!("the form's `{name}` is one picture"), name));
+                }
+                *held = Some(Reference::Part(part.clone()));
             }
             name => {
                 let text = form.text_of(part)?;
@@ -449,9 +511,9 @@ pub fn parse_form<S: Source + ?Sized>(
             }
         }
     }
-    let mut req = parse(&Value::Object(fields))?;
-    req.references = references;
-    Ok(req)
+    let (mut req, strength) = self::fields(&Value::Object(fields))?;
+    (req.references, req.init, req.mask) = (references, init, mask);
+    started((req, strength))
 }
 
 /// A 400 for a request that names no `steps`, of a model that states no count
@@ -747,6 +809,59 @@ mod tests {
     }
 
     #[test]
+    fn a_start_is_read_with_its_strength_and_mask_and_neither_without_it() {
+        let png = json!({"image_url": "data:image/png;base64,AAEC"});
+        let picture = Some(Reference::Picture(Picture::Bytes(vec![0, 1, 2])));
+        let req = parse(&json!({"prompt": "x", "init_image": png})).unwrap();
+        assert!(req.unread.is_empty() && req.references.is_empty());
+        assert_eq!((req.init, req.mask), (picture.clone(), None));
+        assert_eq!(req.strength, crate::start::DEFAULT_STRENGTH);
+        let req = parse(&json!({"prompt": "x", "init_image": png, "mask": png, "strength": 1}));
+        let req = req.unwrap();
+        assert_eq!((req.init, req.mask), (picture.clone(), picture));
+        assert_eq!(req.strength, 1.0);
+        let refused = |body: Value| parse(&body).unwrap_err().body["error"]["param"].clone();
+        for strength in [json!(0), json!(1.5), json!(-0.1), json!("half")] {
+            let body = json!({"prompt": "x", "init_image": png, "strength": strength});
+            assert_eq!(refused(body), "strength");
+        }
+        assert_eq!(refused(json!({"prompt": "x", "strength": 0.5})), "strength");
+        assert_eq!(
+            refused(json!({"prompt": "x", "images": [png], "mask": png})),
+            "mask"
+        );
+        assert_eq!(
+            refused(json!({"prompt": "x", "init_image": "a.png"})),
+            "init_image"
+        );
+
+        let form = |names: &[&str]| {
+            let mut form = String::from(
+                "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n\
+                 --b\r\nContent-Disposition: form-data; name=\"strength\"\r\n\r\n0.4\r\n",
+            );
+            for name in names {
+                form.push_str(&format!(
+                    "--b\r\nContent-Disposition: form-data; name=\"{name}\"; \
+                     filename=\"a.png\"\r\n\r\nPNG\r\n"
+                ));
+            }
+            form.push_str("--b--\r\n");
+            parse_form("multipart/form-data; boundary=b", form.as_bytes())
+        };
+        let req = form(&["init_image", "mask"]).unwrap();
+        assert!(req.init.is_some() && req.mask.is_some() && req.references.is_empty());
+        assert_eq!(req.strength, 0.4);
+        for (names, param) in [
+            (&["init_image", "init_image"][..], "init_image"),
+            (&["mask"], "mask"),
+            (&["image"], "strength"),
+        ] {
+            assert_eq!(form(names).unwrap_err().body["error"]["param"], param);
+        }
+    }
+
+    #[test]
     fn a_sampler_is_read_by_name_and_refused_naming_those_there_are() {
         let sampler = |body: Value| {
             let req = parse(&body).unwrap();
@@ -946,6 +1061,7 @@ mod tests {
             .collect();
         assert_eq!(lens, [4, 5]);
 
+        // a mask of references, which are not painted on
         let masked = concat!(
             "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n",
             "--b\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\n\r\nM\r\n",

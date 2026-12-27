@@ -52,6 +52,11 @@ async fn serve(
   with the LoRAs its `loras` names (`[{"name": "ink", "weight": 0.8}]`), files
   `ztensor import` wrote into the folder `[runtime] loras_dir` names, read as
   each request asks (requests naming other LoRAs wait for one another),
+  and, over a flow or an epsilon model with a `vae.encode` reading, started
+  from a picture in place of noise (`init_image`, changed as far as `strength`
+  says, 0.6 of the way where it names none), all of it or where a `mask`, a
+  grey or RGB PNG of the picture's size, is not black (what it keeps is the
+  picture's own pixels),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip

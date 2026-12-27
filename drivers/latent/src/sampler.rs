@@ -26,6 +26,7 @@ use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
+use crate::start::Start;
 use crate::{Failed, encode, lane, on};
 
 /// The shape of a sample a stream denoises: a latent of voxels `[frames,
@@ -236,6 +237,9 @@ pub struct Denoise<'a> {
     pub by_expert: Vec<f32>,
     pub cfg: bool,
     pub constants: Vec<(&'static str, f32)>,
+    /// The picture its clips start from, at the first sigma of `sched`, in
+    /// place of noise alone.
+    pub start: Option<Start>,
     /// Channels of `made` the loop's prologue fills with zeros (a negative
     /// a model reads as zeros where a prompt's inputs go).
     pub zeroed: Vec<Channel>,
@@ -695,6 +699,11 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             });
         }
     }
+    let from = d.start;
+    if from.is_some() && (grids.len() > 1 || matches!(grids[0].tables, Tables::Dpm(..))) {
+        let why = "this model starts from no picture: what it steps is not one flow's";
+        return Err(ApiError::openai(why, Some("init_image")).into());
+    }
     let samples: Vec<Seeded> = (0..d.items)
         .flat_map(|item| {
             d.streams
@@ -754,6 +763,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let samples_each = (samples.len() as u32).checked_div(d.items).unwrap_or(0);
     let step_seeds = seeds.clone();
     let model_ts = grids[0].ts;
+    let sigma_0 = sched.sigmas.first().copied().unwrap_or(1.0);
 
     let (seeded, grids_pro, zeroed) = (samples.clone(), grids.clone(), d.zeroed.clone());
     let prologue = move || {
@@ -769,20 +779,27 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             );
             let noise = sample.shape.noise(key);
             let grid = &grids_pro[sample.grid];
+            // The picture started from under the first sigma's noise, which
+            // is that sigma's whatever a sample of noise alone starts at.
+            let begun = from.map(|from| {
+                let picture = sample.shape.reshaped(from.latent.read());
+                &(&picture * (1.0 - sigma_0)) + &(&noise * sigma_0)
+            });
+            let begins = |alone: Tensor| sample.x.put(begun.clone().unwrap_or(alone));
             match grid.tables {
                 // (the noise at the grid's first sigma: 1 for a flow from
                 // pure noise, below it for an epsilon model's flow)
-                Tables::Euler | Tables::Ancestral(_) if grid.first == 1.0 => sample.x.put(noise),
-                Tables::Euler | Tables::Ancestral(_) => sample.x.put(&noise * grid.first),
+                Tables::Euler | Tables::Ancestral(_) if grid.first == 1.0 => begins(noise),
+                Tables::Euler | Tables::Ancestral(_) => begins(&noise * grid.first),
                 Tables::FlowDpm(_) => {
                     sample.last.expect("a DPM sample's last").put(&noise * 0.0);
-                    sample.x.put(&noise * grid.first);
+                    begins(&noise * grid.first);
                 }
                 Tables::K(_) => {
                     for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
                         state.put(&noise * 0.0);
                     }
-                    sample.x.put(&noise * grid.first);
+                    begins(&noise * grid.first);
                 }
                 Tables::Dpm(tables, init) => {
                     let x0 = &noise * init;
@@ -795,7 +812,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
                         state.put(&noise * 0.0);
                     }
-                    sample.x.put(noise);
+                    begins(noise);
                 }
             }
         }
@@ -886,6 +903,18 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 };
                 let sig = grid.sigmas.read();
                 let xs = reshape(sample.x.take(), [rows, ch]);
+                // What a mask keeps is denoised to the picture started from.
+                let v = match from {
+                    Some(Start {
+                        latent,
+                        repaint: Some(repaint),
+                    }) => {
+                        let sigma = broadcast(at(&sig, &step), [rows, ch]);
+                        let kept = &(&xs - &reshape(latent.read(), [rows, ch])) / &sigma;
+                        select(gt(broadcast(repaint.read(), [rows, ch]), 0.5f32), &v, &kept)
+                    }
+                    _ => v,
+                };
                 let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
                 // The unit noise of the evaluation that lands at `i`.
                 let noise_at = |i: &Tensor| {
