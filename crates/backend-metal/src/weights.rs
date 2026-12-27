@@ -77,6 +77,9 @@ pub struct Weights {
     /// the plan states fewer than the device binds (`Plan::window_ceiling`).
     window_ceiling: Option<u64>,
     places: Vec<Place>,
+    /// The LoRAs merged into the weights, and the weights that differ from
+    /// the checkpoint's for them.
+    pub(crate) overlay: crate::merged::Overlay,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -266,6 +269,7 @@ impl Weights {
             pieces: BTreeMap::new(),
             window_ceiling: None,
             places,
+            overlay: crate::merged::Overlay::default(),
         })
     }
 
@@ -688,6 +692,19 @@ impl Weights {
         Ok(())
     }
 
+    /// The ranks the model is spread over, each holding its share.
+    pub(crate) fn ranks(&self) -> u32 {
+        self.partition.1
+    }
+
+    /// Whether `param` is read by its rows or out of the serving file, through
+    /// more than its one handle.
+    pub(crate) fn streamed(&self, param: usize) -> bool {
+        self.hosted.contains_key(&param)
+            || self.filed.contains_key(&param)
+            || matches!(self.table.1.get(param), Some(Some(_)))
+    }
+
     /// The bytes of the weights kept apart from the mapped windows (see
     /// `filed`), which no window charges.
     #[must_use]
@@ -913,6 +930,7 @@ impl Weights {
                 .map(|(_, buffer)| buffer.bytes())
                 .sum::<u64>()
             + self.hosted_bytes()
+            + self.overlay.bytes()
     }
 
     /// The weights by what they are, a ledger line each: the store, the
@@ -954,6 +972,10 @@ impl Weights {
         lines.push((
             "weights: row-streamed tables' own copies",
             self.hosted_bytes(),
+        ));
+        lines.push((
+            "weights: with LoRAs merged, beside the checkpoint's",
+            self.overlay.bytes(),
         ));
         lines
     }
@@ -1967,6 +1989,7 @@ fn warm(
         pieces: BTreeMap::new(),
         window_ceiling: None,
         places: Vec::new(),
+        overlay: crate::merged::Overlay::default(),
     })
 }
 

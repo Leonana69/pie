@@ -883,6 +883,10 @@ impl Shard {
         apply_expect!(self, ShardMutation::BeamList { instance, beam }, ApplyResult::U32Vec(v) => v)
     }
 
+    pub fn merge_loras(&mut self, merge: &engine::lora::Merge) -> Result<engine::lora::Merged> {
+        apply_expect!(self, ShardMutation::MergeLoras(merge.clone()), ApplyResult::LorasMerged(merged) => merged)
+    }
+
     pub fn register_adapter(&mut self, reg: &engine::adapter::AdapterRegistration) -> Result<()> {
         if !self.supports_programs() {
             return Err(Error::unsupported(self.kind_static, "register_adapter"));

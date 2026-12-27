@@ -796,6 +796,8 @@ pub enum ShardMutation {
         beam: u32,
     },
     RegisterAdapter(AdapterRegistration),
+    /// Adds LoRAs to the weights ([`crate::WeightCache::merge`]).
+    MergeLoras(crate::lora::Merge),
     OpenChannel(ChannelRegistration),
     CloseChannel(ChannelId),
     PublishChannel {
@@ -897,6 +899,7 @@ pub enum ApplyResult {
     U64(u64),
     OptBytes(Option<Vec<u8>>),
     U32Vec(Vec<u32>),
+    LorasMerged(crate::lora::Merged),
     ProgramRegistered {
         id: ProgramId,
         fire_facts: FireFacts,
@@ -1146,6 +1149,7 @@ const KNOWN_VERBS: &[&str] = &[
     "close_instance",
     "beam_list",
     "register_adapter",
+    "merge_loras",
     "ring_facts",
     "register_channel",
     "close_channel",

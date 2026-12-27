@@ -265,6 +265,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/linear/lora.metal")),
     ),
     (
+        "linear/lora_merge.metal",
+        include_str!(concat!(source_root!(), "/linear/lora_merge.metal")),
+    ),
+    (
         "linear/mix_heads.metal",
         include_str!(concat!(source_root!(), "/linear/mix_heads.metal")),
     ),

@@ -273,6 +273,24 @@ impl Handles {
         Ok(())
     }
 
+    /// Points `handle` at `binding`, as [`Handles::get`] answered it.
+    pub(crate) fn point(&self, handle: u32, binding: Binding) -> Result<()> {
+        let mut rows = self.rows.borrow_mut();
+        let row = rows
+            .get_mut(handle as usize)
+            .ok_or_else(|| Fault::Unbound {
+                what: format!("handle {handle}, which this load minted no row for"),
+            })?;
+        *row = binding;
+        Ok(())
+    }
+
+    /// Lets go of every handle minted from `len` on: what a pass outside a
+    /// fire bound for itself.
+    pub(crate) fn truncate(&self, len: usize) {
+        self.rows.borrow_mut().truncate(len);
+    }
+
     #[must_use]
     pub fn get(&self, handle: u32) -> Option<Ref<'_, Binding>> {
         if handle == NIL {

@@ -90,6 +90,20 @@ impl Buffer {
         }
     }
 
+    /// A buffer the caller writes whole before it is read: its pages are
+    /// taken as they are written, not zeroed here first.
+    pub(crate) fn unwritten(device: &super::Context, bytes: u64) -> Result<Buffer> {
+        if bytes == 0 {
+            return Buffer::zeroed(device, 0);
+        }
+        Ok(Buffer {
+            slab: device.reserve(bytes)?,
+            bytes,
+            keep: None,
+            host: true,
+        })
+    }
+
     pub fn mapped(
         device: &super::Context,
         map: std::sync::Arc<crate::mapping::Mapping>,
@@ -345,6 +359,16 @@ impl FileWriter {
 }
 
 impl Buffer {
+    /// Writes `values` at `offset`, as the device reads them.
+    pub(crate) fn write_floats(&mut self, offset: u64, values: &[f32]) -> Result<()> {
+        // SAFETY: an `f32` is four initialized bytes of no stricter
+        // alignment, and the slice spans `values` alone.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        self.write(offset, bytes)
+    }
+
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         self.writable("write")?;
         self.span(offset, bytes.len() as u64)?;

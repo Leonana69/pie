@@ -1097,6 +1097,7 @@ fn place_weights(
         boot.checkpoint,
         &boot.residency,
     )?;
+    weights.note_joins(&boot.trace, boot.contract, boot.checkpoint);
     weights.decode_absorbed(device, &handles, &boot.trace)?;
     weights.relabel_conv_weights(device, &handles, &boot.trace)?;
     weights.repack_mpp(
@@ -2981,6 +2982,24 @@ impl Shell {
         &self.measured_at_load
     }
 
+    /// Tests only (`test-limits`): the bytes weight `name` holds as fires
+    /// read it now, LoRAs merged and in the order it is stored; `None` for
+    /// one no plane alone holds.
+    #[cfg(feature = "test-limits")]
+    pub fn weight_bytes(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let at = self
+            .trace
+            .params
+            .iter()
+            .position(|param| param.name == name);
+        let Some(plane) = at.and_then(|at| self.weights.dense(at)) else {
+            return Ok(None);
+        };
+        let elements = u64::from(plane.rows) * u64::from(plane.width);
+        let bytes = elements * plane.dtype.bits() / 8;
+        self.handles.read(plane.buf, bytes).map(Some)
+    }
+
     /// Tests only (`test-limits`): each weight read out of the serving file
     /// in place, by name, with its bytes and the windows it is read through.
     #[cfg(feature = "test-limits")]
@@ -3721,8 +3740,45 @@ impl Shell {
                     .into(),
             )));
         }
+        // (a reload refused leaves the LoRAs on the weights it left)
+        if self.weights.unreloadable().is_none() {
+            self.merge_loras(&engine::lora::Merge::default())?;
+        }
         self.drain()?;
         self.weights.reload(&self.trace, contract, path, torn)
+    }
+
+    /// Adds `merge`'s LoRAs to the weights, once every fire in flight landed
+    /// ([`Weights::merge`]).
+    pub fn merge_loras(&mut self, merge: &engine::lora::Merge) -> Result<engine::lora::Merged> {
+        if self.weights.ranks() > 1 && !merge.loras.is_empty() {
+            return Err(Fault::Load(checkpoint::error::Error::Unsupported(
+                "each rank of this load holds a share of the weights: no LoRA is merged into them"
+                    .into(),
+            )));
+        }
+        if self.ane.is_some() && !merge.loras.is_empty() {
+            return Err(Fault::Load(checkpoint::error::Error::Unsupported(
+                "this load runs part of the model on the Neural Engine, which holds its own \
+                 copy of those weights: no LoRA is merged into them"
+                    .into(),
+            )));
+        }
+        self.drain()?;
+        let began = std::time::Instant::now();
+        let merged = self
+            .weights
+            .merge(&self.device, &self.handles, &self.trace, merge)?;
+        if merged.computed {
+            tracing::info!(
+                loras = merge.loras.len(),
+                weights = merged.weights,
+                bytes = merged.bytes,
+                seconds = began.elapsed().as_secs_f64(),
+                "backend-metal: LoRAs merged into the weights"
+            );
+        }
+        Ok(merged)
     }
 
     pub fn fire(&mut self, lanes: &[Lane<'_>]) -> Result<Vec<Vec<f32>>> {

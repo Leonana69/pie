@@ -1,0 +1,412 @@
+#![cfg(target_vendor = "apple")]
+
+//! A model with LoRAs merged into its weights holds and answers, bit for
+//! bit, what the same model written with those sums does: linear weights and
+//! a convolution, one LoRA and two of other ranks over the same weights, and
+//! one of a weight stored joined with another. Taken off, the model is the checkpoint's own again. A LoRA
+//! made for another model is refused, and leaves the weights as they were.
+
+use std::path::{Path, PathBuf};
+
+use backend_metal::serve::Seated;
+use checkpoint::file::serve::JOINED_KEY;
+use engine::Engine;
+use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
+use engine::lora::{Lora, Merge};
+use poem::ops::conv::{self, ConvShape};
+use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops};
+use poem_ir::InputAxis;
+
+use crate::common::{bf16_bytes, vals};
+
+const VOCAB: usize = 40;
+/// (no multiple of 4: the kernel's last run of a row is a part)
+const WIDTH: usize = 30;
+const OUT: usize = 50;
+const CHANNELS: usize = 6;
+const TAPS: usize = 9;
+
+/// The weights, `(name, rows, columns)`.
+const WEIGHTS: [(&str, usize, usize); 4] = [
+    ("mid", WIDTH, WIDTH),
+    ("proj", OUT, WIDTH),
+    ("conv", CHANNELS, CHANNELS * TAPS),
+    ("embed", VOCAB, WIDTH),
+];
+
+fn sym(at: usize) -> Weight {
+    let (name, rows, columns) = WEIGHTS[at];
+    Weight::sym(name, [rows as u64, columns as u64], Dtype::Bf16)
+}
+
+/// Two linear weights behind a token table, read out as a lane's logits.
+struct Rows;
+
+impl ForwardHybrid for Rows {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let x = ops::gather::embed(&inputs.tokens(), &sym(3), VOCAB as u32);
+        let x = ops::linear::matmul(&x, &sym(0));
+        let x = ops::linear::matmul(&x, &sym(1));
+        let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
+        poem::output("logits", &x, None);
+    }
+}
+
+/// A convolution, whose stored order is not its release's.
+struct Taps;
+
+impl ForwardHybrid for Taps {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let grid = inputs.grid();
+        let channels = CHANNELS as u32;
+        let voxels = inputs.input("voxels", Dtype::Bf16, InputAxis::Voxel, channels, None);
+        let w = sym(2).conv_taps_major(channels, TAPS as u32);
+        let shape = ConvShape::conv3d([1, 3, 3], [1, 1, 1], [0, 1, 1]);
+        let (y, to) = conv::conv3d(&voxels, &grid, &w, None, shape, None);
+        poem::output("pixels", &y, Some(&to));
+    }
+}
+
+/// A LoRA's factors of one weight, as its artifact holds them.
+struct Factors {
+    weight: usize,
+    rank: usize,
+    a: Vec<f32>,
+    b: Vec<f32>,
+}
+
+fn factors(weight: usize, rank: usize, seed: u64) -> Factors {
+    let (_, rows, columns) = WEIGHTS[weight];
+    Factors {
+        weight,
+        rank,
+        a: vals(rank * columns, seed),
+        b: vals(rows * rank, seed + 1),
+    }
+}
+
+/// `proj` is stated as two weights joined, as an artifact stores a query and
+/// value one product reads.
+const JOINED: (&str, [&str; 2]) = ("proj", ["q", "v"]);
+
+fn write(path: &Path, planes: &[(String, [usize; 2], Vec<f32>)]) {
+    let mut planes: Vec<_> = planes.iter().collect();
+    planes.sort_by_key(|(name, ..)| name);
+    let mut writer = ztensor::Writer::create(path).expect("the container opens");
+    for (name, shape, values) in planes {
+        let shape: Vec<u64> = shape.iter().map(|&side| side as u64).collect();
+        let join = (name == JOINED.0).then(|| poem::Join {
+            name: name.clone(),
+            legs: JOINED.1.map(str::to_string).to_vec(),
+            axis: 0,
+        });
+        let bytes = bf16_bytes(values);
+        let stated = join.map(|join| (JOINED_KEY, poem::import::stating_join(&join)));
+        writer
+            .object(name, |o| {
+                o.shape(shape)
+                    .term(ztensor::Term::parse("bf16").expect("a type"))
+                    .planes([bytes.as_slice()])
+                    .attributes(ztensor::format::cbor::map(stated))
+            })
+            .expect("the plane");
+    }
+    writer.finish().expect("the container closes");
+}
+
+fn write_lora(path: &Path, parts: &[Factors]) {
+    let mut planes = Vec::new();
+    for part in parts {
+        let (name, rows, columns) = WEIGHTS[part.weight];
+        planes.push((
+            format!("{name}.lora_a"),
+            [part.rank, columns],
+            part.a.clone(),
+        ));
+        planes.push((format!("{name}.lora_b"), [rows, part.rank], part.b.clone()));
+    }
+    write(path, &planes);
+}
+
+/// Weights `of` with `loras` added at their strengths, summed as the
+/// kernel sums: in f32, the factors first, rank by rank.
+fn sums(of: &[usize], loras: &[(&[Factors], f32)]) -> Vec<(String, [usize; 2], Vec<f32>)> {
+    (of.iter())
+        .map(|&at| {
+            let (name, rows, columns) = WEIGHTS[at];
+            let mut own = vals(rows * columns, at as u64);
+            for r in 0..rows {
+                for c in 0..columns {
+                    let mut sum = 0.0f32;
+                    for (parts, strength) in loras {
+                        for part in parts.iter().filter(|part| part.weight == at) {
+                            for i in 0..part.rank {
+                                let up = part.b[r * part.rank + i] * strength;
+                                sum += up * part.a[i * columns + c];
+                            }
+                        }
+                    }
+                    own[r * columns + c] += sum;
+                }
+            }
+            (name.to_string(), [rows, columns], own)
+        })
+        .collect()
+}
+
+fn load(path: PathBuf, trace: &Trace) -> backend_metal::Metal {
+    let boot = backend_metal::DeviceBoot {
+        top: Some(backend_metal::Top::EveryRung),
+        measure: engine::rates::Measuring::Skip,
+        ..backend_metal::DeviceBoot::default()
+    };
+    let contract_for = super::a_refused_lane_is_refused_alone::contract_for;
+    let mut engine = backend_metal::Metal::new(boot, contract_for);
+    engine
+        .load(LoadRequest {
+            trace: trace.clone(),
+            checkpoint: Checkpoint::Path(path),
+            budgets: Budgets {
+                max_lanes: 4,
+                max_tokens: 16,
+                buckets: vec![16],
+                max_adapters: 0,
+                page_size: 16,
+                max_context: 64,
+                context_from: Default::default(),
+                slots: 4,
+                max_patches: None,
+                max_images: None,
+                max_voxels: Some(256),
+                max_clips: Some(1),
+            },
+            residency: Residency {
+                device: engine::Allowance::WHOLE,
+                ..Residency::default()
+            },
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: Default::default(),
+            contract: None,
+        })
+        .expect("the miniature loads");
+    let shell = engine.shell_mut().expect("loaded");
+    shell.raise_whole().expect("the widest rung");
+    engine
+}
+
+/// The bytes weights `of` hold.
+fn held(engine: &mut backend_metal::Metal, of: &[usize]) -> Vec<Vec<u8>> {
+    let shell = engine.shell_mut().expect("loaded");
+    (of.iter())
+        .map(|&at| {
+            let (name, ..) = WEIGHTS[at];
+            let held = shell.weight_bytes(name).expect("it reads");
+            held.unwrap_or_else(|| panic!("{name} is one plane"))
+        })
+        .collect()
+}
+
+/// The linear weights' bytes, and the rows three lanes read
+/// out.
+fn answers(engine: &mut backend_metal::Metal, trace: &Trace) -> (Vec<Vec<u8>>, Vec<Vec<f32>>) {
+    let weights = held(engine, &[0, 1]);
+    let shell = engine.shell_mut().expect("loaded");
+    let tokens = [vec![5u32], vec![39u32], vec![0u32]];
+    let lanes: Vec<Seated<'_>> = (tokens.iter().enumerate())
+        .map(|(slot, tokens)| Seated {
+            replay_stated: None,
+            kv_less: true,
+            refs: true,
+            ..Seated::of(backend_metal::Lane {
+                slot: slot as u32,
+                word: trace.facts.word(&Request::new(1, false)),
+                tokens,
+            })
+        })
+        .collect();
+    let rows = shell.fire_seated(&lanes).expect("the lanes fire");
+    (weights, rows)
+}
+
+fn merge(dir: &Path, loras: &[(&str, f32)]) -> Merge {
+    Merge {
+        loras: (loras.iter())
+            .map(|&(name, strength)| Lora {
+                artifact: dir.join(format!("{name}.zt")),
+                strength,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn a_lora_merged_answers_the_weights_written_so() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-lora-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let trace = poem::trace_hybrid("lora-rows", &Rows, Platform::Metal);
+
+    let one = [factors(0, 3, 100), factors(1, 8, 200)];
+    let two = [factors(1, 5, 400)];
+    write_lora(&at("one"), &one);
+    write_lora(&at("two"), &two);
+    let written = |name: &str, loras: &[(&[Factors], f32)]| {
+        write(&at(name), &sums(&[0, 1, 3], loras));
+        answers(&mut load(at(name), &trace), &trace)
+    };
+    let own = written("own", &[]);
+    let with_one = written("with-one", &[(&one, 0.75)]);
+    let with_both = written("with-both", &[(&one, 0.75), (&two, -1.5)]);
+    assert_ne!(own, with_one);
+    assert_ne!(with_one, with_both);
+
+    let mut engine = load(at("own"), &trace);
+    assert_eq!(answers(&mut engine, &trace), own);
+    let hold = |engine: &mut backend_metal::Metal, loras: &[(&str, f32)]| {
+        let weights = engine.weights().expect("a loaded engine's weights");
+        weights.merge(&merge(&dir, loras))
+    };
+
+    let merged = hold(&mut engine, &[("one", 0.75)]).expect("one LoRA merges");
+    assert_eq!((merged.weights, merged.computed), (2, true));
+    assert_eq!(answers(&mut engine, &trace), with_one);
+    let again = hold(&mut engine, &[("one", 0.75), ("two", 0.0)]).expect("nothing to do");
+    assert!(!again.computed, "the weights held these already");
+
+    // From one set to another, computed from the checkpoint's own weights.
+    hold(&mut engine, &[("one", 0.75), ("two", -1.5)]).expect("two LoRAs merge");
+    assert_eq!(answers(&mut engine, &trace), with_both);
+    let merged = hold(&mut engine, &[("two", 1.0)]).expect("another set merges");
+    assert_eq!(
+        merged.weights, 1,
+        "the weights only the first touched are let go"
+    );
+    hold(&mut engine, &[("one", 0.75)]).expect("one LoRA merges again");
+    assert_eq!(answers(&mut engine, &trace), with_one);
+
+    // One of a weight's two joined ones: its rows alone, written as a LoRA
+    // whose other rows add nothing.
+    let v = Factors {
+        weight: 1,
+        rank: 3,
+        a: vals(3 * WIDTH, 600),
+        b: vals(OUT / 2 * 3, 601),
+    };
+    let planes = [
+        ("v.lora_a".into(), [3, WIDTH], v.a.clone()),
+        ("v.lora_b".into(), [OUT / 2, 3], v.b.clone()),
+    ];
+    write(&at("leg"), &planes);
+    let v = [Factors {
+        b: [vec![0.0; OUT / 2 * 3], v.b].concat(),
+        ..v
+    }];
+    let with_leg = written("with-leg", &[(&one, 0.75), (&v, 1.0)]);
+    hold(&mut engine, &[("one", 0.75), ("leg", 1.0)]).expect("a joined weight's LoRA merges");
+    assert_eq!(answers(&mut engine, &trace), with_leg);
+    hold(&mut engine, &[("one", 0.75)]).expect("one LoRA merges again");
+
+    // What the model does not hold is refused, the weights as they were.
+    let narrow = Factors {
+        weight: 1,
+        rank: 2,
+        a: vals(2 * WIDTH, 1),
+        b: vals((OUT - 1) * 2, 2),
+    };
+    write(
+        &at("other-shape"),
+        &[
+            ("proj.lora_a".into(), [2, WIDTH], narrow.a),
+            ("proj.lora_b".into(), [OUT - 1, 2], narrow.b),
+        ],
+    );
+    write(
+        &at("other-model"),
+        &[
+            ("blocks.0.q.lora_a".into(), [1, 4], vals(4, 1)),
+            ("blocks.0.q.lora_b".into(), [4, 1], vals(4, 2)),
+        ],
+    );
+    // (a token table's rows are streamed, not one plane)
+    write_lora(&at("table"), &[factors(3, 2, 500)]);
+    write(
+        &at("half"),
+        &[("proj.lora_a".into(), [2, WIDTH], vals(2 * WIDTH, 1))],
+    );
+    for (name, why) in [
+        ("other-shape", "made for another model"),
+        (
+            "other-model",
+            "`blocks.0.q`, which this model does not hold",
+        ),
+        ("table", "streams by its rows"),
+        ("half", "one plane of `proj`'s two"),
+        ("own", "no plane of a LoRA"),
+        ("absent", "cannot be read"),
+    ] {
+        let refused = hold(&mut engine, &[("two", 1.0), (name, 1.0)]);
+        let said = refused.expect_err(name).to_string();
+        assert!(said.contains(why), "{name}: {said}");
+    }
+    let refused = hold(&mut engine, &[("one", f32::NAN)]).expect_err("no number");
+    assert!(refused.to_string().contains("no finite strength"));
+    assert_eq!(answers(&mut engine, &trace), with_one);
+
+    // A reload this load refuses leaves them on too.
+    let reload = engine::load::Reload {
+        checkpoint: at("own"),
+    };
+    let weights = engine.weights().expect("a loaded engine's weights");
+    weights
+        .reload(&reload)
+        .expect_err("its planes are the file's own pages");
+    assert_eq!(answers(&mut engine, &trace), with_one);
+
+    let merged = hold(&mut engine, &[]).expect("the LoRAs come off");
+    assert_eq!((merged.weights, merged.bytes), (0, 0));
+    assert_eq!(answers(&mut engine, &trace), own);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lora_merged_into_a_convolution_lies_as_its_taps_do() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-lora-taps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let trace = poem::trace_hybrid("lora-taps", &Taps, Platform::Metal);
+    let lora = [factors(2, 4, 300)];
+    write_lora(&at("lora"), &lora);
+    write(&at("own"), &sums(&[2], &[]));
+    write(&at("written"), &sums(&[2], &[(&lora, 0.5)]));
+
+    let written = held(&mut load(at("written"), &trace), &[2]);
+    let mut engine = load(at("own"), &trace);
+    let own = held(&mut engine, &[2]);
+    assert_ne!(own, written);
+    for (loras, want) in [(&[("lora", 0.5)][..], &written), (&[], &own)] {
+        let weights = engine.weights().expect("a loaded engine's weights");
+        weights.merge(&merge(&dir, loras)).expect("it merges");
+        assert_eq!(&held(&mut engine, &[2]), want);
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

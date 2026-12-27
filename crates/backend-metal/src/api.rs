@@ -291,7 +291,8 @@ fn fault(fault: Fault) -> Error {
         | Fault::MaskRows { .. }
         | Fault::Maskless { .. }
         | Fault::MaskUnread { .. }
-        | Fault::Positions { .. } => Error::Invalid(fault.to_string()),
+        | Fault::Positions { .. }
+        | Fault::Lora { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapterless { .. }
         | Fault::AdapterWord { .. }
         | Fault::GeometryLanes { .. }
@@ -1898,6 +1899,10 @@ impl engine::WeightCache for Metal {
 
     fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
         self.loaded_mut()?.weight_uses().map_err(fault)
+    }
+
+    fn merge(&mut self, merge: &engine::lora::Merge) -> EngineResult<engine::lora::Merged> {
+        self.loaded_mut()?.merge_loras(merge).map_err(fault)
     }
 
     fn reload(&mut self, reload: &engine::load::Reload) -> EngineResult<engine::load::Reloaded> {

@@ -605,6 +605,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                     self.vm_pool.reverse_translate_kv_pages(phys),
                 ))
             }
+            ShardMutation::MergeLoras(merge) => {
+                Ok(ApplyResult::LorasMerged(self.driver.merge_loras(&merge)?))
+            }
             ShardMutation::RegisterAdapter(reg) => {
                 self.driver.register_adapter(&reg)?;
                 Ok(ApplyResult::Unit)

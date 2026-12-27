@@ -195,6 +195,11 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "weights"))
     }
 
+    /// [`crate::WeightCache::merge`].
+    fn merge_loras(&mut self, _merge: &crate::lora::Merge) -> Result<crate::lora::Merged> {
+        Err(Error::unsupported(self.kind(), "merge_loras"))
+    }
+
     fn read_device_kv_bytes(&mut self, _phys_pages: &[u32]) -> Result<Vec<u8>> {
         Err(Error::unsupported(self.kind(), "read_device_kv_bytes"))
     }
@@ -393,6 +398,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
         (**self).set_weight_residency(residency)
+    }
+    fn merge_loras(&mut self, merge: &crate::lora::Merge) -> Result<crate::lora::Merged> {
+        (**self).merge_loras(merge)
     }
     fn read_device_kv_bytes(&mut self, phys_pages: &[u32]) -> Result<Vec<u8>> {
         (**self).read_device_kv_bytes(phys_pages)
@@ -700,6 +708,12 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::weights(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "weights"))?
                     .set_residency(residency)
+            }
+            fn merge_loras(&mut self, merge: &$crate::lora::Merge) -> $crate::Result<$crate::lora::Merged> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::weights(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "merge_loras"))?
+                    .merge(merge)
             }
             fn read_slots(
                 &mut self,

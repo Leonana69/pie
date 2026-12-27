@@ -1921,6 +1921,34 @@ impl ShardGroup {
     pub fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
         self.eta_shard_mut().beam_list(instance, beam)
     }
+    /// Adds LoRAs to every shard's weights. Where one refuses, none is left
+    /// on any: ranks never serve different weights.
+    pub fn merge_loras(&mut self, merge: &engine::lora::Merge) -> Result<engine::lora::Merged> {
+        let mut all = engine::lora::Merged::default();
+        for shard in self.shards.values() {
+            let answer = shard.apply(vec![ShardMutation::MergeLoras(merge.clone())]);
+            let merged = answer.and_then(|mut ack| match ack.results.pop() {
+                Some(engine::wire::ApplyResult::LorasMerged(merged)) => Ok(merged),
+                other => Err(Error::Invalid(format!("unexpected ApplyResult: {other:?}"))),
+            });
+            match merged {
+                Ok(merged) => {
+                    all.weights = all.weights.max(merged.weights);
+                    all.bytes += merged.bytes;
+                    all.computed |= merged.computed;
+                }
+                Err(err) if self.shards.len() == 1 => return Err(err),
+                Err(err) => {
+                    let none = ShardMutation::MergeLoras(engine::lora::Merge::default());
+                    for shard in self.shards.values() {
+                        shard.apply(vec![none.clone()])?;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(all)
+    }
     pub fn register_adapter(&mut self, reg: &engine::adapter::AdapterRegistration) -> Result<()> {
         self.apply_all(ShardMutation::RegisterAdapter(reg.clone()))
     }

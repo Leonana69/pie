@@ -509,6 +509,9 @@ pub(crate) enum HostKvOp {
     /// Overwrites the model's weights in place from a checkpoint
     /// (`WeightCache::reload`), answering what it wrote as JSON.
     ReloadWeights(std::path::PathBuf),
+    /// Adds LoRAs to the weights (`WeightCache::merge`) behind every fire
+    /// queued before it, answering what it left as JSON.
+    MergeLoras(::engine::lora::Merge),
     /// A turn of each shard keeping its share of a snapshot's units (`slots`,
     /// logical ids kind by kind) in space `space` of its own store: JSON, a
     /// `SlotsTurn` of each shard's `(digest, bytes, fresh)` in id order. No

@@ -895,6 +895,17 @@ pub trait WeightCache: Engine {
         let _ = reload;
         Err(Error::unsupported(self.kind(), "reload_weights"))
     }
+
+    /// Fires from the next on read the checkpoint's weights with `merge`'s
+    /// LoRAs added ([`crate::lora`]). Every fire submitted before reads what
+    /// it was submitted over. Computed from the checkpoint's own weights each
+    /// time, never from the last merge's, so none is left behind and
+    /// a merge of none is the checkpoint, bit for bit. One refused or failed
+    /// leaves the checkpoint's own weights or the last merge's, whole.
+    fn merge(&mut self, merge: &crate::lora::Merge) -> Result<crate::lora::Merged> {
+        let _ = merge;
+        Err(Error::unsupported(self.kind(), "merge_loras"))
+    }
 }
 
 pub trait Tiers: Engine {

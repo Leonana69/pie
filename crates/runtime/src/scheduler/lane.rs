@@ -2460,6 +2460,10 @@ impl Lane {
                         .beam_list(instance, beam)
                         .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())
                         .map_err(Into::into),
+                    HostKvOp::MergeLoras(merge) => engine
+                        .merge_loras(&merge)
+                        .map(|merged| serde_json::to_vec(&merged).unwrap_or_default())
+                        .map_err(Into::into),
                     HostKvOp::ReloadWeights(_) => Err(anyhow::Error::from(
                         ::engine::Error::unsupported(engine.kind(), "reload_weights"),
                     )),

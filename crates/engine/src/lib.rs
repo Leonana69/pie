@@ -27,6 +27,7 @@ pub mod guest_claims;
 pub mod host_memory;
 pub mod live;
 pub mod load;
+pub mod lora;
 pub mod memory;
 pub mod placement;
 pub mod ports;

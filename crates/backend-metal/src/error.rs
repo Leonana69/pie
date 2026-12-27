@@ -43,6 +43,12 @@ pub enum Fault {
 
     Load(checkpoint::error::Error),
 
+    /// A LoRA the weights do not take ([`crate::merged`]).
+    Lora {
+        artifact: String,
+        why: String,
+    },
+
     Fire(poem_exec::Error),
 
     Param {
@@ -327,6 +333,7 @@ impl fmt::Display for Fault {
                  {want} — its spans and its payload disagree"
             ),
             Self::Bake(refusal) => write!(f, "the plan does not bake: {refusal}"),
+            Self::Lora { artifact, why } => write!(f, "the LoRA {artifact} {why}"),
             Self::Load(error) => write!(f, "the checkpoint does not land: {error}"),
             Self::Fire(error) => write!(f, "the fire is refused: {error}"),
             Self::Param { name, why } => write!(f, "param `{name}`: {why}"),
