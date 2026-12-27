@@ -83,8 +83,9 @@ impl Format {
         match self {
             // The model opens its own.
             Self::Dots => false,
-            Self::Ernie | Self::MiniCpm => on,
-            Self::GigaChat => on && gigachat::cues(req),
+            Self::Ernie => on,
+            Self::MiniCpm => minicpm::cue_opens(on),
+            Self::GigaChat => gigachat::cue_opens(on) && gigachat::cues(req),
         }
     }
 
