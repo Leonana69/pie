@@ -539,3 +539,216 @@ fn a_lora_merged_into_a_convolution_lies_as_its_taps_do() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The parts of the weight held as codes, joined: a query's rows, a key's and
+/// a value's, as an artifact stores them that one product reads.
+const LEGS: [(&str, usize); 3] = [("q", 96), ("k", 32), ("v", 32)];
+/// (three groups of 64 to a row)
+const CODED: usize = 192;
+
+/// A product of a weight held as `dtype` codes, split into three.
+struct Coded(Dtype);
+
+impl ForwardHybrid for Coded {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let table = Weight::sym("table", [VOCAB as u64, CODED as u64], Dtype::Bf16);
+        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB as u32);
+        let rows: usize = LEGS.iter().map(|(_, rows)| rows).sum();
+        let w = Weight::sym("qkv", [rows as u64, CODED as u64], self.0);
+        let y = ops::linear::matmul(&x, &w);
+        let (q, k, v) = ops::gather::split_qkv(&y, LEGS[0].1 as u32, LEGS[1].1 as u32);
+        let y = ops::gather::concat_cols(&[&v, &k, &q]);
+        let y = ops::gather::gather_rows(&y, &inputs.readout_rows());
+        poem::output("logits", &y, None);
+    }
+}
+
+/// `values` as codes of `bits`: the codes, their scales and their zero points.
+fn coded(values: &[f32], bits: u32) -> [Vec<u8>; 3] {
+    let [mut codes, mut scales, mut biases] = [const { Vec::new() }; 3];
+    for group in values.as_chunks::<64>().0 {
+        let mut run = vec![0u8; 8 * bits as usize];
+        let (scale, bias) = checkpoint::codec::mlx::encode_mlx_affine_group(group, bits, &mut run);
+        codes.extend(run);
+        scales.extend(bf16_bytes(&[scale]));
+        biases.extend(bf16_bytes(&[bias]));
+    }
+    [codes, scales, biases]
+}
+
+fn write_coded(path: &Path, values: &[f32], bits: u32) {
+    let mut writer = (ztensor::Writer::options()
+        .canonical(false)
+        .blocks(checkpoint::BLOCK_BYTES))
+    .create(path)
+    .expect("the container opens");
+    let join = poem::Join {
+        name: "qkv".into(),
+        legs: LEGS.map(|(leg, _)| leg.to_string()).to_vec(),
+        axis: 0,
+    };
+    let planes = coded(values, bits);
+    let term = ztensor::Term::parse(&format!("g64_u{bits}_bf16_b_bf16")).expect("a type");
+    writer
+        .object("qkv", |o| {
+            let stated = (JOINED_KEY, poem::import::stating_join(&join));
+            o.shape(vec![(values.len() / CODED) as u64, CODED as u64])
+                .term(term)
+                .planes(planes.each_ref().map(Vec::as_slice))
+                .attributes(ztensor::format::cbor::map([stated]))
+        })
+        .expect("the codes");
+    let table = bf16_bytes(&vals(VOCAB * CODED, 9));
+    (writer.add(
+        "table",
+        vec![VOCAB as u64, CODED as u64],
+        ztensor::Leaf::BF16,
+        &table,
+    ))
+    .expect("the table");
+    writer.finish().expect("the container closes");
+}
+
+/// A weight held as 8-bit codes takes a LoRA in codes of its own size: on
+/// average the whole of what is added, though that is under half a step; a
+/// joined weight's part on its own rows, the others' bytes as they were. Off,
+/// the codes are the file's again, and on again they are the same. Codes of 4
+/// bits are refused.
+#[test]
+fn a_lora_merges_into_eight_bit_codes() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-lora-codes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let rows: usize = LEGS.iter().map(|(_, rows)| rows).sum();
+    let own = vals(rows * CODED, 3);
+    write_coded(&at("own"), &own, 8);
+    // (of values within 2 of 0, coded in steps of a 64th)
+    let step = 4.0 / 255.0;
+
+    // Each part's, by the part's own name: rank 2, a change of 0.2 of a step.
+    let part = |leg: usize, seed: u64| {
+        let (name, rows) = LEGS[leg];
+        let first: usize = LEGS[..leg].iter().map(|(_, rows)| rows).sum();
+        let a: Vec<f32> = vals(2 * CODED, seed);
+        // (an eighth of a step, and a number bf16 holds)
+        let b: Vec<f32> = (vals(rows * 2, seed + 1).iter())
+            .map(|v| v / 512.0)
+            .collect();
+        let planes = [
+            (format!("{name}.lora_a"), [2, CODED], a.clone()),
+            (format!("{name}.lora_b"), [rows, 2], b.clone()),
+        ];
+        let mut added = vec![0.0f32; own.len()];
+        for r in 0..rows {
+            for c in 0..CODED {
+                let sum = (0..2).map(|i| b[r * 2 + i] * a[i * CODED + c]).sum();
+                added[(first + r) * CODED + c] = sum;
+            }
+        }
+        (planes, added)
+    };
+    let (q, to_q) = part(0, 800);
+    let (v, to_v) = part(2, 820);
+    write(&at("q"), &q);
+    write(&at("v"), &v);
+
+    let trace = poem::trace_hybrid("lora-codes", &Coded(Dtype::U8g64), Platform::Metal);
+    let mut engine = load(at("own"), &trace);
+    let bytes = |engine: &mut backend_metal::Metal| {
+        let shell = engine.shell_mut().expect("loaded");
+        (shell.weight_bytes("qkv").expect("it reads")).expect("its planes")
+    };
+    let elements = own.len();
+    let values = |bytes: &[u8]| -> Vec<f32> {
+        let factor = |at: usize| {
+            let at = elements + at * 2;
+            f32::from_bits(u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]])) << 16)
+        };
+        (0..elements)
+            .map(|i| f32::from(bytes[i]) * factor(i / 64) + factor(elements / 64 + i / 64))
+            .collect()
+    };
+    let logits = |engine: &mut backend_metal::Metal| {
+        let shell = engine.shell_mut().expect("loaded");
+        let lane = Seated {
+            replay_stated: None,
+            kv_less: true,
+            refs: true,
+            ..Seated::of(backend_metal::Lane {
+                slot: 0,
+                word: trace.facts.word(&Request::new(1, false)),
+                tokens: &[5],
+            })
+        };
+        shell.fire_seated(&[lane]).expect("it fires").remove(0)
+    };
+    let whole = bytes(&mut engine);
+    assert_eq!(whole, coded(&own, 8).concat(), "the file's own codes");
+    let (base, plain) = (values(&whole), logits(&mut engine));
+
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for (loras, strengths) in [
+        (&[("q", 1.0)][..], [1.0, 0.0]),
+        (&[("v", -1.0)], [0.0, -1.0]),
+        (&[("q", 1.0), ("v", 0.5)], [1.0, 0.5]),
+        (&[], [0.0, 0.0]),
+        (&[("q", 1.0)], [1.0, 0.0]),
+    ] {
+        let weights = engine.weights().expect("a loaded engine's weights");
+        let merged = weights.merge(&merge(&dir, loras)).expect("it merges");
+        let held = bytes(&mut engine);
+        if loras.is_empty() {
+            assert_eq!(held, whole);
+            assert_eq!(logits(&mut engine), plain);
+            continue;
+        }
+        assert_eq!((merged.weights, merged.bytes), (1, whole.len() as u64));
+        let now = values(&held);
+        let mut first = 0;
+        for ((leg, rows), strength) in LEGS.iter().zip([strengths[0], 0.0, strengths[1]]) {
+            let run = first * CODED..(first + rows) * CODED;
+            first += rows;
+            if strength == 0.0 {
+                assert_eq!(held[run.clone()], whole[run.clone()], "{leg}: its codes");
+                assert_eq!(now[run.clone()], base[run], "{leg}: its values");
+                continue;
+            }
+            let added = if *leg == "q" { &to_q } else { &to_v };
+            let (mut kept, mut of) = (0.0f64, 0.0f64);
+            for i in run {
+                let sum = added[i] * strength;
+                let took = now[i] - base[i];
+                // (up or down a step, and a group's outermost cut where its
+                // bf16 scale and zero point end short of them)
+                assert!((took - sum).abs() <= 1.6 * step, "{leg}: {took} for {sum}");
+                kept += f64::from(took) * f64::from(sum);
+                of += f64::from(sum) * f64::from(sum);
+            }
+            // (rounded to the nearest, next to nothing of it is)
+            let part = kept / of;
+            assert!((0.9..1.1).contains(&part), "{leg}: {part} of it is kept");
+        }
+        assert_ne!(logits(&mut engine), plain);
+        seen.push(held);
+    }
+    assert_eq!(seen[0], seen[3], "one set is one model");
+    drop(engine);
+
+    write_coded(&at("four"), &own, 4);
+    let trace = poem::trace_hybrid("lora-codes-4", &Coded(Dtype::U4g64), Platform::Metal);
+    let mut engine = load(at("four"), &trace);
+    let weights = engine.weights().expect("a loaded engine's weights");
+    let refused = weights.merge(&merge(&dir, &[("q", 1.0)]));
+    let said = refused.expect_err("4 bits").to_string();
+    assert!(said.contains("8-bit codes"), "{said}");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

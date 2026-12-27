@@ -6,6 +6,10 @@
 //! next merge reads the checkpoint's own back from the file, and so does
 //! taking the LoRAs off. (A weight the load derived, a convolution's, is the
 //! one kept beside its buffer: no plane of the file is it.)
+//!
+//! A weight held as 8-bit codes under scales and zero points is coded again
+//! with the sum, in the planes' own place and size. Codes of fewer bits are
+//! refused: what a LoRA adds is far under their step.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,14 +22,14 @@ use checkpoint::file::serve::{Artifact, is_artifact};
 use checkpoint::file::zt;
 use checkpoint::types::{Axis, DType, Encoding};
 use engine::lora::{Merge, Merged, PLANES};
-use poem_ir::{Dtype, ParamLayout, Trace, gate_up_row};
+use poem_ir::{BIASES, Def, Dtype, Gather, Operation, ParamLayout, SCALES, Trace, gate_up_row};
 
 use crate::device::alloc::FileWriter;
 use crate::device::{Binding, Buffer, Context, Handles, Pipelines};
 use crate::encode::Sink;
 use crate::error::{Fault, Result};
-use crate::kernels_metal::Tensor;
 use crate::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use crate::kernels_metal::{Bank, Tensor};
 use crate::run::WeightRow;
 use crate::weights::Weights;
 use crate::windowed::{Recut, Span, Windows};
@@ -44,8 +48,8 @@ enum Own {
     Held(Binding),
 }
 
-/// A weight that differs from the checkpoint's: its handle, where the
-/// checkpoint's own lies, and the buffer it is read from now.
+/// A plane of a weight that differs from the checkpoint's: its handle, where
+/// the checkpoint's own lies, and the buffer it is read from now.
 #[derive(Debug)]
 struct Overlaid {
     handle: u32,
@@ -53,11 +57,71 @@ struct Overlaid {
     buffer: Buffer,
 }
 
+/// The planes a weight a LoRA adds to is read by.
+#[derive(Debug, Clone, Copy)]
+enum Planes {
+    Plain(Tensor),
+    Coded {
+        codes: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+    },
+}
+
+/// The columns one scale and one zero point of a coded weight are of.
+const GROUP: u32 = 64;
+
+impl Planes {
+    /// `bank`'s, where its codes are 8 bits wide in groups of [`GROUP`].
+    fn of(bank: &Bank) -> Option<Planes> {
+        let (codes, scales, biases) = (bank.codes, bank.scales, bank.biases?);
+        let coded = (bank.bits, bank.group, bank.ld) == (8, GROUP, codes.width)
+            && codes.width.is_multiple_of(GROUP)
+            && [scales, biases]
+                .iter()
+                .all(|plane| plane.dtype == Dtype::Bf16)
+            && bank.gains.is_none()
+            && bank.mpp_codes.is_none();
+        coded.then_some(Planes::Coded {
+            codes,
+            scales,
+            biases,
+        })
+    }
+
+    /// The one its rows and columns are read off.
+    fn whole(&self) -> Tensor {
+        match *self {
+            Planes::Plain(plane) | Planes::Coded { codes: plane, .. } => plane,
+        }
+    }
+
+    /// Each plane and the bytes it takes.
+    fn each(&self) -> Vec<(Tensor, u64)> {
+        let whole = self.whole();
+        let elements = u64::from(whole.rows) * u64::from(whole.width);
+        match *self {
+            Planes::Plain(plane) => {
+                let element = arm(plane.dtype).map_or(0, |(bytes, _)| bytes);
+                vec![(plane, elements * element)]
+            }
+            Planes::Coded {
+                codes,
+                scales,
+                biases,
+            } => {
+                let factors = elements / u64::from(GROUP) * 2;
+                vec![(codes, elements), (scales, factors), (biases, factors)]
+            }
+        }
+    }
+}
+
 /// The LoRAs the weights hold, and the weights that differ for them.
 #[derive(Debug, Default)]
 pub struct Overlay {
     holds: Vec<Held>,
-    weights: BTreeMap<usize, Overlaid>,
+    weights: BTreeMap<usize, Vec<Overlaid>>,
     /// The artifacts read before, which were checked against their digests.
     checked: BTreeSet<Stamp>,
     /// The weights the load reads joined in one another, by the names the
@@ -114,7 +178,7 @@ struct Part {
 #[derive(Debug)]
 struct Target {
     param: usize,
-    plane: Tensor,
+    planes: Planes,
     parts: Vec<Part>,
 }
 
@@ -125,17 +189,16 @@ impl Target {
 
     /// The runs of 4 columns its rows are, the last padded.
     fn runs(&self) -> usize {
-        (self.plane.width as usize).div_ceil(4)
+        (self.planes.whole().width as usize).div_ceil(4)
     }
 
     /// The bytes it takes.
     fn bytes(&self) -> u64 {
-        let element = arm(self.plane.dtype).map_or(0, |(bytes, _)| bytes);
-        u64::from(self.plane.rows) * u64::from(self.plane.width) * element
+        self.planes.each().iter().map(|(_, bytes)| bytes).sum()
     }
 
     fn floats(&self) -> usize {
-        self.rank() * (self.runs() * 4 + self.plane.rows as usize)
+        self.rank() * (self.runs() * 4 + self.planes.whole().rows as usize)
     }
 
     /// The bytes its factors take, as the kernel reads them.
@@ -297,16 +360,17 @@ fn targets(trace: &Trace, weights: &Weights, opened: &[(PathBuf, Opened)]) -> Re
                 ));
             };
             let param = leg.param;
-            let Some(plane) = weights.dense(param).filter(|p| arm(p.dtype).is_some()) else {
+            let Some(planes) = weights.planes(trace, param) else {
                 return Err(refused(
                     path,
                     format!(
-                        "adds to `{weight}`, which this load holds as codes or streams by its \
-                         rows; a LoRA is merged into plain weights alone"
+                        "adds to `{weight}`, which this load holds as codes of its own kind or \
+                         streams by its rows; a LoRA is merged into plain weights and 8-bit \
+                         codes in groups of {GROUP} alone"
                     ),
                 ));
             };
-            let holds = [leg.rows, plane.width as usize];
+            let holds = [leg.rows, planes.whole().width as usize];
             if rank == 0 || across != rank || [rows, columns] != holds {
                 return Err(refused(
                     path,
@@ -326,7 +390,7 @@ fn targets(trace: &Trace, weights: &Weights, opened: &[(PathBuf, Opened)]) -> Re
             (found.entry(param))
                 .or_insert_with(|| Target {
                     param,
-                    plane,
+                    planes,
                     parts: Vec::new(),
                 })
                 .parts
@@ -345,7 +409,8 @@ fn stage(
     opened: &[(PathBuf, Opened)],
     strengths: &[f32],
 ) -> Result<()> {
-    let (rows, width) = (target.plane.rows as usize, target.plane.width as usize);
+    let whole = target.planes.whole();
+    let (rows, width) = (whole.rows as usize, whole.width as usize);
     let (rank, stride) = (target.rank(), target.runs() * 4);
     into.fill(0.0);
     let (a, b) = into.split_at_mut(rank * stride);
@@ -452,7 +517,8 @@ impl Overlay {
     /// The bytes the weights that differ take.
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        self.weights.values().map(|held| held.buffer.bytes()).sum()
+        let held = self.weights.values().flatten();
+        held.map(|held| held.buffer.bytes()).sum()
     }
 
     fn merged(&self, computed: bool) -> Merged {
@@ -462,6 +528,39 @@ impl Overlay {
             computed,
         }
     }
+}
+
+/// The rows of weight `param` each result is made by where the program splits
+/// what a product with it makes, in their order: a query's, a key's, a
+/// value's. `None` where nothing splits it.
+fn split_rows(trace: &Trace, param: usize) -> Option<Vec<usize>> {
+    let split = |value| {
+        trace.nodes.iter().find_map(|node| match &node.op {
+            Operation::Gather(Gather::SplitCols { x, widths, outs }) if *x == value => {
+                Some((widths, outs))
+            }
+            _ => None,
+        })
+    };
+    let made = trace.nodes.iter().find_map(|node| {
+        crate::legs::matmuls(&node.op).find_map(|(_, w, y)| {
+            let read = &trace.values[w.0 as usize].def;
+            matches!(read, Def::Weight(at) if *at as usize == param).then_some(y)
+        })
+    })?;
+    // (the first of more than three is split again)
+    let mut rows = Vec::new();
+    let mut left = vec![(made, 0)];
+    while let Some((value, width)) = left.pop() {
+        match split(value) {
+            Some((widths, outs)) => {
+                let legs = outs.iter().copied().zip(widths.iter().copied());
+                left.extend(legs.rev());
+            }
+            None => rows.push(width as usize),
+        }
+    }
+    (rows.len() > 1).then_some(rows)
 }
 
 /// The weights a load reads joined in one another: those the artifact at
@@ -477,18 +576,19 @@ fn legs(trace: &Trace, contract: &ModelContract, path: &Path) -> BTreeMap<String
         .collect();
     for (param, declared) in trace.params.iter().enumerate() {
         let rows = declared.shape.first().map_or(0, |&rows| rows as usize);
-        // An artifact states a join's legs and not their rows, which are
-        // taken as equal: a query, key and value of unequal rows, or a gate
-        // and its up, never have the mean's, so a LoRA of one is refused
-        // rather than laid on another's.
+        // An artifact states a join's legs and not their rows, which the
+        // program says where it splits what the joined weight makes. Those
+        // of one it never splits (a gate and its up, which one unit reads
+        // together) are taken as equal; a LoRA of other rows is refused.
         if let Some(of) = stored.get(&declared.name) {
-            if rows.is_multiple_of(of.len().max(1)) {
-                let each = rows / of.len().max(1);
-                for (at, leg) in of.iter().enumerate() {
-                    let first = at * each;
-                    let rows = each;
-                    legs.insert(leg.clone(), Leg { param, first, rows });
-                }
+            let count = of.len().max(1);
+            let equal = || (rows.is_multiple_of(count)).then(|| vec![rows / count; count]);
+            let split = split_rows(trace, param)
+                .filter(|split| split.len() == count && split.iter().sum::<usize>() == rows);
+            let mut first = 0;
+            for (leg, rows) in of.iter().zip(split.or_else(equal).unwrap_or_default()) {
+                legs.insert(leg.clone(), Leg { param, first, rows });
+                first += rows;
             }
             continue;
         }
@@ -583,7 +683,8 @@ impl Weights {
         let next = match &mut self.mapped {
             Some(windows) => {
                 windows.note(handles);
-                let gone = (targets.iter().map(|target| target.plane.buf))
+                let gone = (targets.iter().flat_map(|target| target.planes.each()))
+                    .map(|(plane, _)| plane.buf)
                     .filter(|&handle| windows.home(handle).is_some())
                     .collect();
                 Some(windows.recut(device, gone)?)
@@ -637,7 +738,7 @@ impl Weights {
         let kept = &mut self.overlay.weights;
         let stay: BTreeSet<usize> = targets.iter().map(|target| target.param).collect();
         let off: Vec<Overlaid> = (kept.extract_if(.., |param, _| !stay.contains(param)))
-            .map(|(_, held)| held)
+            .flat_map(|(_, held)| held)
             .collect();
         for held in &off {
             if let Own::Held(own) = &held.own {
@@ -647,10 +748,11 @@ impl Weights {
         device.hold_resident(off.iter().map(|held| held.buffer.slab()), false)?;
         if let (Some(windows), Some(next)) = (&mut self.mapped, next) {
             let nowhere = Buffer::zeroed(device, 0)?;
-            for target in targets {
-                let filed = windows.home(target.plane.buf).is_some();
-                if filed && !kept.contains_key(&target.param) {
-                    handles.rebind(target.plane.buf, &nowhere)?;
+            for target in (targets.iter()).filter(|target| !kept.contains_key(&target.param)) {
+                for (plane, _) in target.planes.each() {
+                    if windows.home(plane.buf).is_some() {
+                        handles.rebind(plane.buf, &nowhere)?;
+                    }
                 }
             }
             windows.turn(device, handles, next, move || drop(off))?;
@@ -679,32 +781,38 @@ impl Weights {
         for now in batches {
             let mut reads = Vec::new();
             for target in now {
-                let handle = target.plane.buf;
                 let held = match laid.entry(target.param) {
                     Entry::Occupied(held) => held.into_mut(),
                     Entry::Vacant(seat) => {
-                        let filed = windows.and_then(|windows| windows.home(handle));
-                        let own = match (filed, handles.get(handle)) {
-                            (Some(span), _) => Own::Filed(span),
-                            (None, Some(own)) => Own::Held(own.clone()),
-                            (None, None) => {
-                                let name = &trace.params[target.param].name;
-                                return Err(Fault::Unbound {
-                                    what: format!("the handle of `{name}`"),
-                                });
-                            }
-                        };
-                        let buffer = Buffer::unwritten(device, target.bytes())?;
-                        seat.insert(Overlaid {
-                            handle,
-                            own,
-                            buffer,
-                        })
+                        let mut held = Vec::new();
+                        for (plane, bytes) in target.planes.each() {
+                            let handle = plane.buf;
+                            let filed = windows.and_then(|windows| windows.home(handle));
+                            let own = match (filed, handles.get(handle)) {
+                                (Some(span), _) => Own::Filed(span),
+                                (None, Some(own)) => Own::Held(own.clone()),
+                                (None, None) => {
+                                    let name = &trace.params[target.param].name;
+                                    return Err(Fault::Unbound {
+                                        what: format!("a handle of `{name}`"),
+                                    });
+                                }
+                            };
+                            let buffer = Buffer::unwritten(device, bytes)?;
+                            held.push(Overlaid {
+                                handle,
+                                own,
+                                buffer,
+                            });
+                        }
+                        seat.insert(held)
                     }
                 };
-                if let Own::Filed((from, _)) = held.own {
-                    let job = (0, from, target.bytes());
-                    reads.push((held.buffer.file_writer(&[job])?, job));
+                for held in held {
+                    if let Own::Filed((from, _)) = held.own {
+                        let job = (0, from, held.buffer.bytes());
+                        reads.push((held.buffer.file_writer(&[job])?, job));
+                    }
                 }
             }
             let file = windows.map(Windows::file);
@@ -718,7 +826,7 @@ impl Weights {
                 let Some(held) = laid.get(&target.param) else {
                     continue;
                 };
-                let plane = target.plane;
+                let Tensor { rows, width, .. } = target.planes.whole();
                 let (rank, runs) = (target.rank() as u32, target.runs() as u32);
                 let split = u64::from(rank) * u64::from(runs) * 16;
                 let end = at + target.staged();
@@ -730,43 +838,66 @@ impl Weights {
                 );
                 let b = Tensor::new(
                     handles.bind(&factors, at + split, end - at - split)?,
-                    plane.rows,
+                    rows,
                     rank,
                     Dtype::F32,
                 );
-                let whole = |handle| Tensor::new(handle, plane.rows, plane.width, plane.dtype);
-                let out = whole(handles.bind(&held.buffer, 0, target.bytes())?);
-                // The file's was read into the buffer, and is summed there.
-                let base = match &held.own {
-                    Own::Filed(_) => out,
-                    Own::Held(own) => {
-                        let handle = handles.bind(&held.buffer, 0, 0)?;
-                        handles.point(handle, own.clone())?;
-                        whole(handle)
-                    }
+                // Each plane where the checkpoint's own is read, and where it
+                // is written: a file's was read into the buffer, and is
+                // summed there.
+                let (mut from, mut into) = (Vec::new(), Vec::new());
+                for (held, (plane, bytes)) in held.iter().zip(target.planes.each()) {
+                    let at = |handle| Tensor::new(handle, plane.rows, plane.width, plane.dtype);
+                    let out = at(handles.bind(&held.buffer, 0, bytes)?);
+                    from.push(match &held.own {
+                        Own::Filed(_) => out.arg(),
+                        Own::Held(own) => {
+                            let handle = handles.bind(&held.buffer, 0, 0)?;
+                            handles.point(handle, own.clone())?;
+                            at(handle).arg()
+                        }
+                    });
+                    into.push(out.arg_mut());
+                }
+                let (entry, across) = match target.planes {
+                    Planes::Plain(plane) => (arm(plane.dtype).map_or("", |(_, entry)| entry), runs),
+                    Planes::Coded { .. } => ("lora_merge_u8g64", width / GROUP),
                 };
-                let entry = arm(plane.dtype).map_or("", |(_, entry)| entry);
+                let mut args = from;
+                args.extend([a.arg(), b.arg()]);
+                args.extend(into);
+                args.extend([width.arg(), runs.arg(), rank.arg()]);
                 sink.fire(
-                    Fire::at(FILE, entry).apply(Grid::of([runs, plane.rows, 1], [32, 8, 1])),
-                    &[
-                        base.arg(),
-                        a.arg(),
-                        b.arg(),
-                        out.arg_mut(),
-                        plane.width.arg(),
-                        runs.arg(),
-                        rank.arg(),
-                    ],
+                    Fire::at(FILE, entry).apply(Grid::of([across, rows, 1], [32, 8, 1])),
+                    &args,
                 )?;
                 at = end;
             }
             frame.commit()?;
         }
-        device.hold_resident(laid.values().map(|held| held.buffer.slab()), true)?;
-        for held in laid.values() {
+        let held = || laid.values().flatten();
+        device.hold_resident(held().map(|held| held.buffer.slab()), true)?;
+        for held in held() {
             handles.rebind(held.handle, &held.buffer)?;
         }
         Ok(())
+    }
+
+    /// The planes of weight `param` a merge computes: `None` for one stored as
+    /// codes it does not, or read through more than their handles.
+    fn planes(&self, trace: &Trace, param: usize) -> Option<Planes> {
+        if let Some(plane) = self.dense(param) {
+            return arm(plane.dtype).map(|_| Planes::Plain(plane));
+        }
+        let Some(WeightRow::Planes(bank)) = self.table().0.get(param).copied().flatten() else {
+            return None;
+        };
+        let name = &trace.params[param].name;
+        let beside = [SCALES, BIASES].map(|plane| format!("{name}{plane}"));
+        let streamed = (trace.params.iter().enumerate())
+            .filter(|(at, held)| *at == param || beside.contains(&held.name))
+            .any(|(at, _)| self.streamed(at));
+        (!streamed).then(|| Planes::of(&bank))?
     }
 
     /// Weight `param` where it lies whole as one plane every fire reads

@@ -2991,8 +2991,8 @@ impl Shell {
     }
 
     /// Tests only (`test-limits`): the bytes weight `name` holds as fires
-    /// read it now, LoRAs merged and in the order it is stored; `None` for
-    /// one no plane alone holds.
+    /// read it now, LoRAs merged and in the order it is stored, one of codes'
+    /// scales and zero points after them; `None` for one streamed by its rows.
     #[cfg(feature = "test-limits")]
     pub fn weight_bytes(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let at = self
@@ -3000,12 +3000,26 @@ impl Shell {
             .params
             .iter()
             .position(|param| param.name == name);
-        let Some(plane) = at.and_then(|at| self.weights.dense(at)) else {
+        let Some(at) = at.filter(|&at| !self.weights.streamed(at)) else {
             return Ok(None);
         };
-        let elements = u64::from(plane.rows) * u64::from(plane.width);
-        let bytes = elements * plane.dtype.bits() / 8;
-        self.handles.read(plane.buf, bytes).map(Some)
+        let planes = match self.weights.table().0.get(at).copied().flatten() {
+            Some(crate::run::WeightRow::Dense(plane)) => vec![plane],
+            Some(crate::run::WeightRow::Planes(bank)) => {
+                let beside = [Some(bank.scales), bank.biases, bank.gains];
+                std::iter::once(bank.codes)
+                    .chain(beside.into_iter().flatten())
+                    .collect()
+            }
+            None => return Ok(None),
+        };
+        let mut held = Vec::new();
+        for plane in planes {
+            let elements = u64::from(plane.rows) * u64::from(plane.width);
+            let bytes = elements * plane.dtype.bits() / 8;
+            held.extend(self.handles.read(plane.buf, bytes)?);
+        }
+        Ok(Some(held))
     }
 
     /// Tests only (`test-limits`): each weight read out of the serving file
