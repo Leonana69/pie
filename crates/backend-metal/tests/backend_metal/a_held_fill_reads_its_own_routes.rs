@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use backend_metal::{rates::KEYS, stored::measured_on as chip_id};
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::layout::Records;
 use engine::Engine;
@@ -153,9 +154,13 @@ fn a_held_fill_reads_its_own_routes() {
         contract: None,
     };
     let load = |budget| {
+        let status = dir.join("weight-memory");
+        let report = status.with_added_extension("timing");
+        std::fs::write(&report, "old reading").unwrap();
         let boot = backend_metal::DeviceBoot {
             profiles: Some(dir.join("profiles")),
             measure: engine::rates::Measuring::Skip,
+            weight_status: Some(status),
             ..Default::default()
         };
         let mut engine = backend_metal::Metal::new(boot, contract_for);
@@ -163,6 +168,13 @@ fn a_held_fill_reads_its_own_routes() {
         request.residency.device.budget = Some(budget);
         let loaded = engine.load(request).expect("the miniature loads");
         let shell = engine.shell_mut().expect("loaded");
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        assert_eq!(json["device"], chip_id(shell.device_name(), shell.cores()));
+        let untimed = json["untimed"].as_array().unwrap();
+        assert!(untimed.contains(&"dense curves at 256x256".into()));
+        let keys = shell.tuning().profile().rates().missing(&KEYS);
+        assert!(keys.into_iter().all(|key| untimed.contains(&key.into())));
         let key = shell.pipeline_cache_key(&loaded.caps.steps.shapes);
         let rings = !shell.weight_rings().is_empty();
         (engine, key, rings)
