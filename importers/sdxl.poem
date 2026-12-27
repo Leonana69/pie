@@ -8,6 +8,7 @@
 load("./lib/clip_text.poem", "read_clip", "read_open_clip")
 load("./lib/codec.poem", "told")
 load("../models/sdxl.poem", "config")
+load("./lib/look.poem", "read_look")
 load("./lib/staged.poem", "reads", "via")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
 load("../models/lib/vae.poem", "vae_names")
@@ -116,8 +117,11 @@ def checkpoints_of(c):
         read_gn(reads, v.enc_norm, at("encoder.conv_norm_out" if diffusers else "encoder.norm_out"))
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
 
-    # Those held beside the model's own (`ztensor import --vae NAME=PATH`).
-    def read_named_vaes(reads, m):
+    # What is held beside the model's own parts (`ztensor import --vae
+    # NAME=PATH`, `--look PATH`).
+    def read_beside(reads, m):
+        if m.look != None:
+            read_look(reads, m.look, m.unet)
         for name in vae_names(c.vaes):
             read_vae(reads, getattr(m.vaes, name), "vaes.{}.".format(name))
 
@@ -138,7 +142,7 @@ def checkpoints_of(c):
             read_clip(reads, m.te2, "te2.")
         if has_prefix("vae."):
             read_vae(reads, m.vae, "vae.")
-        read_named_vaes(reads, m)
+        read_beside(reads, m)
 
     def read_single_file(reads, m):
         at = SINGLE_FILE
@@ -155,7 +159,7 @@ def checkpoints_of(c):
         vae = "vae." if has_prefix("vae.") else at.vae
         if has_prefix(vae):
             read_vae(reads, m.vae, vae)
-        read_named_vaes(reads, m)
+        read_beside(reads, m)
 
     # The scale of the latents each VAE decodes: SD 1.5's has SDXL's very shapes.
     held = ["vae"] + ["vaes." + name for name in vae_names(c.vaes)]

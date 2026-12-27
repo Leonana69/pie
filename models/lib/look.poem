@@ -1,0 +1,80 @@
+# What a denoiser reads of a picture's look, beside its prompt (an IP-Adapter:
+# `load("//lib/look.poem", "look_encoder")`): the picture as a CLIP vision
+# encoder sees it, projected into rows as wide as the text context. Which
+# rows those are the denoiser reads by weights of its own (`look` of
+# `//lib/unet.poem`'s `unet`).
+
+load("../clip.poem", "clip_vision_encoder")
+load("//lib/nn.poem", "layernorm")
+
+# Each image encoder an adapter reads a picture by, by the name a program's
+# argument `look` gives it.
+LOOKS = {
+    # OpenCLIP's ViT-bigG/14, its projected class token made 4 rows (the plain
+    # IP-Adapter for SDXL: h94/IP-Adapter `sdxl_models/ip-adapter_sdxl`, its
+    # encoder's dimensions `sdxl_models/image_encoder/config.json`'s).
+    "bigg": struct(
+        v_hidden = 1664,
+        v_inter = 8192,
+        v_heads = 16,
+        v_head_dim = 104,
+        v_layers = 48,
+        patch = 14,
+        grid_side = 16,
+        proj_dim = 1280,
+        eps = 1e-5,
+        rows = 4,
+    ),
+}
+
+# The most pictures one drawing reads the look of.
+MOST_LOOKS = 4
+
+def look_of(name):
+    """The encoder `name` names (`LOOKS`); `None` where it is empty."""
+    if name and name not in LOOKS:
+        fail("a look is read by one of {}, not `{}`".format(sorted(LOOKS.keys()), name))
+    return LOOKS[name] if name else None
+
+def look_meta(c, context_dim, blocks, style):
+    """What a program publishes of the encoder `c` (`meta["look"]`): how a
+    picture is sized for it (`image`), the rows it makes of one, the most
+    pictures of one drawing, and by the name of each way a request may have a
+    picture read, how strongly each attention block (`blocks`, in the order of
+    `look_strength`'s columns) reads it: `all` of it, or its `style`, which
+    the blocks `style` read."""
+    side = c.grid_side * c.patch
+    return {
+        "image": {"resize": {"shortest_edge": side}, "crop": {"height": side, "width": side}, "filter": "bicubic", "patch": c.patch, "plus": 1},
+        "rows": c.rows,
+        "width": context_dim,
+        "most": MOST_LOOKS,
+        "reads": {
+            "all": [1.0 for _ in blocks],
+            "style": [1.0 if block in style else 0.0 for block in blocks],
+        },
+    }
+
+def look_encoder(c, context_dim):
+    """A picture's rows: the encoder of the dimensions `c` (CLIP's vision
+    encoder's, `v_layers` deep, and `rows`), its projected class token by one
+    linear made `rows` rows, `context_dim` wide, each normalized. It outputs
+    them side by side in the lane's one row, as `look`, and what no picture
+    makes of them (a projection of zeros), which an unconditional reads, as
+    `unseen`."""
+    s = struct(
+        vision = clip_vision_encoder(c, c.v_layers, quick = False, embeds = False),
+        proj = linear(c.proj_dim, c.rows * context_dim, group = "proj", bias = True),
+        norm = layernorm(context_dim),
+    )
+
+    def forward(s, arm):
+        seen = s.vision(arm)
+
+        def rows_of(x):
+            return ops.gather.concat_cols([s.norm(row) for row in ops.gather.split_cols(s.proj(x), [context_dim] * c.rows)])
+
+        output("look", rows_of(seen))
+        output("unseen", rows_of(fill_like(seen, 0.0).cast(seen.dtype)))
+
+    return module(s, forward)

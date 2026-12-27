@@ -17,7 +17,7 @@ use checkpoint::types::{CheckpointFormat, DType, Encoding, TensorDecl, TensorId}
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
-use crate::overlay::{Overlay, VaeArg};
+use crate::overlay::{LOOK_ENCODER, Overlay, VaeArg};
 
 pub(crate) fn pie_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -29,6 +29,9 @@ pub struct ImportOptions {
     pub aux: Option<String>,
     /// The VAEs imported in place of the release's, or beside it (`--vae`).
     pub vaes: Vec<VaeArg>,
+    /// The IP-Adapter imported beside the release, and the image encoder it
+    /// reads a picture by (`--look`, `--look-encoder`).
+    pub look: Option<(String, String)>,
     /// The program imported to a target (`--arch`); none named, the entry
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
@@ -183,18 +186,16 @@ fn serve_spec_at(
     Ok(stem)
 }
 
-/// `spec` holding the VAEs `names` beside its own (its argument `vaes`).
-fn holding_vaes(mut spec: SpecTarget, names: &[&str]) -> Result<SpecTarget> {
-    spec.arch.args.set("vaes", poem::Arg::Str(names.join("+")));
-    spec.arch
-        .open_with_importer(spec.importer.as_deref())
-        .map_err(|why| {
-            anyhow!(
-                "--vae NAME=PATH: `{}` is not built with a VAE beside its own: {}",
-                spec.arch.file,
-                why.0
-            )
-        })?;
+/// `spec` holding beside its own parts those an import lays there, each an
+/// argument of the program: the flag that asks for it, the argument, and its
+/// value.
+fn holding(mut spec: SpecTarget, beside: &[(&str, &str, String)]) -> Result<SpecTarget> {
+    for (flag, argument, value) in beside {
+        spec.arch.args.set(argument, poem::Arg::Str(value.clone()));
+        spec.arch
+            .open_with_importer(spec.importer.as_deref())
+            .map_err(|why| anyhow!("{flag}: `{}` does not hold one: {}", spec.arch.file, why.0))?;
+    }
     Ok(spec)
 }
 
@@ -239,7 +240,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         let opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
         return crate::lora::import(&args, as_stored.as_ref(), &source, &opened);
     }
-    let onto_artifact = (args.aux.is_some() || !args.vaes.is_empty())
+    let onto_artifact = (args.aux.is_some() || !args.vaes.is_empty() || args.look.is_some())
         && metadata
             .files
             .iter()
@@ -251,8 +252,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     if onto_artifact {
         bail!(
-            "{}: a head or a VAE is laid over the checkpoint an artifact is imported from, not \
-             over the artifact: import that checkpoint again with `--aux` or `--vae`",
+            "{}: a head, a VAE or a look is laid over the checkpoint an artifact is imported from, \
+             not over the artifact: import that checkpoint again with `--aux`, `--vae` or `--look`",
             crate::ui::short_path(&source.path)
         );
     }
@@ -281,6 +282,14 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         source.origin = format!("{} +vae {stated}{}", source.origin, vae.origin);
         vaes.push(Overlay::vae(&vae, name.as_deref(), &out_file)?);
     }
+    let look = match &args.look {
+        Some((adapter, encoder)) => {
+            let (adapter, encoder) = (resolve_source(adapter)?, resolve_source(encoder)?);
+            source.origin = format!("{} +look {}", source.origin, adapter.origin);
+            Some(Overlay::look(&adapter, &encoder, &out_file)?)
+        }
+        None => None,
+    };
     let source = source;
 
     if metadata
@@ -298,21 +307,28 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         )));
     }
     let mut opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
-    for overlay in head.iter().chain(&vaes) {
+    for overlay in head.iter().chain(&vaes).chain(&look) {
         opened = overlay.over(opened, &mut metadata)?;
     }
     let metadata = metadata;
-    // The VAEs it holds beside its own are the program's to state, so one its
-    // weights name is opened again holding them.
+    // What it holds beside its own parts is the program's to state, so one its
+    // weights name is opened again holding it.
     let named_vaes: Vec<&str> = args.vaes.iter().filter_map(|v| v.name.as_deref()).collect();
-    let as_stored = match (as_stored, named_vaes.is_empty()) {
+    let mut beside = Vec::new();
+    if !named_vaes.is_empty() {
+        beside.push(("--vae NAME=PATH", "vaes", named_vaes.join("+")));
+    }
+    if look.is_some() {
+        beside.push(("--look", "look", LOOK_ENCODER.to_string()));
+    }
+    let as_stored = match (as_stored, beside.is_empty()) {
         (spec, true) => spec,
-        (Some(spec), false) => Some(holding_vaes(spec, &named_vaes)?),
+        (Some(spec), false) => Some(holding(spec, &beside)?),
         (None, false) => {
             let (_, arch) = identified(&source, &opened, &metadata)?;
             picked = "identified by its weights; `--arch` names another".to_string();
             let importer = None;
-            Some(holding_vaes(SpecTarget { arch, importer }, &named_vaes)?)
+            Some(holding(SpecTarget { arch, importer }, &beside)?)
         }
     };
     if let Some(mut spec) = as_stored {
@@ -724,7 +740,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         Ok(bytes)
     })();
     drop(spool);
-    drop((head, vaes));
+    drop((head, vaes, look));
     let written_bytes = match write_res {
         Ok(bytes) => bytes,
         Err(err) => {

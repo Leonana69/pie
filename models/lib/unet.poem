@@ -49,9 +49,11 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps):
 
     return module(s, forward)
 
-def transformer_block(ch, head_dim, context_dim, eps):
+def transformer_block(ch, head_dim, context_dim, eps, look = False):
     """BasicTransformerBlock: self-attention, text cross-attention and a
-    GeGLU FFN."""
+    GeGLU FFN. Where it reads a `look`, its cross-attention's query reads a
+    picture's rows too, by keys and values of their own (IP-Adapter's
+    decoupled cross-attention), and what the two read is added."""
     inter = 4 * ch
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
@@ -65,12 +67,14 @@ def transformer_block(ch, head_dim, context_dim, eps):
         attn2_k = linear(context_dim, ch, group = "proj"),
         attn2_v = linear(context_dim, ch, group = "proj"),
         attn2_out = linear(ch, ch, group = "proj", bias = True),
+        look_k = linear(context_dim, ch, group = "proj") if look else None,
+        look_v = linear(context_dim, ch, group = "proj") if look else None,
         norm3 = layernorm(ch, eps = eps),
         ff_in = linear(ch, 2 * inter, group = "proj", bias = True),
         ff_out = linear(inter, ch, group = "proj", bias = True),
     )
 
-    def forward(s, x, kv_ctx, vg_csr, cg_csr):
+    def forward(s, x, kv_ctx, vg_csr, cg_csr, lg_csr):
         h1 = s.norm1(x)
         o1 = ops.attn.ragged(
             s.attn1_q(h1),
@@ -84,17 +88,12 @@ def transformer_block(ch, head_dim, context_dim, eps):
         )
         x = residual_add(s.attn1_out(o1), x)
 
-        h2 = s.norm2(x)
-        o2 = ops.attn.ragged(
-            s.attn2_q(h2),
-            kv_ctx[0],
-            kv_ctx[1],
-            vg_csr,
-            cg_csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
+        q = s.attn2_q(s.norm2(x))
+        o2 = ops.attn.ragged(q, kv_ctx[0], kv_ctx[1], vg_csr, cg_csr, head_dim, sm_scale, group_block_diagonal())
+        if s.look_k != None:
+            # (a group with no picture has no such rows, and reads zeros)
+            seen = ops.attn.ragged(q, kv_ctx[2], kv_ctx[3], vg_csr, lg_csr, head_dim, sm_scale, group_block_diagonal())
+            o2 = residual_add(seen, o2)
         x = residual_add(s.attn2_out(o2), x)
 
         val, gate = ops.gather.split_cols(s.ff_in(s.norm3(x)), inter)
@@ -102,20 +101,20 @@ def transformer_block(ch, head_dim, context_dim, eps):
 
     return module(s, forward)
 
-def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
+def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps, look = False):
     """Transformer2DModel: GroupNorm, `proj_in`, `depth` transformer blocks,
     `proj_out` (the 1x1 projections held as linears) and its residual."""
     s = struct(
         norm = group_norm(ch, groups, 1e-6),
         proj_in = linear(ch, ch, group = "proj", bias = True),
-        blocks = [transformer_block(ch, head_dim, context_dim, eps) for _ in range(depth)],
+        blocks = [transformer_block(ch, head_dim, context_dim, eps, look) for _ in range(depth)],
         proj_out = linear(ch, ch, group = "proj", bias = True),
     )
 
-    def forward(s, x, grid, kvs, vg_csr, cg_csr):
+    def forward(s, x, grid, kvs, vg_csr, cg_csr, lg_csr):
         h = s.proj_in(s.norm(x, grid, False))
         for b, kv_ctx in zip(s.blocks, kvs):
-            h = b(h, kv_ctx, vg_csr, cg_csr)
+            h = b(h, kv_ctx, vg_csr, cg_csr, lg_csr)
         return ops.elemwise.add(x, s.proj_out(h))
 
     return module(s, forward)
@@ -127,7 +126,16 @@ def unet_grid(channels):
     many halvings divide reaches exactly."""
     return 1 << (len(channels) - 1)
 
-def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False, latents_default = None):
+def look_blocks(c):
+    """The attention blocks of the U-Net of the dimensions `c`, each by its
+    name in diffusers, in the order of `look_strength`'s columns: down, middle,
+    up."""
+    n = len(c.channels)
+    down = ["down_blocks.{}.attentions.{}".format(i, r) for i in range(n) if c.transformer_depths[i] > 0 for r in range(c.layers_per_block)]
+    up = ["up_blocks.{}.attentions.{}".format(i, r) for i in range(n) if c.transformer_depths[n - 1 - i] > 0 for r in range(c.layers_per_block + 1)]
+    return down + ["mid_block.attentions.0"] + up
+
+def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False, latents_default = None, look = None):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
     `context_dim`, `latent_ch`, `unet_groups`, `unet_eps`), its stages'
@@ -145,7 +153,11 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
     `context`, its prompt is
     that many rows (`rows = n`); a guided `pair` (the conditional beside the
     unconditional) is denoised in one pass that is never cut, as two lanes
-    of each."""
+    of each. Where `look` is given, a group may hold a lane of the stream
+    `look`: at most that many rows of what a picture looks like, as wide as
+    the text context, which every cross-attention reads beside the text, each
+    as strongly as its `look_strength` states for that block
+    (`look_blocks`)."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     # (diffusers pads 1 on each side; on the even extents a UNet takes, the
     # far pad is never read, and padding the near side alone keeps the
@@ -164,7 +176,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         for _ in range(c.layers_per_block):
             stage_r.append(unet_resnet(c_prev, ch, c.time_dim, c.unet_groups, c.unet_eps))
             stage_a.append(
-                spatial_transformer(ch, depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps)
+                spatial_transformer(ch, depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps, look != None)
                 if depths[i] > 0 else None,
             )
             c_prev = ch
@@ -179,7 +191,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
 
     top = chs[-1]
     mid_res0 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps)
-    mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps)
+    mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps, look != None)
     mid_res1 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps)
 
     up_res, up_attn, up_conv = [], [], []
@@ -192,7 +204,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
             skip_c = skip_chs.pop()
             stage_r.append(unet_resnet(c_prev + skip_c, ch, c.time_dim, c.unet_groups, c.unet_eps))
             stage_a.append(
-                spatial_transformer(ch, depths[rev], head_dims[rev], c.context_dim, c.unet_groups, c.unet_eps)
+                spatial_transformer(ch, depths[rev], head_dims[rev], c.context_dim, c.unet_groups, c.unet_eps, look != None)
                 if depths[rev] > 0 else None,
             )
             c_prev = ch
@@ -222,6 +234,9 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
     def forward(s, arm):
         ctx_in = arm.on(fact.switch("stream", "context"))
         img_in = arm.on(~fact.switch("stream", "context"))
+        if look != None:
+            look_in = arm.on(fact.switch("stream", "look"))
+            img_in = img_in.on(~fact.switch("stream", "look"))
 
         cg_perm = ctx_in.row_permutation()
         cg_csr = ctx_in.group_indptr()
@@ -232,13 +247,30 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         pass_lanes = 2 if pair else 1
         ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim, rows = context, lanes = pass_lanes if context != None else None)
 
+        lg_csr = None
+        if look != None:
+            lg_perm = look_in.row_permutation()
+            lg_csr = look_in.group_indptr()
+            seen = look_in.input("look", dtype.bf16, "row", c.context_dim, rows = most(look))
+            n_blocks = len(look_blocks(c))
+            strengths = look_in.input("look_strength", dtype.f32, "row", n_blocks, rows = most(look))
+            strengths = list(ops.gather.split_cols(strengths, [1] * n_blocks))
+
         def project_kvs(st):
             if st == None:
                 return None
             out = []
+            strength = strengths.pop(0) if look != None else None
             for b in st.blocks:
                 cb = copy(ctx)
-                out.append((ops.gather.pack_rows(b.attn2_k(cb), cg_perm), ops.gather.pack_rows(b.attn2_v(cb), cg_perm)))
+                kvs = [ops.gather.pack_rows(b.attn2_k(cb), cg_perm), ops.gather.pack_rows(b.attn2_v(cb), cg_perm)]
+                if look != None:
+                    # (what attention reads is linear in its values: they
+                    # carry how strongly each row counts)
+                    v = b.look_v(copy(seen))
+                    v = (v.cast(dtype.f32) * strength).cast(v.dtype)
+                    kvs += [ops.gather.pack_rows(b.look_k(copy(seen)), lg_perm), ops.gather.pack_rows(v, lg_perm)]
+                out.append(kvs)
             return out
 
         down_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.down_attn]
@@ -285,7 +317,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
                 for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
                     x = res(x, g, emb)
                     if attn != None:
-                        x = attn(x, g, kvs, csr, cg_csr)
+                        x = attn(x, g, kvs, csr, cg_csr, lg_csr)
                     skips.append(x)
                 if dnc != None:
                     emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
@@ -294,7 +326,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
                     stage_embs.append(emb)
 
             x = s.mid_res0(x, g, emb)
-            x = s.mid_attn(x, g, mid_kvs, stage_csrs[-1], cg_csr)
+            x = s.mid_attn(x, g, mid_kvs, stage_csrs[-1], cg_csr, lg_csr)
             x = s.mid_res1(x, g, emb)
 
             for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
@@ -303,7 +335,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
                     x = ops.gather.concat_cols([x, skips.pop()])
                     x = res(x, g, u_emb)
                     if attn != None:
-                        x = attn(x, g, kvs, stage_csrs[n_stages - 1 - i], cg_csr)
+                        x = attn(x, g, kvs, stage_csrs[n_stages - 1 - i], cg_csr, lg_csr)
                 if upc != None:
                     x, g = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
                     x = upc(x, g, shape3)[0]

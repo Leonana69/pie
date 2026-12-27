@@ -105,7 +105,9 @@ def vision_patch_stem(c):
 
     return module(s, forward)
 
-def clip_vision_layer(c):
+def clip_vision_layer(c, quick = True):
+    """A layer of the vision encoder, its MLP's activation QuickGELU, or exact
+    GELU where not `quick` (OpenCLIP's)."""
     dim = c.v_hidden
     hd = c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -133,11 +135,16 @@ def clip_vision_layer(c):
             unmasked(),
         )
         y = residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y)
-        return residual_add(s.fc2(quick_gelu(s.fc1(s.ln2(y)))), y)
+        h = s.fc1(s.ln2(y))
+        return residual_add(s.fc2(quick_gelu(h) if quick else ops.elemwise.gelu(h, False)), y)
 
     return module(s, forward)
 
-def clip_vision_encoder(c, n_layers):
+def clip_vision_encoder(c, n_layers, quick = True, embeds = True):
+    """The vision encoder, `n_layers` deep, of the activation `quick` says
+    (`clip_vision_layer`). It outputs its class token projected, normalized, as
+    `embeddings`; where not `embeds`, it returns it as projected and outputs
+    nothing."""
     patches = c.grid_side * c.grid_side
     max_pos = 1 + patches
     s = struct(
@@ -145,7 +152,7 @@ def clip_vision_encoder(c, n_layers):
         class_embed = weight([c.v_hidden]),
         pos_embed = weight([max_pos, c.v_hidden]),
         pre_ln = layernorm(c.v_hidden, eps = c.eps),
-        layers = [clip_vision_layer(c) for _ in range(n_layers)],
+        layers = [clip_vision_layer(c, quick) for _ in range(n_layers)],
         post_ln = layernorm(c.v_hidden, eps = c.eps),
         visual_proj = linear(c.v_hidden, c.proj_dim, group = "head"),
     )
@@ -174,8 +181,10 @@ def clip_vision_encoder(c, n_layers):
         for layer in s.layers:
             y = layer(y, g)
         rows = ops.gather.pack_rows(s.post_ln(y), g.perm)
-        x = ops.gather.segment_pool(rows, g.csr, "last").cast(y.dtype)
-        out = l2_normalize(s.visual_proj(x))
+        x = s.visual_proj(ops.gather.segment_pool(rows, g.csr, "last").cast(y.dtype))
+        if not embeds:
+            return x
+        out = l2_normalize(x)
         output("embeddings", out)
         return out
 

@@ -746,6 +746,112 @@ fn sdxl_refuses_a_named_vae_of_another_scale() {
     reads_whole("sdxl.poem", &["vaes=soft"], &release);
 }
 
+/// An IP-Adapter and its image encoder imported beside the release (`ztensor
+/// import --look PATH`), onto the program holding one: each attention's keys
+/// and values by its number among diffusers' processors, the middle block's
+/// after the up blocks'.
+#[test]
+fn sdxl_with_a_look() {
+    let params = params_of("sdxl.poem", &["look=bigg"]);
+    let of_the_look: Params = (params.iter())
+        .filter(|(path, _)| path.starts_with("look.") || path.contains(".look_"))
+        .map(|(path, held)| (path.clone(), held.clone()))
+        .collect();
+    let look = release(&of_the_look, |_, path, at| {
+        let (name, at) = look_stored(path, at);
+        vec![(format!("look.{name}"), at)]
+    });
+    let numbered = |n: u32| format!("look.ip_adapter.{n}.to_k_ip.weight");
+    for (n, width) in [(1, 640), (9, 1280), (49, 1280), (119, 640), (139, 1280)] {
+        let held = look.0.iter().find(|(name, ..)| *name == numbered(n));
+        assert_eq!(held.expect("an attention's keys").1, [width, 2048], "{n}");
+    }
+    for single_file in [true, false] {
+        let mut held = sdxl_spelled(&params_of("sdxl.poem", &[]), single_file);
+        (held.0).extend(look.0.iter().cloned());
+        reads_whole("sdxl.poem", &["look=bigg"], &held.written());
+    }
+}
+
+/// Where the weight at `path` of a look is stored, and at which shape.
+fn look_stored(path: &str, at: &[u64]) -> (String, Vec<u64>) {
+    let path = path.strip_suffix(".w").unwrap_or(path);
+    if let Some((block, leaf)) = path.split_once(".blocks.") {
+        // (the cross-attentions before a block's first, as diffusers lists them)
+        let before = match block {
+            "unet.down_attn.1.0" => 0,
+            "unet.down_attn.1.1" => 2,
+            "unet.down_attn.2.0" => 4,
+            "unet.down_attn.2.1" => 14,
+            "unet.up_attn.0.0" => 24,
+            "unet.up_attn.0.1" => 34,
+            "unet.up_attn.0.2" => 44,
+            "unet.up_attn.1.0" => 54,
+            "unet.up_attn.1.1" => 56,
+            "unet.up_attn.1.2" => 58,
+            "unet.mid_attn" => 60,
+            other => panic!("no attention at `{other}`"),
+        };
+        let (layer, leaf) = leaf.split_once('.').expect("a block's weight");
+        let n = 2 * (before + layer.parse::<u32>().expect("a layer")) + 1;
+        let leaf = match leaf {
+            "look_k" => "to_k_ip",
+            "look_v" => "to_v_ip",
+            other => panic!("a look reads no `{other}`"),
+        };
+        return (format!("ip_adapter.{n}.{leaf}.weight"), at.to_vec());
+    }
+    let vision = "vision_model.";
+    let exact = [
+        ("look.vision.class_embed", "embeddings.class_embedding"),
+        ("look.vision.stem.proj", "embeddings.patch_embedding.weight"),
+        (
+            "look.vision.pos_embed",
+            "embeddings.position_embedding.weight",
+        ),
+    ];
+    if path == "look.vision.visual_proj" {
+        return ("visual_projection.weight".to_string(), at.to_vec());
+    }
+    if let Some((_, name)) = exact.iter().find(|(held, _)| *held == path) {
+        let at = if path.contains(".stem.") {
+            vec![at[0], 3, 14, 14]
+        } else {
+            at.to_vec()
+        };
+        return (format!("{vision}{name}"), at);
+    }
+    let mut stems = vec![
+        ("look.proj".to_string(), "image_proj.proj".to_string()),
+        ("look.norm".to_string(), "image_proj.norm".to_string()),
+        (
+            "look.vision.pre_ln".to_string(),
+            format!("{vision}pre_layrnorm"),
+        ),
+        (
+            "look.vision.post_ln".to_string(),
+            format!("{vision}post_layernorm"),
+        ),
+    ];
+    for (field, name) in [
+        ("ln1", "layer_norm1"),
+        ("ln2", "layer_norm2"),
+        ("q", "self_attn.q_proj"),
+        ("k", "self_attn.k_proj"),
+        ("v", "self_attn.v_proj"),
+        ("o", "self_attn.out_proj"),
+        ("fc1", "mlp.fc1"),
+        ("fc2", "mlp.fc2"),
+    ] {
+        stems.push((
+            format!("look.vision.layers.{{}}.{field}"),
+            format!("{vision}encoder.layers.{{}}.{name}"),
+        ));
+    }
+    let named = by_names(&[], &borrowed(&stems))(&Params::default(), path, at);
+    named.into_iter().next().expect("a stored name")
+}
+
 fn sdxl_with_another_vae(params: &Params) -> Tensors {
     let mut held = sdxl_spelled(params, true).0;
     held.retain(|(name, ..)| !name.starts_with("first_stage_model."));

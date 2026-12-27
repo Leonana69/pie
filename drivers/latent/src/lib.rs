@@ -22,7 +22,8 @@
 //! no `size` is the size of its first picture as the model reads it. A
 //! request that names a picture to start from (`init_image`) is denoised
 //! from that picture's latent, over the last of its steps, all of it or where
-//! its `mask` paints ([`start`]). A
+//! its `mask` paints ([`start`]). One that names pictures to be drawn in the
+//! look of (`look`) reads each beside its prompt ([`look`]). A
 //! denoiser whose latent space states `guidance = "cfg"` is guided free of
 //! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
 //! itself; a request naming no `steps` or `guidance` samples at its
@@ -46,6 +47,7 @@ use compat::formats::latent as template;
 
 mod audio;
 mod compose;
+mod look;
 mod reference;
 mod restore;
 mod sampler;
@@ -1075,6 +1077,10 @@ async fn serve_restore(
         let why = "this model draws its `images` larger, and starts from no picture";
         return Err(ApiError::openai(why, Some("init_image")).into());
     }
+    if !req.looks.is_empty() {
+        let why = "this model draws its `images` larger, in the look of no other";
+        return Err(ApiError::openai(why, Some("look")).into());
+    }
     let (png, size) = restore::draw(&req, &form, restorer)
         .await
         .map_err(Failed::into_error)?;
@@ -1102,6 +1108,7 @@ async fn serve_image(
         (req.width, req.height) = start.size(most, picture_step()?);
         req.sized = true;
     }
+    let looks = look::open(&req, &form).await.map_err(Failed::into_error)?;
     // Each picture the request edits, laid out as the model reads it.
     let pictures = if req.references.is_empty() {
         reference::Pictures {
@@ -1119,7 +1126,7 @@ async fn serve_image(
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
-    let drawn = generate(&req, (&pictures, start), template, steps, guidance)
+    let drawn = generate(&req, (&pictures, start, looks), template, steps, guidance)
         .await
         .map_err(Failed::into_error)?;
     let trace = (drawn.trace)
@@ -1258,7 +1265,11 @@ fn picture_step() -> std::result::Result<u32, String> {
 
 async fn generate(
     req: &images::ImageRequest,
-    (pictures, start): (&reference::Pictures, Option<start::Opened>),
+    (pictures, start, looks): (
+        &reference::Pictures,
+        Option<start::Opened>,
+        Option<look::Opened>,
+    ),
     template: &PromptTemplate,
     steps: u32,
     guidance: f32,
@@ -1449,6 +1460,15 @@ async fn generate(
     let size = Channel::from_shaped([2], [height as f32, width as f32]);
     for inputs in &mut made {
         inputs.insert("image_size".into(), size);
+    }
+
+    // The pictures it is drawn in the look of, their rows a lane beside the
+    // prompt's in every group.
+    if let Some(looks) = &looks {
+        looks.read(&pipe, &mut streams, &mut made, cfg).await?;
+        if let Some(trace) = &mut trace {
+            (trace.passes).extend((0..looks.pictures()).map(|_| "look".into()));
+        }
     }
 
     // Each reference picture's latent and its place, read in its own lane of

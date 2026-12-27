@@ -99,6 +99,18 @@ pub struct ImportArgs {
     #[arg(long = "vae", value_name = "[NAME=]PATH")]
     pub vaes: Vec<overlay::VaeArg>,
 
+    /// An IP-Adapter imported beside the release, by which a picture is drawn
+    /// in the look of others (`"look"` of a request; serve it with
+    /// `-a look=bigg`). Its file, made for this model's family, as its makers'
+    /// code or ComfyUI reads it.
+    #[arg(long, value_name = "PATH", requires = "look_encoder")]
+    pub look: Option<String>,
+
+    /// The image encoder `--look`'s adapter reads a picture by: its file, or
+    /// the folder that holds it.
+    #[arg(long, value_name = "PATH", requires = "look")]
+    pub look_encoder: Option<String>,
+
     /// The architecture the checkpoint is imported for: a model file
     /// (`qwen35.poem`, one of `share/pie/models`) or a path to one. None
     /// named, the entry that reads the checkpoint as it is stored.
@@ -477,6 +489,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 source: args.source,
                 aux: args.aux,
                 vaes: args.vaes,
+                look: args.look.zip(args.look_encoder),
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 precision: args.precision,
                 out: args.out,

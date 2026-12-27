@@ -56,7 +56,10 @@ async fn serve(
   from a picture in place of noise (`init_image`, changed as far as `strength`
   says, 0.6 of the way where it names none), all of it or where a `mask`, a
   grey or RGB PNG of the picture's size, is not black (what it keeps is the
-  picture's own pixels),
+  picture's own pixels), and drawn in the look of the pictures its `look` names
+  (`[{"image_url": ..., "strength": 0.6, "reads": "all"}]`, or `"style"` for
+  little of what they show) where the model is served with an IP-Adapter
+  (`ztensor import --look`, `-a look=bigg`),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip

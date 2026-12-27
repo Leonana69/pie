@@ -18,6 +18,9 @@
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
+//! `look` names the pictures it is drawn in the look of, each
+//! `{"image_url": ..., "strength": ..., "reads": ...}` ([`Look`]); a form
+//! states it as the same JSON.
 //! `vae` names the VAE that decodes its pictures, of those the model holds.
 //! `loras` names the LoRAs added to the model's weights while they are drawn,
 //! each `{"name": ..., "weight": ...}` ([`Lora`]); a form states it as the
@@ -46,6 +49,32 @@ pub struct Lora {
     pub name: String,
     pub weight: f32,
 }
+
+/// What of a picture a drawing takes the look of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reads {
+    /// All the model reads in it: its style, and something of what it shows
+    /// and how that is laid out.
+    #[default]
+    All,
+    /// Its style, and little of what it shows.
+    Style,
+}
+
+/// A picture a request is drawn in the look of: how strongly, 0.6 where it
+/// does not say ([`DEFAULT_LOOK`]), and what of it is read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub picture: Reference,
+    pub strength: f32,
+    pub reads: Reads,
+}
+
+/// The strength of a look that states none: past it a picture's subject
+/// starts to stand in for the prompt's.
+pub const DEFAULT_LOOK: f32 = 0.6;
+/// The most a look's strength is.
+pub const MOST_LOOK: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
@@ -77,6 +106,8 @@ pub struct ImageRequest {
     pub strength: f32,
     /// Where its start is painted again; all of it where it names none.
     pub mask: Option<Reference>,
+    /// The pictures it is drawn in the look of.
+    pub looks: Vec<Look>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
@@ -84,7 +115,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 29] = [
+const KEYS: [&str; 30] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -98,6 +129,7 @@ const KEYS: [&str; 29] = [
     "init_image",
     "strength",
     "images",
+    "look",
     "response_format",
     "output_format",
     "guidance",
@@ -359,6 +391,7 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         init,
         strength: strength.unwrap_or(crate::start::DEFAULT_STRENGTH),
         mask,
+        looks: looks(body)?,
         unread,
     };
     Ok((req, strength.is_some()))
@@ -402,6 +435,55 @@ fn pictured(image: &Value, what: &str, param: &str) -> Result<Reference, ApiErro
     crate::image::url(url)
         .map(Reference::Picture)
         .map_err(|why| invalid(why, param))
+}
+
+/// The pictures a request names to be drawn in the look of, in order.
+fn looks(body: &Map<String, Value>) -> Result<Vec<Look>, ApiError> {
+    let wrong = |why: &str| invalid(format!("`look` {why}"), "look");
+    let listed = match body.get("look") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(listed)) => listed,
+        Some(_) => {
+            return Err(wrong(
+                "must be a list of `{\"image_url\", \"strength\", \"reads\"}`",
+            ));
+        }
+    };
+    (listed.iter())
+        .map(|look| {
+            let held = (look.as_object()).ok_or_else(|| wrong("must hold objects"))?;
+            // (a misspelt strength would draw at another, unsaid)
+            if let Some(key) = held
+                .keys()
+                .find(|key| !["image_url", "strength", "reads"].contains(&key.as_str()))
+            {
+                return Err(wrong(&format!(
+                    "holds a picture with a `{key}`, which is not read"
+                )));
+            }
+            let strength = match held.get("strength") {
+                None | Some(Value::Null) => DEFAULT_LOOK,
+                Some(strength) => (strength.as_f64().map(|v| v as f32))
+                    .filter(|v| *v > 0.0 && *v <= MOST_LOOK)
+                    .ok_or_else(|| {
+                        wrong(&format!(
+                            "must give each `strength` as a number past 0, {MOST_LOOK} at most"
+                        ))
+                    })?,
+            };
+            let reads = match held.get("reads") {
+                None | Some(Value::Null) => Reads::All,
+                Some(Value::String(reads)) if reads == "all" => Reads::All,
+                Some(Value::String(reads)) if reads == "style" => Reads::Style,
+                Some(_) => return Err(wrong("must give each `reads` as `all` or `style`")),
+            };
+            Ok(Look {
+                picture: pictured(look, "each of `look`", "look")?,
+                strength,
+                reads,
+            })
+        })
+        .collect()
 }
 
 /// The `loras` a request names, in order.
@@ -503,8 +585,8 @@ pub fn parse_form<S: Source + ?Sized>(
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
                     },
-                    "loras" => serde_json::from_str(text)
-                        .map_err(|_| invalid("`loras` must be JSON", "loras"))?,
+                    "loras" | "look" => serde_json::from_str(text)
+                        .map_err(|_| invalid(format!("`{name}` must be JSON"), name))?,
                     _ => Value::String(text.into()),
                 };
                 fields.insert(name.into(), value);
@@ -858,6 +940,44 @@ mod tests {
             (&["image"], "strength"),
         ] {
             assert_eq!(form(names).unwrap_err().body["error"]["param"], param);
+        }
+    }
+
+    #[test]
+    fn a_look_is_read_with_its_strength_and_what_of_it_is_read() {
+        const URL: &str = "data:image/png;base64,AAEC";
+        let look = |strength, reads| Look {
+            picture: Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
+            strength,
+            reads,
+        };
+        let asked = json!([
+            {"image_url": URL},
+            {"image_url": URL, "strength": 1.5, "reads": "style"},
+        ]);
+        let want = [look(DEFAULT_LOOK, Reads::All), look(1.5, Reads::Style)];
+        let req = parse(&json!({"prompt": "x", "look": asked})).unwrap();
+        assert!(req.unread.is_empty() && req.references.is_empty());
+        assert_eq!(req.looks, want);
+        assert_eq!(parse(&json!({"prompt": "x"})).unwrap().looks, []);
+
+        let form = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n\
+             --b\r\nContent-Disposition: form-data; name=\"look\"\r\n\r\n{asked}\r\n--b--\r\n"
+        );
+        let form = parse_form("multipart/form-data; boundary=b", form.as_bytes());
+        assert_eq!(form.unwrap().looks, want);
+
+        for wrong in [
+            json!({"image_url": URL}),
+            json!([{"strength": 1}]),
+            json!([{"image_url": URL, "strength": 0}]),
+            json!([{"image_url": URL, "strength": 2.5}]),
+            json!([{"image_url": URL, "reads": "colour"}]),
+            json!([{"image_url": URL, "weight": 0.5}]),
+        ] {
+            let refused = parse(&json!({"prompt": "x", "look": wrong})).unwrap_err();
+            assert_eq!(refused.body["error"]["param"], "look", "{wrong}");
         }
     }
 
