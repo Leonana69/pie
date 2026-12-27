@@ -623,6 +623,9 @@ pub(crate) struct Snapshot {
     /// [`Source::attributes_of`]: ztensor::Source::attributes_of
     stated: Vec<ztensor::format::cbor::Value>,
     stated_by: std::collections::HashMap<String, usize>,
+    /// Whether it stands for no checkpoint, its readers run for the names
+    /// they read by: any tensor is then stored f32.
+    nominal: bool,
 }
 
 impl Snapshot {
@@ -635,7 +638,17 @@ impl Snapshot {
             attributes: None,
             stated: Vec::new(),
             stated_by: std::collections::HashMap::new(),
+            nominal: false,
         })
+    }
+
+    /// None at all, whose readers are run for the names they read by alone.
+    pub(crate) fn nominal() -> Arc<Snapshot> {
+        let mut nominal = Snapshot::empty();
+        if let Some(snapshot) = Arc::get_mut(&mut nominal) {
+            snapshot.nominal = true;
+        }
+        nominal
     }
 
     /// `src`'s headers: the one copy of them while they are [`Shared`].
@@ -680,6 +693,7 @@ impl Snapshot {
             attributes: src.attributes().cloned(),
             stated,
             stated_by,
+            nominal: false,
         }
     }
 }
@@ -1788,6 +1802,9 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
 
     /// How the checkpoint stores its tensor `name`.
     fn stored(#[starlark(require = pos)] name: &str) -> anyhow::Result<EncodingValue> {
+        if source(|src| src.nominal)? {
+            return Ok(EncodingValue(Encoding::Raw(checkpoint::types::DType::F32)));
+        }
         tensor(name, |(_, encoding)| encoding.clone())?
             .map(EncodingValue)
             .map_err(|why| {

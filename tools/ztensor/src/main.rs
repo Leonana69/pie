@@ -5,6 +5,7 @@ use daemon::ui;
 mod check;
 mod facts;
 mod import;
+mod lora;
 mod overlay;
 
 use std::io::{BufRead, Write};
@@ -76,7 +77,9 @@ enum Command {
 
 #[derive(Args, Debug)]
 pub struct ImportArgs {
-    /// Local checkpoint directory (`config.json` + `*.safetensors`) or `.gguf` / `.zt` file.
+    /// Local checkpoint directory (`config.json` + `*.safetensors`) or `.gguf` / `.zt` file;
+    /// or a diffusion model's LoRA, which lands as what is merged into the
+    /// model `--arch` names, else the one that holds every layer it adds to.
     pub source: String,
 
     /// Output `.zt` file or target directory (defaults to `./<specialized>.zt`).

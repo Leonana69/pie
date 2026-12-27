@@ -640,6 +640,61 @@ fn sdxl_single_file() {
     reads_spelled("sdxl.poem", &[], |params| sdxl_spelled(params, true));
 }
 
+/// A LoRA of the family names a layer of the U-Net as either codebase does
+/// and one of an encoder as transformers does, under what each tool puts
+/// before the part's: every matrix of the three is reached by them all.
+#[test]
+fn sdxl_loras_name_its_layers() {
+    let program = crate::common::program("sdxl.poem", &[]);
+    let names = (program.lora_names())
+        .expect("its importer states them")
+        .expect("it reads LoRAs");
+    let unet = [false, true].map(|single_file| {
+        let at = if single_file {
+            "model.diffusion_model."
+        } else {
+            "unet."
+        };
+        (at, sdxl_unet_stems(single_file))
+    });
+    let encoder = |te: &str| [("", clip_stems(te, "text_model."))];
+    let tools = |part: &str| -> &[&str] {
+        match part {
+            "unet" => &["lora_unet_", "unet.", "diffusion_model.", ""],
+            "te1" => &["lora_te1_", "text_encoder."],
+            _ => &["lora_te2_", "text_encoder_2."],
+        }
+    };
+    let (te1, te2) = (encoder("te1"), encoder("te2"));
+    let mut reached = 0;
+    for (path, (shape, _)) in &params_of("sdxl.poem", &[]) {
+        let part = path.split('.').next().expect("a path has a first field");
+        let spellings: &[(&str, Vec<(String, String)>)] = match part {
+            "unet" => &unet,
+            "te1" => &te1,
+            "te2" if path != "te2.text_proj" => &te2,
+            _ => continue,
+        };
+        if shape.len() != 2 || path.ends_with("pos_embed") {
+            continue;
+        }
+        for (at, stems) in spellings {
+            let name = stemmed(path, &borrowed(stems))
+                .unwrap_or_else(|| panic!("no codebase names `{path}`"));
+            let name = name.strip_prefix(at).expect("it is under its prefix");
+            for tool in tools(part) {
+                let held = names.get(&format!("{tool}{name}"));
+                let held = held.map(|w| (w.name.as_str(), &w.shape));
+                assert_eq!(held, Some((path.as_str(), shape)), "`{tool}{name}`");
+                reached += 1;
+            }
+        }
+    }
+    assert!(reached > 8 * 700, "it reached {reached} names");
+    let none = crate::common::program("flux.poem", &["size=dev"]).lora_names();
+    assert!(none.expect("it is asked").is_none(), "FLUX states none yet");
+}
+
 /// A tune that predicts velocity holds SDXL Base's weights and says what it
 /// is by one more tensor, named for it: it is refused, not read as Base.
 #[test]

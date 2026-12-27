@@ -1932,6 +1932,62 @@ impl Program {
         Ok(leaves)
     }
 
+    /// The weights a LoRA made for the program may add to, by each name one
+    /// gives them (`unet.mid_block.attentions.0.proj_in.weight`): what its
+    /// importer's `loras(b, s, m)` reads them by. None where it states no such
+    /// names: no LoRA of the family is read.
+    pub fn lora_names(&self) -> anyhow::Result<Option<BTreeMap<String, crate::Weight>>> {
+        use crate::star::formats;
+        let Some(file) = self.importer_file.as_deref() else {
+            return Ok(None);
+        };
+        let Some(loras) = defined_by(file, &self.source, "loras")? else {
+            return Ok(None);
+        };
+        struct Naming;
+        impl Drop for Naming {
+            fn drop(&mut self) {
+                formats::LEAVES.with(|l| *l.borrow_mut() = None);
+                formats::PROBING.with(|p| *p.borrow_mut() = None);
+                formats::SOURCE.with(|s| *s.borrow_mut() = None);
+            }
+        }
+        let _naming = Naming;
+        formats::LEAVES.with(|l| *l.borrow_mut() = Some(BTreeMap::new()));
+        formats::PROBING.with(|p| *p.borrow_mut() = Some(BTreeMap::new()));
+        formats::SOURCE.with(|s| *s.borrow_mut() = Some(formats::Snapshot::nominal()));
+        let _held = Held::set(&Knobs::default());
+        Module::with_temp_heap(|module| -> anyhow::Result<()> {
+            let heap = module.heap();
+            let model = heap.access_owned_frozen_value(&self.model);
+            let named = named_state(model, heap)?;
+            let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
+            let b = heap.alloc(formats::ReadsHandle);
+            let m = with_args(model, &self.built, heap);
+            Evaluator::new(&module)
+                .eval_function(heap.access_owned_frozen_value(&loras), &[b, named, m], &[])
+                .map(drop)
+                .map_err(|e| anyhow::anyhow!("`{}`: its importer's `loras`: {e}", self.entry))
+        })?;
+        let leaves = formats::LEAVES.with(|l| l.borrow_mut().take());
+        let mut names = BTreeMap::new();
+        for (weight, read, _) in leaves.unwrap_or_default().into_values() {
+            for name in read {
+                if let Some(other) = names.insert(name.clone(), weight.clone())
+                    && other.name != weight.name
+                {
+                    anyhow::bail!(
+                        "`{}`: its importer's `loras` names both `{}` and `{}` `{name}`",
+                        self.entry,
+                        other.name,
+                        weight.name
+                    );
+                }
+            }
+        }
+        Ok(Some(names))
+    }
+
     /// What each format the model lists states of its checkpoints.
     pub fn states(&self) -> anyhow::Result<Vec<Vec<crate::import::format::Stated>>> {
         let importer = self.importer.as_ref();
@@ -3087,6 +3143,22 @@ struct Probed {
     states: Vec<Vec<crate::import::format::Stated>>,
 }
 
+/// The state of `model`, each of its weights by its canonical name.
+fn named_state<'v>(model: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+    let (state, forward) = parts_of(model);
+    let root = heap.alloc(crate::star::module::Module {
+        state: unless_decided(state, None, heap),
+        forward,
+        spec: Value::new_none(),
+        primary: Value::new_none(),
+    });
+    let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
+    let m = crate::star::paths::named(heap, root)?;
+    Ok(crate::star::module::Module::from_value(m)
+        .expect("`paths::named` keeps the root a module")
+        .state)
+}
+
 fn probe(
     entry: &str,
     model: &OwnedFrozenValue,
@@ -3141,25 +3213,11 @@ fn probe(
     let states = Module::with_temp_heap(|module| -> anyhow::Result<Vec<_>> {
         let heap = module.heap();
         let model = heap.access_owned_frozen_value(model);
-        let (state, forward) = parts_of(model);
-        let state = unless_decided(state, None, heap);
         let checkpoints = match importer {
             Some(own) => heap.access_owned_frozen_value(own),
             None => checkpoints_of(model),
         };
-        let root = heap.alloc(crate::star::module::Module {
-            state,
-            forward,
-            spec: Value::new_none(),
-            primary: Value::new_none(),
-        });
-        let named = {
-            let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
-            let m = crate::star::paths::named(heap, root)?;
-            crate::star::module::Module::from_value(m)
-                .expect("`paths::named` keeps the root a module")
-                .state
-        };
+        let named = named_state(model, heap)?;
         let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
         let mut eval = Evaluator::new(&module);
         let b = heap.alloc(formats::ReadsHandle);
@@ -3825,20 +3883,31 @@ fn importer_in(importers: &std::path::Path, entry: &str) -> Option<std::path::Pa
     file.is_file().then_some(file)
 }
 
-/// The `checkpoints(b, s, m)` the importer at `file` defines, for a program
+/// The `checkpoints(b, s, m)` the importer at `file` defines
+/// ([`defined_by`]).
+fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<OwnedFrozenValue> {
+    defined_by(file, models, "checkpoints")?
+        .ok_or_else(|| anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`"))
+}
+
+/// The `name` the importer at `file` defines, where it does, for a program
 /// of `models`: the file evaluated with what it loads, each by a path
 /// relative to it, its family's file `../models/<family>.poem` of `models`
 /// (`load("../models/qwen35.poem", "config")`). Where `models` is not the
 /// directory beside the importer's, the two are held together in memory,
 /// so an importer reads the family it is handed.
-fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<OwnedFrozenValue> {
+fn defined_by(
+    file: &std::path::Path,
+    models: &Source,
+    name: &str,
+) -> anyhow::Result<Option<OwnedFrozenValue>> {
     let file = file
         .canonicalize()
         .map_err(|why| anyhow::anyhow!("the importer {file:?}: {why}"))?;
     let dir = file
         .parent()
         .ok_or_else(|| anyhow::anyhow!("the importer {file:?} is in no directory"))?;
-    let name = file
+    let stem = file
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("the importer {file:?} has no name"))?;
@@ -3860,12 +3929,15 @@ fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<OwnedF
             Source::files(importers.chain(families))?
         }
     };
-    let key = source.resolve(None, &format!("importers/{name}"))?;
+    let key = source.resolve(None, &format!("importers/{stem}"))?;
     let mut library = Evaluated::default();
     library.freeze(".", &key, &source, Stage::Declare, &mut Vec::new())?;
-    library.modules[&key]
-        .get("checkpoints")
-        .map_err(|_| anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`"))
+    let module = &library.modules[&key];
+    let defines = module.names().any(|defined| defined.as_str() == name);
+    defines
+        .then(|| module.get(name))
+        .transpose()
+        .map_err(|why| anyhow::anyhow!("the importer {file:?}: `{name}`: {why}"))
 }
 
 /// `model`, a program's model, holding `args` (`m.args`): what its importer

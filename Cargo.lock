@@ -8740,6 +8740,8 @@ dependencies = [
  "checkpoint",
  "clap",
  "daemon",
+ "engine",
+ "half",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-exec",

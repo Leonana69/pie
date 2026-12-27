@@ -324,6 +324,23 @@ pub fn entries() -> Vec<String> {
     stems
 }
 
+/// The entries whose importer reads a LoRA made for them: those of a family
+/// that states the names one gives its weights
+/// ([`poem::star::Program::lora_names`]).
+#[must_use]
+pub fn lora_entries() -> Vec<String> {
+    let dirs = importers();
+    let mut stems = entries();
+    stems.retain(|stem| {
+        let file = (dirs.iter())
+            .map(|dir| dir.join(format!("{stem}.poem")))
+            .find(|file| file.is_file());
+        let text = file.and_then(|file| std::fs::read_to_string(file).ok());
+        text.is_some_and(|text| text.lines().any(|line| line.starts_with("def loras(")))
+    });
+    stems
+}
+
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
 /// GGUF, `source` opened and `metadata` described), serving it as stored, of
 /// those shipped or overlaid: told by its tensors' names and shapes, and, among

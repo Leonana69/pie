@@ -8,7 +8,7 @@
 load("./lib/clip_text.poem", "read_clip", "read_open_clip")
 load("./lib/codec.poem", "told")
 load("../models/sdxl.poem", "config")
-load("./lib/staged.poem", "via")
+load("./lib/staged.poem", "reads", "via")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
 load("../models/lib/vae.poem", "vae_names")
 
@@ -195,3 +195,20 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     return checkpoints_of(c)
+
+def loras(b, s, m):
+    """The names a LoRA of the family gives the weights it adds to: each
+    reader's own, under what the tools that write LoRAs put before a part's
+    (kohya's `lora_unet_`, `lora_te1_`; diffusers' `unet.`, `text_encoder.`,
+    and none for a U-Net's PEFT adapter; ComfyUI's `diffusion_model.`). A `.`
+    in one stands for kohya's `_` too."""
+    r = reads(b)
+    for p in ["lora_unet_", "unet.", "diffusion_model.", ""]:
+        read_unet(r, s.unet, diffusers_names(p))
+        read_unet(r, s.unet, stability_names(p, s.unet))
+    for te, prefixes in [
+        (s.te1, ["lora_te1_", "text_encoder.", "te1."]),
+        (s.te2, ["lora_te2_", "text_encoder_2.", "te2."]),
+    ]:
+        for p in prefixes:
+            read_clip(r, te, p)

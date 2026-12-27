@@ -1,0 +1,952 @@
+//! A LoRA for a diffusion model, imported: the release a training tool wrote,
+//! landed as the planes an engine merges into the model's weights
+//! ([`engine::lora`]). Its tensors go by the tool's names for the model's
+//! layers, which the family's importer states beside its own reads
+//! (`loras(b, s, m)`). What its file scales it by (`alpha` over its rank) is
+//! folded into its planes, so the artifact holds nothing but them.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use checkpoint::file::Metadata;
+use checkpoint::file::emit::{self, Object};
+use checkpoint::file::serve::{LORA_KEY, SOURCE_KEY, VERSION_KEY, is_artifact};
+use checkpoint::file::zt::read_attributes;
+use engine::lora::PLANES;
+use half::{bf16, f16};
+use ztensor::format::cbor::Value;
+use ztensor::{Leaf, Term};
+
+use crate::import::{ImportOptions, Outcome, Source, SpecTarget, artifact_path, pie_version};
+
+/// The bytes a plane is laid at a multiple of: a merge copies each out, so
+/// none is mapped on its own.
+const ALIGN: u64 = 4096;
+
+/// What a tensor of a LoRA's file is to the layer its name begins with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plane {
+    Down,
+    Up,
+    Alpha,
+}
+
+/// How the tools that write LoRAs end their tensors' names: kohya's, PEFT's
+/// and those diffusers wrote before it used PEFT.
+const ENDINGS: &[(&str, Plane)] = &[
+    (".lora_down.weight", Plane::Down),
+    (".lora_up.weight", Plane::Up),
+    (".lora_A.weight", Plane::Down),
+    (".lora_B.weight", Plane::Up),
+    (".lora_A.default.weight", Plane::Down),
+    (".lora_B.default.weight", Plane::Up),
+    (".lora_linear_layer.down.weight", Plane::Down),
+    (".lora_linear_layer.up.weight", Plane::Up),
+    (".lora.down.weight", Plane::Down),
+    (".lora.up.weight", Plane::Up),
+    ("_lora.down.weight", Plane::Down),
+    ("_lora.up.weight", Plane::Up),
+    (".alpha", Plane::Alpha),
+];
+
+/// What a name holds where its file is of another kind than a LoRA that adds
+/// `up x down`, and that kind.
+const OTHER_KINDS: &[(&str, &str)] = &[
+    (
+        ".dora_scale",
+        "a DoRA, which rescales the weight it adds to",
+    ),
+    (
+        ".lora_magnitude_vector",
+        "a DoRA, which rescales the weight it adds to",
+    ),
+    (".hada_", "a LoHa, a product of two LoRAs"),
+    (".lokr_", "a LoKr, a Kronecker product"),
+    (
+        ".lora_mid.",
+        "a LoCon in Tucker form, whose kernel is a third factor",
+    ),
+    (".oft_", "an OFT, which rotates the weight"),
+];
+
+/// The layer the tensor `name` is of, and which plane of its LoRA.
+fn plane_of(name: &str) -> Option<(&str, Plane)> {
+    (ENDINGS.iter()).find_map(|&(ending, plane)| Some((name.strip_suffix(ending)?, plane)))
+}
+
+fn other_kind(name: &str) -> Option<&'static str> {
+    (OTHER_KINDS.iter()).find_map(|&(held, kind)| name.contains(held).then_some(kind))
+}
+
+/// Whether what `metadata` describes is a LoRA by itself: it holds factors, and no weight
+/// beside them. (A release that ships adapters of its own holds both.)
+pub fn is_lora(metadata: &Metadata) -> bool {
+    let names: HashSet<&str> = (metadata.tensors.iter())
+        .map(|raw| raw.name.as_str())
+        .collect();
+    let mut factors = false;
+    for &name in &names {
+        let layer = match plane_of(name) {
+            Some((_, Plane::Alpha)) => continue,
+            Some((layer, _)) => layer,
+            None if other_kind(name).is_some() => {
+                factors = true;
+                continue;
+            }
+            None => continue,
+        };
+        factors = true;
+        let holds = |leaf: &str| names.contains(format!("{layer}.{leaf}").as_str());
+        if holds("weight") || holds("base_layer.weight") {
+            return false;
+        }
+    }
+    factors
+}
+
+/// `layer` as the names an importer states are compared: PEFT's wrapper taken
+/// off, an attention's leg by its own name where diffusers once named the
+/// processor or the patch it hung its LoRA on, and each `.` the `_` kohya
+/// writes for it.
+fn spelled(layer: &str) -> String {
+    let layer = layer.strip_prefix("base_model.model.").unwrap_or(layer);
+    let layer = match layer.split_once(".processor.") {
+        Some((at, "to_out")) => format!("{at}.to_out.0"),
+        Some((at, leg)) => format!("{at}.{leg}"),
+        None => match layer.split_once(".self_attn.to_") {
+            Some((at, leg)) => format!("{at}.self_attn.{leg}_proj"),
+            None => layer.to_string(),
+        },
+    };
+    layer.replace('.', "_")
+}
+
+/// One layer's LoRA, by its tensors' names.
+#[derive(Default)]
+struct Layer<'a> {
+    down: Option<&'a str>,
+    up: Option<&'a str>,
+    alpha: Option<&'a str>,
+}
+
+/// The layers `source` holds a LoRA of, each as it names it.
+fn layers(source: &ztensor::Source) -> Result<BTreeMap<&str, Layer<'_>>> {
+    let mut layers: BTreeMap<&str, Layer<'_>> = BTreeMap::new();
+    for name in source.names() {
+        if let Some(kind) = other_kind(name) {
+            bail!("it is {kind} (`{name}`); pie merges plain LoRAs alone");
+        }
+        let Some((layer, plane)) = plane_of(name) else {
+            bail!(
+                "it holds `{name}`, no factor of a LoRA, and importing it without would change it"
+            );
+        };
+        let held = layers.entry(layer).or_default();
+        let place = match plane {
+            Plane::Down => &mut held.down,
+            Plane::Up => &mut held.up,
+            Plane::Alpha => &mut held.alpha,
+        };
+        if let Some(before) = place.replace(name) {
+            bail!("it holds both `{before}` and `{name}`");
+        }
+    }
+    Ok(layers)
+}
+
+/// The weights a program takes a LoRA's layers for, each layer as
+/// [`spelled`].
+struct Names(BTreeMap<String, poem::Weight>);
+
+impl Names {
+    /// Those `program`'s importer states; None where it states none.
+    fn of(program: &poem::star::Program) -> Result<Option<Names>> {
+        let Some(stated) = program.lora_names()? else {
+            return Ok(None);
+        };
+        let mut names: BTreeMap<String, poem::Weight> = BTreeMap::new();
+        for (name, weight) in stated {
+            // (a norm's scale and a bias are no product of factors)
+            let Some(layer) = name.strip_suffix(".weight") else {
+                continue;
+            };
+            if weight.shape.len() != 2 {
+                continue;
+            }
+            let layer = spelled(layer);
+            match names.get(&layer) {
+                Some(other) if other.name != weight.name => bail!(
+                    "`{}`: a LoRA's `{layer}` is both `{}` and `{}`",
+                    program.entry(),
+                    other.name,
+                    weight.name
+                ),
+                Some(_) => {}
+                None => {
+                    names.insert(layer, weight);
+                }
+            }
+        }
+        Ok(Some(Names(names)))
+    }
+
+    /// How many of `layers` the program holds, and the first it does not.
+    fn held<'a>(&self, layers: &BTreeMap<&'a str, Layer<'_>>) -> (usize, Option<&'a str>) {
+        let missed = |layer: &&&str| !self.0.contains_key(&spelled(layer));
+        let missing = layers.keys().filter(missed).count();
+        (layers.len() - missing, layers.keys().find(missed).copied())
+    }
+}
+
+/// The program a LoRA is read for.
+struct Target {
+    /// It with its arguments, as a config spells it (`sdxl`).
+    spelling: String,
+    names: Names,
+}
+
+impl Target {
+    fn of(program: &poem::star::Program) -> Result<Option<Target>> {
+        let entry = program.entry();
+        let stem = Path::new(entry).file_stem().and_then(|stem| stem.to_str());
+        let spelling =
+            poem_compiler::catalog::program_spelling(stem.unwrap_or(entry), program.args());
+        Ok(Names::of(program)?.map(|names| Target { spelling, names }))
+    }
+}
+
+/// The program `spec` names, else the one installed that holds every layer
+/// of `layers`.
+fn target(
+    spec: Option<&SpecTarget>,
+    source: &ztensor::Source,
+    layers: &BTreeMap<&str, Layer<'_>>,
+) -> Result<Target> {
+    let read_for = || match &runtime::catalog::lora_entries()[..] {
+        [] => String::new(),
+        entries => format!(", only for: {}", entries.join(", ")),
+    };
+    let unheld = |target: &Target, held: usize, missed: &str| {
+        let made_for = match made_for(source) {
+            Some(base) => format!("its file says it was made for `{base}`"),
+            None => "it was made for another model".to_string(),
+        };
+        anyhow!(
+            "`{}` holds {held} of the {} layers it adds to, and no `{missed}`: {made_for}",
+            target.spelling,
+            layers.len()
+        )
+    };
+    if let Some(spec) = spec {
+        let program = (spec.arch.open_with_importer(spec.importer.as_deref()))
+            .map_err(|why| anyhow!("--arch {}", why.0))?;
+        let target = Target::of(&program)?.ok_or_else(|| {
+            anyhow!(
+                "it is a LoRA, and pie reads none for `{}`{}",
+                spec.arch.file,
+                read_for()
+            )
+        })?;
+        return match target.names.held(layers) {
+            (_, None) => Ok(target),
+            (held, Some(missed)) => Err(unheld(&target, held, missed)),
+        };
+    }
+    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
+    let (mut whole, mut nearest) = (Vec::new(), None::<(usize, anyhow::Error)>);
+    for entry in runtime::catalog::lora_entries() {
+        let program = runtime::catalog::open_entry(&entry, &poem::Args::new(), None)
+            .map_err(|why| anyhow!("{}", why.0))?;
+        let Some(target) = Target::of(&program)? else {
+            continue;
+        };
+        match target.names.held(layers) {
+            (_, None) => whole.push(target),
+            (held, Some(missed)) => {
+                if nearest.as_ref().is_none_or(|(most, _)| held > *most) {
+                    nearest = Some((held, unheld(&target, held, missed)));
+                }
+            }
+        }
+    }
+    if whole.len() > 1 {
+        let named: Vec<&str> = whole.iter().map(|t| t.spelling.as_str()).collect();
+        bail!(
+            "it is a LoRA that {} hold every layer of: name its model with `--arch`",
+            named.join(" and ")
+        );
+    }
+    whole.pop().ok_or_else(|| match nearest {
+        Some((_, why)) => why,
+        None => anyhow!("it is a LoRA, and no model installed reads any"),
+    })
+}
+
+/// The text `source`'s file states under `key` in its header.
+fn stated<'a>(source: &'a ztensor::Source, key: &str) -> Option<&'a str> {
+    let Value::Map(entries) = source.attributes()? else {
+        return None;
+    };
+    entries
+        .iter()
+        .find_map(|(name, value)| match (name, value) {
+            (Value::Text(name), Value::Text(value)) if name == key => Some(value.as_str()),
+            _ => None,
+        })
+}
+
+/// The model a LoRA's file says it was trained on.
+fn made_for(source: &ztensor::Source) -> Option<&str> {
+    ["ss_base_model_version", "modelspec.architecture"]
+        .into_iter()
+        .find_map(|key| stated(source, key))
+        .filter(|base| !base.is_empty())
+}
+
+/// What PEFT keeps beside a LoRA's factors and not in them: what scales it.
+#[derive(Debug, Default, serde::Deserialize)]
+struct Peft {
+    lora_alpha: Option<f64>,
+    #[serde(default)]
+    alpha_pattern: BTreeMap<String, f64>,
+    #[serde(default)]
+    use_rslora: bool,
+}
+
+impl Peft {
+    /// What scales the LoRA of `layer`, of `rank`.
+    fn scale(&self, layer: &str, rank: u64) -> Result<f64> {
+        let mut alpha = self.lora_alpha;
+        for (pattern, stated) in &self.alpha_pattern {
+            let (whole, plain) = match pattern.strip_prefix('^') {
+                Some(plain) => (true, plain),
+                None => (false, pattern.as_str()),
+            };
+            if !(plain.chars()).all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')) {
+                bail!(
+                    "its configuration states an `alpha` by the pattern `{pattern}`, which pie does not read"
+                );
+            }
+            let within = layer.strip_suffix(plain);
+            if within.is_some_and(|at| at.is_empty() || (!whole && at.ends_with('.'))) {
+                alpha = Some(*stated);
+            }
+        }
+        let rank = rank as f64;
+        Ok(match alpha {
+            Some(alpha) if self.use_rslora => alpha / rank.sqrt(),
+            Some(alpha) => alpha / rank,
+            None => 1.0,
+        })
+    }
+}
+
+/// The configurations a LoRA states its scales in, by what the layers each
+/// is of begin with (`unet.`; nothing, for all of them).
+struct Stated(Vec<(String, Peft)>);
+
+impl Stated {
+    /// PEFT's `adapter_config.json` beside the weights, or the one diffusers
+    /// writes in their header, its keys under each component's name.
+    fn of(at: &Path, source: &ztensor::Source) -> Result<Stated> {
+        let beside = match at.is_dir() {
+            true => Some(at),
+            false => (at
+                .file_name()
+                .is_some_and(|name| name == "adapter_model.safetensors"))
+            .then(|| at.parent())
+            .flatten(),
+        };
+        let file = beside.map(|dir| dir.join("adapter_config.json"));
+        if let Some(file) = file.filter(|file| file.is_file()) {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let peft = serde_json::from_str(&text)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            return Ok(Stated(vec![(String::new(), peft)]));
+        }
+        let Some(text) = stated(source, "lora_adapter_metadata") else {
+            return Ok(Stated(Vec::new()));
+        };
+        let unread = "cannot read the configuration in its header";
+        let flat: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(text).context(unread)?;
+        let mut parts: BTreeMap<String, serde_json::Map<String, serde_json::Value>> =
+            BTreeMap::new();
+        for (key, value) in flat {
+            let (part, field) = match key.split_once('.') {
+                Some((part, field)) => (format!("{part}."), field.to_string()),
+                None => (String::new(), key),
+            };
+            parts.entry(part).or_default().insert(field, value);
+        }
+        let parts = parts.into_iter().map(|(part, fields)| {
+            let peft = serde_json::from_value(serde_json::Value::Object(fields));
+            Ok((part, peft.context(unread)?))
+        });
+        Ok(Stated(parts.collect::<Result<_>>()?))
+    }
+
+    fn scale(&self, layer: &str, rank: u64) -> Result<f64> {
+        let layer = layer.strip_prefix("base_model.model.").unwrap_or(layer);
+        let found = (self.0.iter())
+            .filter_map(|(part, peft)| Some((layer.strip_prefix(part.as_str())?, peft)))
+            .min_by_key(|(within, _)| within.len());
+        found.map_or(Ok(1.0), |(within, peft)| peft.scale(within, rank))
+    }
+}
+
+/// The float `tensor` stores its values as, of those a merge reads.
+fn float_of(tensor: &ztensor::read::Tensor<'_>) -> Result<Leaf> {
+    match tensor.term() {
+        Some(Term::Leaf(leaf @ (Leaf::F32 | Leaf::F16 | Leaf::BF16))) => Ok(*leaf),
+        stored => bail!(
+            "it stores `{}` as {stored:?}; pie reads a LoRA's factors at f32, f16 or bf16",
+            tensor.name()
+        ),
+    }
+}
+
+fn values(leaf: Leaf, bytes: &[u8]) -> Vec<f32> {
+    let halves = || (bytes.as_chunks::<2>().0.iter()).copied();
+    match leaf {
+        Leaf::F16 => halves().map(|at| f16::from_le_bytes(at).to_f32()).collect(),
+        Leaf::BF16 => halves()
+            .map(|at| bf16::from_le_bytes(at).to_f32())
+            .collect(),
+        _ => (bytes.as_chunks::<4>().0.iter())
+            .map(|&at| f32::from_le_bytes(at))
+            .collect(),
+    }
+}
+
+/// `values` at `leaf`, where every one of them is a number it holds.
+fn exactly(leaf: Leaf, values: &[f32]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for &value in values {
+        let (bytes, held) = match leaf {
+            Leaf::F16 => (
+                f16::from_f32(value).to_le_bytes(),
+                f16::from_f32(value).to_f32(),
+            ),
+            Leaf::BF16 => (
+                bf16::from_f32(value).to_le_bytes(),
+                bf16::from_f32(value).to_f32(),
+            ),
+            _ => return None,
+        };
+        if held != value {
+            return None;
+        }
+        out.extend(bytes);
+    }
+    Some(out)
+}
+
+/// The number the tensor `name` of one value holds.
+fn alpha_of(source: &ztensor::Source, name: &str) -> Result<f64> {
+    let tensor = source.tensor(name)?;
+    let bytes = tensor.bytes()?;
+    let one = match tensor.term() {
+        Some(Term::Leaf(Leaf::F64)) => (bytes.as_ref().try_into()).ok().map(f64::from_le_bytes),
+        #[allow(clippy::cast_precision_loss, reason = "a rank, or near one")]
+        Some(Term::Leaf(Leaf::I(64))) => {
+            (bytes.as_ref().try_into().ok()).map(|at| i64::from_le_bytes(at) as f64)
+        }
+        _ => match values(float_of(&tensor)?, &bytes)[..] {
+            [one] => Some(f64::from(one)),
+            _ => None,
+        },
+    };
+    one.filter(|alpha| alpha.is_finite())
+        .ok_or_else(|| anyhow!("its `{name}` is no one number"))
+}
+
+/// A plane of the artifact.
+struct Landed<'a> {
+    name: String,
+    shape: [u64; 2],
+    leaf: Leaf,
+    bytes: Cow<'a, [u8]>,
+}
+
+/// The planes `layer`'s LoRA lands on `weight` as.
+fn landed<'a>(
+    source: &'a ztensor::Source,
+    stated: &Stated,
+    name: &str,
+    layer: &Layer<'_>,
+    weight: &poem::Weight,
+) -> Result<[Landed<'a>; 2]> {
+    let (Some(down), Some(up)) = (layer.down, layer.up) else {
+        bail!("it holds one factor of `{name}`'s two, or its `alpha` alone");
+    };
+    let (down, up) = (source.tensor(down)?, source.tensor(up)?);
+    // A convolution's: the kernel in one factor's trailing axes, `1x1` in
+    // the other's, each a matrix as its weight is one.
+    let sides = |tensor: &ztensor::read::Tensor<'_>| match tensor.shape() {
+        [rows, across @ ..] if !across.is_empty() => Some([*rows, across.iter().product()]),
+        _ => None,
+    };
+    let (Some([rank, columns]), Some([rows, across])) = (sides(&down), sides(&up)) else {
+        bail!("its `{name}` is no pair of matrices");
+    };
+    if rank == 0 || across != rank || [rows, columns] != weight.shape[..] {
+        let made_for = made_for(source).map_or_else(
+            || "it was made for another model".to_string(),
+            |base| format!("its file says it was made for `{base}`"),
+        );
+        bail!(
+            "its `{name}` is {:?} x {:?}, and `{}` is {:?}: {made_for}",
+            up.shape(),
+            down.shape(),
+            weight.name,
+            weight.shape
+        );
+    }
+    let scale = match layer.alpha {
+        Some(alpha) => alpha_of(source, alpha)? / rank as f64,
+        None => stated.scale(name, rank)?,
+    };
+    let (a, b) = (float_of(&down)?, float_of(&up)?);
+    let (down, up) = (down.bytes()?, up.bytes()?);
+    let mut scaled = values(b, &up);
+    if !(values(a, &down).iter().chain(&scaled)).all(|value| value.is_finite()) {
+        bail!("its `{name}` holds values that are no numbers: the file is damaged");
+    }
+    let (b, up) = if scale == 1.0 {
+        (b, up)
+    } else {
+        for value in &mut scaled {
+            #[allow(clippy::cast_possible_truncation, reason = "rounded once, to f32")]
+            let by = (f64::from(*value) * scale) as f32;
+            *value = by;
+        }
+        // Kept as small as it came where that loses nothing, as it does for
+        // most: an `alpha` is often half its rank, or a quarter.
+        match exactly(b, &scaled) {
+            Some(bytes) => (b, Cow::Owned(bytes)),
+            None => {
+                let wide = scaled.iter().flat_map(|value| value.to_le_bytes());
+                (Leaf::F32, Cow::Owned(wide.collect()))
+            }
+        }
+    };
+    let [at_a, at_b] = PLANES.map(|plane| format!("{}{plane}", weight.name));
+    Ok([
+        Landed {
+            name: at_a,
+            shape: [rank, columns],
+            leaf: a,
+            bytes: down,
+        },
+        Landed {
+            name: at_b,
+            shape: [rows, rank],
+            leaf: b,
+            bytes: up,
+        },
+    ])
+}
+
+/// Imports the LoRA `opened`, of `source`, as `args` ask.
+pub fn import(
+    args: &ImportOptions,
+    spec: Option<&SpecTarget>,
+    source: &Source,
+    opened: &ztensor::Source,
+) -> Result<Outcome> {
+    let at = crate::ui::short_path(&source.path);
+    for (asked, option) in [
+        (args.aux.is_some(), "--aux"),
+        (!args.vaes.is_empty(), "--vae"),
+        (args.precision.is_some(), "--precision"),
+        (args.consume_source, "--consume-source"),
+        (args.delete_source, "--delete-source"),
+    ] {
+        if asked {
+            bail!("{at}: it is a LoRA, and an import of one takes no `{option}`");
+        }
+    }
+    let started = std::time::Instant::now();
+    let read = || -> Result<(String, usize, Vec<Landed<'_>>)> {
+        let layers = layers(opened)?;
+        let target = target(spec, opened, &layers)?;
+        let stated = Stated::of(&source.path, opened)?;
+        let mut planes = Vec::with_capacity(2 * layers.len());
+        let mut landed_by: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, layer) in &layers {
+            let weight = &target.names.0[&spelled(name)];
+            if let Some(other) = landed_by.insert(&weight.name, name) {
+                bail!(
+                    "its `{other}` and `{name}` are one layer, `{}`",
+                    weight.name
+                );
+            }
+            planes.extend(landed(opened, &stated, name, layer, weight)?);
+        }
+        Ok((target.spelling, layers.len(), planes))
+    };
+    let (arch, count, mut planes) = read().with_context(|| at.clone())?;
+    planes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let out = match &args.out {
+        Some(out) => artifact_path(out, &source.name),
+        None => crate::import::default_out_path(&source.name),
+    };
+    let to = crate::ui::short_path(&out);
+    // An earlier import of a LoRA is replaced; a model, or a file of another
+    // kind, is not taken for one.
+    if out.exists() && !args.force {
+        let ours = is_artifact(&out)
+            && read_attributes(&out).is_ok_and(|held| held.contains_key(LORA_KEY));
+        if !ours {
+            bail!(
+                "{to} is there already and is no LoRA: name another file with `--out`, or replace it with `--force`"
+            );
+        }
+    }
+    let bytes: u64 = planes.iter().map(|plane| plane.bytes.len() as u64).sum();
+    let what = format!("{} — a LoRA of `{arch}`, {count} layers", source.name);
+    if args.dry_run {
+        return Ok(Outcome::noop(format!(
+            "dry run: would import {what}, {}, to {to}",
+            crate::ui::bytes(bytes)
+        )));
+    }
+    let provenance = BTreeMap::from([
+        (VERSION_KEY.to_string(), pie_version().to_string()),
+        (SOURCE_KEY.to_string(), source.origin.clone()),
+        (LORA_KEY.to_string(), arch.clone()),
+    ]);
+    let objects: Vec<Object<'_>> = (planes.iter())
+        .map(|plane| Object::leaf(&plane.name, plane.shape.to_vec(), plane.leaf, &plane.bytes))
+        .collect();
+    emit::write(
+        &out,
+        &checkpoint::layout::Records::canonical(),
+        &provenance,
+        ALIGN,
+        &objects,
+        |_, _, _| Ok(()),
+    )
+    .map_err(|why| anyhow!("cannot write {to}: {why}"))?;
+    Ok(Outcome::did(format!(
+        "imported {what}, {} in {} → {to}",
+        crate::ui::bytes(bytes),
+        crate::ui::duration(started.elapsed()),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::resolve_source;
+
+    /// A tensor of a LoRA's file, every value of it one number.
+    type Tensor<'a> = (&'a str, Leaf, &'a [u64], f32);
+
+    /// What a file's header states, its tensors, and what its refusal says.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [Tensor<'a>], &'a [&'a str]);
+
+    /// A safetensors file at `path` of `tensors`, its header stating `says`.
+    fn release(path: &Path, says: &[(&str, &str)], tensors: &[Tensor<'_>]) {
+        let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+        let says: BTreeMap<_, _> = says.iter().copied().collect();
+        header.insert("__metadata__".to_string(), serde_json::json!(says));
+        for (name, leaf, shape, value) in tensors {
+            let at = data.len();
+            for _ in 0..shape.iter().product() {
+                match leaf {
+                    Leaf::BF16 => data.extend(bf16::from_f32(*value).to_le_bytes()),
+                    Leaf::F16 => data.extend(f16::from_f32(*value).to_le_bytes()),
+                    _ => data.extend(value.to_le_bytes()),
+                }
+            }
+            let dtype = format!("{leaf:?}");
+            let entry = serde_json::json!({
+                "dtype": dtype, "shape": shape, "data_offsets": [at, data.len()],
+            });
+            header.insert((*name).to_string(), entry);
+        }
+        let header = serde_json::to_string(&header).unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        bytes.extend(data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Imports the LoRA at `from` to `out` for `arch`, as `ztensor import`
+    /// does.
+    fn imported(from: &Path, arch: &str, out: &Path) -> Result<Outcome> {
+        let file = format!("{}/../../models/{arch}", env!("CARGO_MANIFEST_DIR"));
+        let args = ImportOptions {
+            source: from.display().to_string(),
+            out: Some(out.to_path_buf()),
+            spec: Some(SpecTarget {
+                arch: runtime::arch::Arch::new(&file, poem::Args::new()),
+                importer: None,
+            }),
+            ..ImportOptions::default()
+        };
+        crate::import::run(args, &mut crate::import::NoopObserver)
+    }
+
+    /// The planes of the artifact at `path`: each one's shape, float and the
+    /// one value it holds throughout.
+    fn planes(path: &Path) -> BTreeMap<String, (Vec<u64>, Leaf, f32)> {
+        let source = ztensor::Source::open(path).unwrap();
+        (source.tensors())
+            .map(|tensor| {
+                let leaf = float_of(&tensor).unwrap();
+                let held = values(leaf, &tensor.bytes().unwrap());
+                assert!(held.iter().all(|value| *value == held[0]));
+                let plane = (tensor.shape().to_vec(), leaf, held[0]);
+                (tensor.name().to_string(), plane)
+            })
+            .collect()
+    }
+
+    /// Each tool's file lands as the planes a merge reads: a linear's and a
+    /// convolution's, of the U-Net and of an encoder, `alpha` over the rank
+    /// in `lora_b`, at the file's own float where that holds it.
+    #[test]
+    fn a_lora_lands_as_its_factors_by_whichever_tool_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, out) = (dir.path().join("a.safetensors"), dir.path().join("a.zt"));
+        let q = "lora_unet_middle_block_1_transformer_blocks_0_attn1_to_q";
+        let conv = "lora_unet_input_blocks_3_0_op";
+        let te = "lora_te2_text_model_encoder_layers_31_mlp_fc1";
+        let named = |stem: &str, ending: &str| format!("{stem}{ending}");
+        let kohya = [
+            (
+                named(q, ".lora_down.weight"),
+                Leaf::BF16,
+                vec![4, 1280],
+                3.0,
+            ),
+            (named(q, ".lora_up.weight"), Leaf::BF16, vec![1280, 4], 5.0),
+            (named(q, ".alpha"), Leaf::BF16, vec![], 2.0),
+            (
+                named(conv, ".lora_down.weight"),
+                Leaf::F16,
+                vec![2, 320, 3, 3],
+                1.0,
+            ),
+            (
+                named(conv, ".lora_up.weight"),
+                Leaf::F16,
+                vec![320, 2, 1, 1],
+                1.0,
+            ),
+            // (a sixth is no f16)
+            (named(conv, ".alpha"), Leaf::F32, vec![], 1.0 / 3.0),
+            (
+                named(te, ".lora_down.weight"),
+                Leaf::F32,
+                vec![1, 1280],
+                1.0,
+            ),
+            (named(te, ".lora_up.weight"), Leaf::F32, vec![5120, 1], 2.0),
+        ];
+        let tensors: Vec<Tensor<'_>> = (kohya.iter())
+            .map(|(name, leaf, shape, value)| (name.as_str(), *leaf, &shape[..], *value))
+            .collect();
+        release(&from, &[], &tensors);
+        imported(&from, "sdxl.poem", &out).unwrap();
+        let sixth = (f64::from(1.0f32 / 3.0) / 2.0) as f32;
+        let want = [
+            (
+                "te2.layers.31.fc1.w.lora_a",
+                (vec![1, 1280], Leaf::F32, 1.0),
+            ),
+            (
+                "te2.layers.31.fc1.w.lora_b",
+                (vec![5120, 1], Leaf::F32, 2.0),
+            ),
+            ("unet.down_conv.0.w.lora_a", (vec![2, 2880], Leaf::F16, 1.0)),
+            (
+                "unet.down_conv.0.w.lora_b",
+                (vec![320, 2], Leaf::F32, sixth),
+            ),
+            (
+                "unet.mid_attn.blocks.0.attn1_q.lora_a",
+                (vec![4, 1280], Leaf::BF16, 3.0),
+            ),
+            (
+                "unet.mid_attn.blocks.0.attn1_q.lora_b",
+                (vec![1280, 4], Leaf::BF16, 2.5),
+            ),
+        ];
+        assert_eq!(
+            planes(&out),
+            want.map(|(name, plane)| (name.to_string(), plane)).into()
+        );
+        let says = read_attributes(&out).unwrap();
+        assert_eq!(says.get(LORA_KEY).map(String::as_str), Some("sdxl"));
+
+        // diffusers', its `alpha` in a configuration the header holds; and
+        // the names it wrote before it used PEFT, which state none.
+        let config = r#"{"unet.r": 4, "unet.lora_alpha": 2, "unet.alpha_pattern":
+            {"mid_block.attentions.0.proj_in": 8}, "text_encoder.lora_alpha": 1}"#;
+        let block = "unet.mid_block.attentions.0";
+        let leg = named(block, ".transformer_blocks.0.attn1.to_out.0");
+        let te = "text_encoder.text_model.encoder.layers.3.self_attn.to_out";
+        let old = named(block, ".transformer_blocks.0.attn2.processor.to_out");
+        let proj = named(block, ".proj_in");
+        let tensors = [
+            (
+                &*named(&leg, ".lora_A.weight"),
+                Leaf::F32,
+                &[4, 1280][..],
+                1.0,
+            ),
+            (&*named(&leg, ".lora_B.weight"), Leaf::F32, &[1280, 4], 1.0),
+            (&*named(&proj, ".lora_A.weight"), Leaf::F32, &[4, 1280], 1.0),
+            (&*named(&proj, ".lora_B.weight"), Leaf::F32, &[1280, 4], 1.0),
+        ];
+        release(&from, &[("lora_adapter_metadata", config)], &tensors);
+        imported(&from, "sdxl.poem", &out).unwrap();
+        let held = planes(&out);
+        assert_eq!(held["unet.mid_attn.blocks.0.attn1_out.w.lora_b"].2, 0.5);
+        assert_eq!(held["unet.mid_attn.proj_in.w.lora_b"].2, 2.0);
+        let tensors = [
+            (
+                &*named(&old, "_lora.down.weight"),
+                Leaf::F32,
+                &[4, 1280][..],
+                1.0,
+            ),
+            (&*named(&old, "_lora.up.weight"), Leaf::F32, &[1280, 4], 1.0),
+            (&*named(te, "_lora.down.weight"), Leaf::F32, &[4, 768], 1.0),
+            (&*named(te, "_lora.up.weight"), Leaf::F32, &[768, 4], 1.0),
+        ];
+        release(&from, &[], &tensors);
+        imported(&from, "sdxl.poem", &out).unwrap();
+        let held = planes(&out);
+        assert_eq!(held["unet.mid_attn.blocks.0.attn2_out.w.lora_b"].2, 1.0);
+        assert_eq!(held["te1.layers.3.o.w.lora_b"].2, 1.0);
+
+        // PEFT's own folder.
+        let peft = dir.path().join("peft");
+        std::fs::create_dir(&peft).unwrap();
+        let leg = "base_model.model.mid_block.attentions.0.transformer_blocks.0.attn2.to_k";
+        let tensors = [
+            (
+                &*named(leg, ".lora_A.weight"),
+                Leaf::F32,
+                &[4, 2048][..],
+                1.0,
+            ),
+            (&*named(leg, ".lora_B.weight"), Leaf::F32, &[1280, 4], 1.0),
+        ];
+        release(&peft.join("adapter_model.safetensors"), &[], &tensors);
+        let config = r#"{"peft_type": "LORA", "r": 4, "lora_alpha": 6, "use_rslora": true}"#;
+        std::fs::write(peft.join("adapter_config.json"), config).unwrap();
+        imported(&peft, "sdxl.poem", &out).unwrap();
+        assert_eq!(planes(&out)["unet.mid_attn.blocks.0.attn2_k.lora_b"].2, 3.0);
+    }
+
+    /// What is no plain LoRA of the model is refused by what it is, before
+    /// anything is written; and a file of another kind is not written over.
+    #[test]
+    fn what_a_merge_would_get_wrong_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, out) = (dir.path().join("a.safetensors"), dir.path().join("a.zt"));
+        let q = |ending: &str| {
+            format!("lora_unet_middle_block_1_transformer_blocks_0_attn1_to_q{ending}")
+        };
+        let (down, up) = (q(".lora_down.weight"), q(".lora_up.weight"));
+        let a: Tensor<'_> = (&down, Leaf::F32, &[4, 1280], 1.0);
+        let b: Tensor<'_> = (&up, Leaf::F32, &[1280, 4], 1.0);
+        let (dora, loha, lokr) = (q(".dora_scale"), q(".hada_w1_a"), q(".lokr_w1"));
+        let (mid, bias) = (q(".lora_mid.weight"), q(".diff_b"));
+        let flux = "lora_unet_double_blocks_0_img_attn_proj";
+        let flux = [".lora_down.weight", ".lora_up.weight"].map(|end| format!("{flux}{end}"));
+        let base = [("ss_base_model_version", "flux1")];
+        let nan = f32::NAN;
+        let one: &[u64] = &[1, 1280];
+        let cases: &[Case<'_>] = &[
+            (&[], &[a, b, (&dora, Leaf::F32, one, 1.0)], &["DoRA"]),
+            (&[], &[(&loha, Leaf::F32, one, 1.0)], &["LoHa"]),
+            (&[], &[(&lokr, Leaf::F32, one, 1.0)], &["LoKr"]),
+            (&[], &[a, b, (&mid, Leaf::F32, one, 1.0)], &["Tucker"]),
+            (
+                &[],
+                &[a, b, (&bias, Leaf::F32, one, 1.0)],
+                &["diff_b", "no factor"],
+            ),
+            (&[], &[a], &["one factor"]),
+            (
+                &[],
+                &[a, (&up, Leaf::F32, &[1280, 8], 1.0)],
+                &["another model"],
+            ),
+            (
+                &[("ss_base_model_version", "sd_v1")],
+                &[(&down, Leaf::F32, &[4, 320], 1.0), b],
+                &["[4, 320]", "[1280, 1280]", "made for `sd_v1`"],
+            ),
+            (
+                &base,
+                &[
+                    a,
+                    b,
+                    (&flux[0], Leaf::F32, &[4, 3072], 1.0),
+                    (&flux[1], Leaf::F32, &[3072, 4], 1.0),
+                ],
+                &[
+                    "holds 1 of the 2 layers",
+                    "double_blocks_0",
+                    "made for `flux1`",
+                ],
+            ),
+            (&[], &[a, (&up, Leaf::F32, &[1280, 4], nan)], &["damaged"]),
+        ];
+        for (says, tensors, wanted) in cases {
+            release(&from, says, tensors);
+            let why = imported(&from, "sdxl.poem", &out).expect_err(wanted[0]);
+            let why = format!("{why:#}");
+            for want in *wanted {
+                assert!(why.contains(want), "{want:?} is not said: {why}");
+            }
+            assert!(!out.exists(), "{why}");
+        }
+        release(&from, &[], &[a, b]);
+        let why = format!("{:#}", imported(&from, "flux.poem", &out).unwrap_err());
+        assert!(why.contains("reads none for"), "{why}");
+
+        std::fs::write(&out, "a model").unwrap();
+        let why = format!("{:#}", imported(&from, "sdxl.poem", &out).unwrap_err());
+        assert!(why.contains("is no LoRA"), "{why}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"a model");
+        std::fs::remove_file(&out).unwrap();
+        imported(&from, "sdxl.poem", &out).unwrap();
+        imported(&from, "sdxl.poem", &out).expect("an earlier import is replaced");
+    }
+
+    /// A release that ships an adapter beside the weights it adds to is a
+    /// model's.
+    #[test]
+    fn a_release_with_adapters_of_its_own_is_no_lora() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.safetensors");
+        let is = |names: &[&str]| {
+            let tensors: Vec<Tensor<'_>> = (names.iter())
+                .map(|name| (*name, Leaf::F32, &[1, 1][..], 1.0))
+                .collect();
+            release(&from, &[], &tensors);
+            let source = resolve_source(&from.display().to_string()).unwrap();
+            is_lora(&checkpoint::file::read::parse_metadata(&source.path).unwrap())
+        };
+        let (a, b) = ("x.q.lora_A.weight", "x.q.lora_B.weight");
+        assert!(is(&[a, b]));
+        assert!(is(&["x.lokr_w1", "x.lokr_w2", "x.alpha"]));
+        assert!(!is(&[a, b, "x.q.weight"]));
+        assert!(!is(&[a, b, "x.q.base_layer.weight"]));
+        assert!(!is(&["x.q.weight", "x.alpha"]));
+    }
+}

@@ -232,6 +232,13 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         None => parse_metadata(&source.path),
     }
     .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?;
+    // A LoRA is no checkpoint of a model: it is read for the one it adds to.
+    if (metadata.files.iter()).all(|file| file.format != CheckpointFormat::Zt)
+        && crate::lora::is_lora(&metadata)
+    {
+        let opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
+        return crate::lora::import(&args, as_stored.as_ref(), &source, &opened);
+    }
     let onto_artifact = (args.aux.is_some() || !args.vaes.is_empty())
         && metadata
             .files

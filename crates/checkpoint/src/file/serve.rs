@@ -26,6 +26,11 @@ pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
 /// (`poem::star::rules`).
 pub const RULES_KEY: &str = "pie_import_rules";
 
+/// The artifact attribute of a LoRA, naming the program it was imported for
+/// (`sdxl`): it holds what an engine merges into that model's weights, and no
+/// weight.
+pub const LORA_KEY: &str = "pie_lora";
+
 /// The attribute of a stored weight an import joined from several of its
 /// program's: their names (`legs`), in the order their rows lie, and the
 /// `axis` those rows run along.
