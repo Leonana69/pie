@@ -1207,6 +1207,57 @@ fn sdxl_stored(name: &str, at: &[u64]) -> Vec<u64> {
     vec![at[0], at[1] / (k * k), k, k]
 }
 
+/// A LoRA of MOSS-Image names a layer of its denoiser as the release does, under what each tool
+/// puts before it, its q, k and v apart or as one: every matrix of the denoiser is reached, one
+/// that is part of a layer by the rows it is.
+#[test]
+fn moss_image_loras_name_its_layers() {
+    let program = crate::common::program("moss_image.poem", &MOSS_IMAGE);
+    let names = (program.lora_names())
+        .expect("its importer states them")
+        .expect("it reads LoRAs");
+    let params = params_of("moss_image.poem", &MOSS_IMAGE);
+    let mut matrices: std::collections::BTreeSet<&str> = (params.iter())
+        .filter(|(path, (shape, _))| path.starts_with("dit.") && shape.len() == 2)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let (dim, inter) = (
+        params["dit.blocks.0.q"].0[0],
+        params["dit.blocks.0.ffn_up"].0[0],
+    );
+    let part = |stem: &str, at: u64, each: u64| {
+        format!("{stem}.weight[{}:{}]", at * each, (at + 1) * each)
+    };
+    for tool in ["diffusion_model.", "transformer.", "lora_unet_", ""] {
+        let block = format!("{tool}layers.0.proj");
+        let up_gate = format!("{block}.ffn_up_gate");
+        let qkv = format!("{block}.qkv");
+        for (name, weight) in [
+            (format!("{block}.q.weight"), "dit.blocks.0.q"),
+            (format!("{block}.o.weight"), "dit.blocks.0.out"),
+            (part(&qkv, 1, dim), "dit.blocks.0.k"),
+            (part(&qkv, 2, dim), "dit.blocks.0.v"),
+            (part(&up_gate, 0, inter), "dit.blocks.0.ffn_up"),
+            (part(&up_gate, 1, inter), "dit.blocks.0.ffn_gate"),
+            (
+                format!("{tool}text_embedder.blocks.0.qkv.weight"),
+                "dit.refiner.0.qkv.w",
+            ),
+            (
+                format!("{tool}shared_block_modulation.weight"),
+                "dit.modulation.w",
+            ),
+        ] {
+            let held = names.get(&name).map(|w| w.name.as_str());
+            assert_eq!(held, Some(weight), "`{name}`");
+        }
+    }
+    for weight in names.values() {
+        matrices.remove(weight.name.as_str());
+    }
+    assert!(matrices.is_empty(), "no LoRA reaches {matrices:?}");
+}
+
 /// MOSS-Image as OpenMOSS' diffusers pipeline stores it, narrow and few blocks deep: its blocks'
 /// up and gate sides one tensor, its text encoder a `Qwen3_5Model`, its VAE's decoder narrower
 /// than its encoder.

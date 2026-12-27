@@ -13,16 +13,55 @@
 load("../models/moss_image.poem", "config")
 load("./flux2.poem", "read_vae")
 load("./lib/codec.poem", "convrot_read", "convrot_stored", "told")
-load("./lib/staged.poem", _staged = "reads")
+load("./lib/staged.poem", "reads")
 load("./qwen35.poem", "read_safetensors")
 
 COMFY = "dit.model.diffusion_model."
 
-def checkpoints_of(c):
-    def biased(reads, proj, stem):
+def read_dit(reads, d, p, c, rows, fused):
+    """The DiT `d`, its tensors under `p`: its blocks' projections by
+    `rows(legs, name, each)`, the projections `legs` that are `each` rows of
+    the tensor `name` in turn, their q, k and v one tensor where `fused`."""
+    def biased(proj, stem):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
 
+    biased(d.x_embed, p + "video_embedder")
+    biased(d.context_embed, p + "text_embedder.proj")
+    for i, l in enumerate(d.refiner):
+        n = lambda leaf: "{}text_embedder.blocks.{}.{}".format(p, i, leaf)
+        reads.read(l.norm1.w, n("norm1.weight"))
+        biased(l.qkv, n("qkv"))
+        reads.read(l.q_norm.w, n("q_norm.weight"))
+        reads.read(l.k_norm.w, n("k_norm.weight"))
+        biased(l.out, n("proj"))
+        reads.read(l.norm2.w, n("norm2.weight"))
+        biased(l.ffn_gate, n("ffn_gate"))
+        biased(l.ffn_up, n("ffn_up"))
+        biased(l.ffn_down, n("ffn_down"))
+    biased(d.t_embed_1, p + "time_embedding.0")
+    biased(d.t_embed_2, p + "time_embedding.2")
+    biased(d.modulation, p + "shared_block_modulation")
+    for i, l in enumerate(d.blocks):
+        n = lambda leaf: "{}layers.{}.{}.weight".format(p, i, leaf)
+        reads.read(l.norm1.w, n("norm1"))
+        rows([l.out], n("proj.o"), c.dim)
+        if fused:
+            rows([l.q, l.k, l.v], n("proj.qkv"), c.dim)
+        else:
+            for leg, name in [(l.q, "q"), (l.k, "k"), (l.v, "v")]:
+                rows([leg], n("proj." + name), c.dim)
+        reads.read(l.q_norm.w, n("q_norm"))
+        reads.read(l.k_norm.w, n("k_norm"))
+        reads.read(l.norm2.w, n("norm2"))
+        # The up side's rows first, then the gate's.
+        rows([l.ffn_up, l.ffn_gate], n("proj.ffn_up_gate"), c.inter)
+        rows([l.ffn_down], n("proj.ffn_down"), c.dim)
+    reads.read(d.norm_out.w, p + "final_norm_video.weight")
+    biased(d.mod_out, p + "video_head_modulation")
+    reads.read(d.proj_out, p + "final_linear_video.weight")
+
+def checkpoints_of(c):
     def rows(b, reads, legs, name, each):
         """The projections `legs`, `each` rows of the tensor `name` in turn."""
         if convrot_stored(name):
@@ -33,47 +72,13 @@ def checkpoints_of(c):
             for i, w in enumerate(legs):
                 reads.read_over(w, name, lambda e: e.slice(0, i * each, each))
 
-    def read_dit(b, reads, d, p):
-        biased(reads, d.x_embed, p + "video_embedder")
-        biased(reads, d.context_embed, p + "text_embedder.proj")
-        for i, l in enumerate(d.refiner):
-            n = lambda leaf: "{}text_embedder.blocks.{}.{}".format(p, i, leaf)
-            reads.read(l.norm1.w, n("norm1.weight"))
-            biased(reads, l.qkv, n("qkv"))
-            reads.read(l.q_norm.w, n("q_norm.weight"))
-            reads.read(l.k_norm.w, n("k_norm.weight"))
-            biased(reads, l.out, n("proj"))
-            reads.read(l.norm2.w, n("norm2.weight"))
-            biased(reads, l.ffn_gate, n("ffn_gate"))
-            biased(reads, l.ffn_up, n("ffn_up"))
-            biased(reads, l.ffn_down, n("ffn_down"))
-        biased(reads, d.t_embed_1, p + "time_embedding.0")
-        biased(reads, d.t_embed_2, p + "time_embedding.2")
-        biased(reads, d.modulation, p + "shared_block_modulation")
-        for i, l in enumerate(d.blocks):
-            n = lambda leaf: "{}layers.{}.{}.weight".format(p, i, leaf)
-            reads.read(l.norm1.w, n("norm1"))
-            rows(b, reads, [l.out], n("proj.o"), c.dim)
-            if has(n("proj.qkv")):
-                rows(b, reads, [l.q, l.k, l.v], n("proj.qkv"), c.dim)
-            else:
-                for leg, name in [(l.q, "q"), (l.k, "k"), (l.v, "v")]:
-                    rows(b, reads, [leg], n("proj." + name), c.dim)
-            reads.read(l.q_norm.w, n("q_norm"))
-            reads.read(l.k_norm.w, n("k_norm"))
-            reads.read(l.norm2.w, n("norm2"))
-            # The up side's rows first, then the gate's.
-            rows(b, reads, [l.ffn_up, l.ffn_gate], n("proj.ffn_up_gate"), c.inter)
-            rows(b, reads, [l.ffn_down], n("proj.ffn_down"), c.dim)
-        reads.read(d.norm_out.w, p + "final_norm_video.weight")
-        biased(reads, d.mod_out, p + "video_head_modulation")
-        reads.read(d.proj_out, p + "final_linear_video.weight")
-
     def read(b, m):
-        reads = _staged(b)
-        read_dit(b, reads, m.dit, COMFY if has(COMFY + "video_embedder.weight") else "dit.")
+        staged = reads(b)
+        p = COMFY if has(COMFY + "video_embedder.weight") else "dit."
+        by = lambda legs, name, each: rows(b, staged, legs, name, each)
+        read_dit(staged, m.dit, p, c, by, has(p + "layers.0.proj.qkv.weight"))
         read_safetensors(b, m.te, "te.language_model.", None, False)
-        read_vae(reads, m.vae)
+        read_vae(staged, m.vae)
 
     return [
         checkpoint(
@@ -89,3 +94,21 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(config(**m.args))
+
+def loras(b, s, m):
+    """The names a LoRA of the family gives the weights it adds to: the
+    release's own, under what the tools that write LoRAs put before the DiT's
+    (ai-toolkit's and ComfyUI's `diffusion_model.`, diffusers'
+    `transformer.`, kohya's `lora_unet_`, and none for a PEFT adapter of it).
+    A layer that is several of the model's weights is named by the rows each
+    is. A `.` in one stands for kohya's `_` too."""
+    r = reads(b)
+
+    def rows(legs, name, each):
+        for i, w in enumerate(legs):
+            part = "" if len(legs) == 1 else "[{}:{}]".format(i * each, (i + 1) * each)
+            r.read(w, name + part)
+
+    for p in ["diffusion_model.", "transformer.", "lora_unet_", ""]:
+        for fused in [False, True]:
+            read_dit(r, s.dit, p, config(**m.args), rows, fused)
