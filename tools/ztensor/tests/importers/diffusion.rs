@@ -5,7 +5,7 @@
 
 use poem::star::Knobs;
 
-use crate::common::{Dtype, Release, reads_whole};
+use crate::common::{Dtype, Release, lands, reads_whole, reads_whole_but};
 
 /// A program's weights, by their canonical names: each one's shape and
 /// dtype as the program declares them.
@@ -632,18 +632,79 @@ fn single_proj_out(
 /// than its encoder.
 #[test]
 fn moss_image() {
-    let args = [
-        "size=5b",
-        "layers=2",
-        "dim=256",
-        "heads=2",
-        "inter=512",
-        "te_hidden=256",
-        "te_inter=512",
-        "te_layers=4",
-    ];
+    reads_whole("moss_image.poem", &MOSS_IMAGE, &moss_image_release(false));
+}
+
+/// Its denoiser as ComfyUI saves it, in the pipeline's place: q, k and v one tensor, and the
+/// blocks' projections its rotated int8, how each is quantized noted beside it.
+#[test]
+fn moss_image_saved_by_comfyui() {
+    let note = |name: &str| name.ends_with(".comfy_quant") || name.ends_with("attention.config");
+    let release = moss_image_release(true);
+    reads_whole_but("moss_image.poem", &MOSS_IMAGE, &release, note);
+}
+
+/// ComfyUI's rotated int8 lands turned back: a row of one code lands as that row of the turn,
+/// which is +-1/16, minus once for each base-4 digit the row's place and the column's sum to 3
+/// in (comfy-kitchen's `_build_hadamard`), times the code and the row's scale.
+#[test]
+fn comfyui_s_rotated_int8_lands_turned_back() {
+    let (rows, turn) = (3 * 256usize, 256usize);
+    let place = |row: usize| (row * 37 + 5) % turn;
+    let scale = |row: usize| if row.is_multiple_of(2) { 0.5f32 } else { 0.25 };
+    let mut codes = vec![0u8; rows * turn];
+    for row in 0..rows {
+        codes[row * turn + place(row)] = if row.is_multiple_of(3) {
+            64
+        } else {
+            -64i8 as u8
+        };
+    }
+    let stem = "dit.model.diffusion_model.layers.0.proj.qkv.weight";
+    let scales: Vec<u8> = (0..rows).flat_map(|row| scale(row).to_le_bytes()).collect();
+    let release = moss_image_release(true)
+        .holding(stem, &codes)
+        .holding(&format!("{stem}_scale"), &scales);
+    let legs = ["dit.blocks.0.q", "dit.blocks.0.k", "dit.blocks.0.v"];
+    let landed = lands("moss_image.poem", &MOSS_IMAGE, &release, &legs).concat();
+    let got: Vec<f32> = (landed.as_chunks::<2>().0.iter())
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+        .collect();
+    assert_eq!(got.len(), rows * turn);
+    for (at, &got) in got.iter().enumerate() {
+        let (row, col) = (at / turn, at % turn);
+        let threes = (0..4).filter(|d| (place(row) >> (2 * d) & 3) + (col >> (2 * d) & 3) == 3);
+        let sign = if threes.count().is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        let code = if row.is_multiple_of(3) { 64.0 } else { -64.0 };
+        let want = sign * code * scale(row) / 16.0;
+        assert!(got == want, "row {row} column {col}: {got}, not {want}");
+    }
+}
+
+const MOSS_IMAGE: [&str; 8] = [
+    "size=5b",
+    "layers=2",
+    "dim=256",
+    "heads=2",
+    "inter=512",
+    "te_hidden=256",
+    "te_inter=512",
+    "te_layers=4",
+];
+
+/// A release of [`MOSS_IMAGE`], its denoiser as its pipeline stores it or, `comfy`, as ComfyUI
+/// saves it.
+fn moss_image_release(comfy: bool) -> Release {
     let (dim, inter, head, te) = (256, 512, 128, 256);
-    let mut t = crate::common::Tensors::new("dit.");
+    let mut t = crate::common::Tensors::new(if comfy {
+        "dit.model.diffusion_model."
+    } else {
+        "dit."
+    });
     t.biased("video_embedder", dim, 128);
     t.biased("text_embedder.proj", dim, te);
     for i in 0..2 {
@@ -662,11 +723,30 @@ fn moss_image() {
         t.biased(format!("{s}ffn_gate"), inter, dim);
         t.biased(format!("{s}ffn_up"), inter, dim);
         t.biased(format!("{s}ffn_down"), dim, inter);
-        for leg in ["q", "k", "v", "o"] {
-            t.linear(format!("layers.{i}.proj.{leg}"), dim, dim);
+        if comfy {
+            for (leg, out, inp) in [
+                ("qkv", 3 * dim, dim),
+                ("o", dim, dim),
+                ("ffn_up_gate", 2 * inter, dim),
+                ("ffn_down", dim, inter),
+            ] {
+                let s = format!("layers.{i}.proj.{leg}");
+                t.put_as(format!("{s}.weight"), &[out, inp], Dtype::I8);
+                t.put_as(format!("{s}.weight_scale"), &[out, 1], Dtype::F32);
+                t.put_as(format!("{s}.comfy_quant"), &[72], Dtype::U8);
+            }
+            t.put_as(
+                format!("layers.{i}.comfy_attention.config"),
+                &[35],
+                Dtype::U8,
+            );
+        } else {
+            for leg in ["q", "k", "v", "o"] {
+                t.linear(format!("layers.{i}.proj.{leg}"), dim, dim);
+            }
+            t.linear(format!("layers.{i}.proj.ffn_up_gate"), 2 * inter, dim);
+            t.linear(format!("layers.{i}.proj.ffn_down"), dim, inter);
         }
-        t.linear(format!("layers.{i}.proj.ffn_up_gate"), 2 * inter, dim);
-        t.linear(format!("layers.{i}.proj.ffn_down"), dim, inter);
     }
     t.biased("time_embedding.0", dim, 256);
     t.biased("time_embedding.2", dim, dim);
@@ -709,7 +789,7 @@ fn moss_image() {
     let mut t = t.at(Dtype::F32);
     t.under("vae.");
     flux2_vae(&mut t, [128, 256, 512, 512], [96, 192, 384, 384]);
-    reads_whole("moss_image.poem", &args, &t.release());
+    t.release()
 }
 
 /// FLUX.2's VAE (`AutoencoderKLFlux2`), its encoder's and decoder's stages these many channels

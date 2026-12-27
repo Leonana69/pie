@@ -620,6 +620,76 @@ def land(reads, w, value):
     else:
         reads.push(tensor(w.name, value.cast(grouped(w)), grouped(w)))
 
+# ComfyUI's rotated int8 ("convrot"): i8 codes under one f32 `.weight_scale`
+# a row, of a weight whose every 256 inputs were turned by an orthogonal
+# matrix before it was quantized. A `.comfy_quant` beside it says so, as text.
+
+CONVROT = '{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}'
+
+TURN = 256
+
+def convrot_stored(name):
+    """Whether `name` is ComfyUI's int8. An importer sees no tensor's bytes,
+    so the scheme its `.comfy_quant` spells is told by its length alone; any
+    but `CONVROT`'s is refused."""
+    stem = name[:-len(".weight")]
+    if stored(name) != raw(dtype.i8) or not has(stem + ".comfy_quant"):
+        return False
+    said = shape(stem + ".comfy_quant")
+    if said != [len(CONVROT)]:
+        fail("`{}` is ComfyUI's int8 under a scheme spelled in {} bytes; the one read here is `{}`".format(name, said, CONVROT))
+    return True
+
+def convrot_noted(b, w, name):
+    """Notes, while the reads are probed, that `w` reads `name`
+    (`convrot_stored`) turned back: at bf16 where it is served as stored."""
+    if not b.reads_weights:
+        b.reads_leaf(w, name, yields = dtype.bf16)
+
+def convrot_turn():
+    """The matrix those weights are turned by, row for row: the regular
+    Hadamard of 4, Kroneckered to 256 and normalised (comfy-kitchen's
+    `_build_hadamard`). It is symmetric, so its own inverse."""
+    h = [[1.0]]
+    for _ in range(4):
+        h = [[x * (-1.0 if i + j == 3 else 1.0) for x in row for j in range(4)] for row in h for i in range(4)]
+    return [x / 16.0 for row in h for x in row]
+
+def convrot_plain(reads, name):
+    """ComfyUI's rotated int8 weight `name` as the f32 values it was
+    quantized from, turned back: a tensor of its own, `[rows, cols]`."""
+    rows, cols = shape(name)
+    scale = name + "_scale"
+    if not has(scale) or stored(scale) != F32 or shape(scale) != [rows, 1] or cols % TURN != 0:
+        fail("`{}` is ComfyUI's rotated int8, read under one f32 `{}` a row, its {} columns in groups of {}".format(name, scale, cols, TURN))
+    # Every group a row of its own, so the turn is one small matrix.
+    as_groups = lambda e: e if cols == TURN else e.transmute([rows * cols // TURN, TURN], F32)
+    as_rows = lambda e: e if cols == TURN else e.transmute([rows, cols], F32)
+    at = lambda leaf: name + "." + leaf
+    reads.extend([
+        tensor(at("codes"), src(name).cast(F32), F32, internal = True),
+        tensor(at("turned"), out(at("codes")).scale_by(src(scale)), F32, internal = True),
+        tensor(at("signs"), constant(at("signs"), [1.0] * TURN, [TURN], dtype.f32), F32, internal = True),
+        tensor(at("turn"), constant(at("turn"), convrot_turn(), [TURN, TURN], dtype.f32), F32, internal = True),
+        tensor(at("back"), as_groups(out(at("turned"))).turned_back(signs = out(at("signs")), mix = out(at("turn"))), F32, internal = True),
+    ])
+    return as_rows(out(at("back")))
+
+def convrot_read(b, reads, legs, name):
+    """The projections `legs`, the rows of `name` (`convrot_stored`) shared
+    out to them in turn: each at its own dtype, from f32 in one rounding."""
+    if reads.probing:
+        for w in legs:
+            convrot_noted(b, w, name)
+        return
+    plain = convrot_plain(reads, name)
+    at = 0
+    for w in legs:
+        part = plain if len(legs) == 1 else plain.slice(0, at, w.shape[0])
+        at += w.shape[0]
+        to = BF16 if w.dtype == dtype.bf16 else grouped(w)
+        reads.push(tensor(w.name, part.cast(to), to))
+
 # How a release stores a quantized leg: the scheme of its codes, the dtype
 # they make served as stored, and the planes beside them, each named.
 
@@ -732,6 +802,9 @@ def told(w, name):
     stem = name[:-len(".weight")] if name.endswith(".weight") else None
     beside = lambda leaf: stem + "." + leaf if stem != None else None
     if held in [BF16, F32, raw(dtype.f16)]:
+        return None
+    if stem != None and convrot_stored(name):
+        # (read turned back, as `convrot_noted` states)
         return None
     if held == U32 and stem != None and has(scales_name(stem)):
         if not has(stem + ".biases") and _held(scales_name(stem), [U8]):

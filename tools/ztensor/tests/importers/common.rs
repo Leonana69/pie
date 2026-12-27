@@ -4,9 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use checkpoint::contract::ModelContract;
 use poem::Args;
 use poem::star::{Knobs, Program, Source};
 
@@ -19,6 +20,7 @@ pub enum Dtype {
     F8E4M3,
     I64,
     I32,
+    I8,
     U8,
 }
 
@@ -31,6 +33,7 @@ impl Dtype {
             Dtype::F8E4M3 => "F8_E4M3",
             Dtype::I64 => "I64",
             Dtype::I32 => "I32",
+            Dtype::I8 => "I8",
             Dtype::U8 => "U8",
         }
     }
@@ -39,7 +42,7 @@ impl Dtype {
         match self {
             Dtype::F32 | Dtype::I32 => 4,
             Dtype::F16 | Dtype::BF16 => 2,
-            Dtype::F8E4M3 | Dtype::U8 => 1,
+            Dtype::F8E4M3 | Dtype::I8 | Dtype::U8 => 1,
             Dtype::I64 => 8,
         }
     }
@@ -63,6 +66,31 @@ impl Release {
     /// `config.json` or a tokenizer an importer reads.
     pub fn with_file(self, name: &str, contents: &str) -> Release {
         std::fs::write(self.dir.path().join(name), contents).expect("the file is written");
+        self
+    }
+
+    /// Writes `bytes` as what the tensor `name` of its `model.safetensors` holds.
+    pub fn holding(self, name: &str, bytes: &[u8]) -> Release {
+        let path = self.dir.path().join("model.safetensors");
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("the release opens");
+        let mut len = [0u8; 8];
+        file.read_exact(&mut len).expect("the header is sized");
+        let mut text = vec![0u8; u64::from_le_bytes(len) as usize];
+        file.read_exact(&mut text).expect("the header reads");
+        let header: serde_json::Value = serde_json::from_slice(&text).expect("the header parses");
+        let at = |i: usize| {
+            header[name]["data_offsets"][i]
+                .as_u64()
+                .expect("it is held")
+        };
+        assert_eq!(at(1) - at(0), bytes.len() as u64, "`{name}`'s bytes");
+        file.seek(SeekFrom::Start(8 + text.len() as u64 + at(0)))
+            .and_then(|_| file.write_all(bytes))
+            .expect("the tensor is written");
         self
     }
 }
@@ -281,6 +309,23 @@ pub fn reads_whole_without(arch: &str, args: &[&str], release: &Release, without
     );
 }
 
+/// [`reads_whole`] of a release holding tensors no weight reads, those `passed_over` tells.
+pub fn reads_whole_but(
+    arch: &str,
+    args: &[&str],
+    release: &Release,
+    passed_over: impl Fn(&str) -> bool,
+) {
+    let read = reads(arch, args, release, &[]);
+    let unread: Vec<&str> = (release.names.iter().map(String::as_str))
+        .filter(|&name| read.contains(name) == passed_over(name))
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "{arch} {args:?} leaves unread, or reads what it should pass over: {unread:?}"
+    );
+}
+
 /// Reads `release` onto the program `models/<arch>` makes of `args`, a cut
 /// shallower or narrower than the release, and asserts every weight the
 /// program declares is read.
@@ -288,10 +333,15 @@ pub fn reads_cut(arch: &str, args: &[&str], release: &Release) {
     reads(arch, args, release, &[]);
 }
 
-/// Reads `release` onto the program `models/<arch>` makes of `args` and
-/// asserts every weight it declares, but those of the parts `without`,
-/// lands by a plan an import runs: the release's tensors read.
-fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTreeSet<String> {
+/// The program `models/<arch>` makes of `args`, what its weights are held at, `release` opened,
+/// and the contract by which its importer reads the one of the other, but for the parts
+/// `without`.
+fn contracted(
+    arch: &str,
+    args: &[&str],
+    release: &Release,
+    without: &[&str],
+) -> (Program, Knobs, ztensor::Source, ModelContract) {
     let program = program(arch, args);
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
     let parts = (!without.is_empty()).then(|| {
@@ -320,6 +370,41 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
             &poem::Lowering::default(),
         )
         .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"));
+    (program, knobs, source, contract)
+}
+
+/// What the tensors `names` land as, by the import of `release` onto the program `models/<arch>`
+/// makes of `args`: their bytes, in that order.
+pub fn lands(arch: &str, args: &[&str], release: &Release, names: &[&str]) -> Vec<Vec<u8>> {
+    use checkpoint::executor::{Execution, sink::MemorySink};
+    let (_, _, _, contract) = contracted(arch, args, release, &[]);
+    let metadata = checkpoint::file::read::parse_metadata(release.path()).expect("it parses");
+    let target = checkpoint::plan::StorageTarget {
+        tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+        ..Default::default()
+    };
+    let plan = checkpoint::plan::compile_streaming(&metadata, &contract, target)
+        .unwrap_or_else(|why| panic!("{arch} {args:?}: no import lands the release: {why}"));
+    let mut sink = MemorySink::default();
+    Execution::new(&plan, release.path())
+        .sink(&mut sink)
+        .streaming()
+        .run()
+        .expect("the import runs");
+    (names.iter())
+        .map(|&name| {
+            (sink.tensors.get(name))
+                .unwrap_or_else(|| panic!("{arch} {args:?} lands no `{name}`"))
+                .to_vec()
+        })
+        .collect()
+}
+
+/// Reads `release` onto the program `models/<arch>` makes of `args` and
+/// asserts every weight it declares, but those of the parts `without`,
+/// lands by a plan an import runs: the release's tensors read.
+fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTreeSet<String> {
+    let (program, knobs, source, contract) = contracted(arch, args, release, without);
     let metadata = checkpoint::file::read::parse_metadata(release.path()).expect("it parses");
     let target = checkpoint::plan::StorageTarget {
         tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
