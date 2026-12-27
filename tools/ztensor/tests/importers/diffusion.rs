@@ -1488,6 +1488,246 @@ fn flux2_vae(t: &mut crate::common::Tensors, encoder: [usize; 4], decoder: [usiz
     conv(t, "decoder.conv_out", 3, decoder[0], 3);
 }
 
+const ANIMA: [&str; 18] = [
+    "size=2b",
+    "adaln=32",
+    "adapter_inter=256",
+    "adapter_layers=2",
+    "dim=256",
+    "dit_layers=2",
+    "heads=2",
+    "inter=512",
+    "layers=2",
+    "t5_vocab=64",
+    "te_head_dim=64",
+    "te_hidden=128",
+    "te_inter=256",
+    "te_kv_heads=1",
+    "te_layers=2",
+    "te_q_heads=2",
+    "te_vocab=64",
+    "text_dim=128",
+];
+
+/// Anima as ComfyUI's three files store it, narrow and two layers a stack: its denoiser and
+/// adapter one file, under its trainer's `net.`, ComfyUI's own prefix or none. What its VAE steps
+/// a clip's frames by, a picture never reads.
+#[test]
+fn anima() {
+    let frames = |name: &str| name.contains(".time_conv.");
+    for prefix in ["net.", "model.diffusion_model.", ""] {
+        reads_whole_but("anima.poem", &ANIMA, &anima_release(prefix), frames);
+    }
+}
+
+/// A LoRA of Anima names a layer as its files do, under what each tool puts before a part's: every
+/// matrix of its blocks, its modulations, its adapter's layers and its text encoder's is reached.
+#[test]
+fn anima_loras_name_its_layers() {
+    let program = crate::common::program("anima.poem", &ANIMA);
+    let names = (program.lora_names())
+        .expect("its importer states them")
+        .expect("it reads LoRAs");
+    let is = |name: String, weight: &str| {
+        let held = names.get(&name).map(|w| w.name.as_str());
+        assert_eq!(held, Some(weight), "`{name}`");
+    };
+    for tool in ["lora_unet_", "diffusion_model.", "transformer.", "net.", ""] {
+        for (name, weight) in [
+            ("blocks.0.self_attn.q_proj", "dit.blocks.0.self_attn.q"),
+            (
+                "blocks.1.cross_attn.output_proj",
+                "dit.blocks.1.cross_attn.out",
+            ),
+            ("blocks.1.mlp.layer1", "dit.blocks.1.up"),
+            ("blocks.0.adaln_modulation_mlp.2", "dit.blocks.0.mlp_mod.up"),
+            ("t_embedder.1.linear_2", "dit.t_embed_2"),
+            (
+                "llm_adapter.blocks.1.cross_attn.o_proj",
+                "adapter.layers.1.cross_attn.out",
+            ),
+        ] {
+            is(format!("{tool}{name}.weight"), weight);
+        }
+    }
+    for tool in [
+        "lora_te_",
+        "lora_te1_",
+        "text_encoder.",
+        "text_encoder.model.",
+    ] {
+        is(
+            format!("{tool}layers.1.mlp.up_proj.weight"),
+            "te.layers.1.mlp.up",
+        );
+        is(
+            format!("{tool}layers.0.self_attn.o_proj.weight"),
+            "te.layers.0.o",
+        );
+    }
+    let params = params_of("anima.poem", &ANIMA);
+    let mut matrices: std::collections::BTreeSet<&str> = (params.iter())
+        .filter(|(path, (shape, _))| !path.starts_with("vae.") && shape.len() == 2)
+        .map(|(path, _)| path.as_str())
+        // (a patch's channels lie otherwise there, and the mask is a constant)
+        .filter(|path| !["dit.x_embed", "dit.proj_out", "te.causal"].contains(path))
+        .collect();
+    for weight in names.values() {
+        matrices.remove(weight.name.as_str());
+    }
+    assert!(matrices.is_empty(), "no LoRA reaches {matrices:?}");
+}
+
+/// A release of [`ANIMA`], its denoiser's names after `prefix`.
+fn anima_release(prefix: &str) -> Release {
+    let (dim, inter, adaln, text) = (256, 512, 32, 128);
+    let mut t = crate::common::Tensors::new(&format!("dit.{prefix}"));
+    // (a patch's 16 channels and the padding mask's one)
+    t.linear("x_embedder.proj.1", dim, 17 * 4);
+    t.linear("t_embedder.1.linear_1", dim, dim);
+    t.linear("t_embedder.1.linear_2", 3 * dim, dim);
+    t.put("t_embedding_norm.weight", &[dim]);
+    t.linear("final_layer.linear", 16 * 4, dim);
+    t.linear("final_layer.adaln_modulation.1", adaln, dim);
+    t.linear("final_layer.adaln_modulation.2", 2 * dim, adaln);
+    let attention = |t: &mut crate::common::Tensors, s: String, dim, over, head, out: &str| {
+        t.linear(format!("{s}.q_proj"), dim, dim);
+        t.linear(format!("{s}.k_proj"), dim, over);
+        t.linear(format!("{s}.v_proj"), dim, over);
+        t.linear(format!("{s}.{out}"), dim, dim);
+        t.put(format!("{s}.q_norm.weight"), &[head]);
+        t.put(format!("{s}.k_norm.weight"), &[head]);
+    };
+    for i in 0..2 {
+        let s = format!("blocks.{i}.");
+        for part in ["self_attn", "cross_attn", "mlp"] {
+            t.linear(format!("{s}adaln_modulation_{part}.1"), adaln, dim);
+            t.linear(format!("{s}adaln_modulation_{part}.2"), 3 * dim, adaln);
+        }
+        let out = "output_proj";
+        attention(&mut t, format!("{s}self_attn"), dim, dim, 128, out);
+        attention(&mut t, format!("{s}cross_attn"), dim, text, 128, out);
+        t.linear(format!("{s}mlp.layer1"), inter, dim);
+        t.linear(format!("{s}mlp.layer2"), dim, inter);
+
+        let s = format!("llm_adapter.blocks.{i}.");
+        for norm in ["norm_self_attn", "norm_cross_attn", "norm_mlp"] {
+            t.put(format!("{s}{norm}.weight"), &[text]);
+        }
+        attention(&mut t, format!("{s}self_attn"), text, text, 64, "o_proj");
+        attention(&mut t, format!("{s}cross_attn"), text, 128, 64, "o_proj");
+        t.biased(format!("{s}mlp.0"), 256, text);
+        t.biased(format!("{s}mlp.2"), text, 256);
+    }
+    t.put("llm_adapter.embed.weight", &[64, text]);
+    t.biased("llm_adapter.out_proj", text, text);
+    t.put("llm_adapter.norm.weight", &[text]);
+
+    let te = 128;
+    t.under("te.model.");
+    t.linear("embed_tokens", 64, te);
+    t.put("norm.weight", &[te]);
+    for l in 0..2 {
+        let s = format!("layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[te]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[te]);
+        t.linear(format!("{s}self_attn.q_proj"), 128, te);
+        t.linear(format!("{s}self_attn.k_proj"), 64, te);
+        t.linear(format!("{s}self_attn.v_proj"), 64, te);
+        t.linear(format!("{s}self_attn.o_proj"), te, 128);
+        t.put(format!("{s}self_attn.q_norm.weight"), &[64]);
+        t.put(format!("{s}self_attn.k_norm.weight"), &[64]);
+        t.linear(format!("{s}mlp.gate_proj"), 256, te);
+        t.linear(format!("{s}mlp.up_proj"), 256, te);
+        t.linear(format!("{s}mlp.down_proj"), te, 256);
+    }
+
+    t.under("vae.");
+    qwen_image_vae(&mut t);
+    t.release()
+}
+
+/// Qwen-Image's VAE (`qwen_image_vae.safetensors`), Wan 2.1's by its layers: each step of a side
+/// but the finest steps a clip's frames too.
+fn qwen_image_vae(t: &mut crate::common::Tensors) {
+    let conv = |t: &mut crate::common::Tensors, stem: String, out, inp, kernel: &[usize]| {
+        t.put(format!("{stem}.weight"), &[&[out, inp], kernel].concat());
+        t.put(format!("{stem}.bias"), &[out]);
+    };
+    let res = |t: &mut crate::common::Tensors, stem: String, out: usize, inp: usize| {
+        t.put(format!("{stem}.residual.0.gamma"), &[inp, 1, 1, 1]);
+        conv(t, format!("{stem}.residual.2"), out, inp, &[3, 3, 3]);
+        t.put(format!("{stem}.residual.3.gamma"), &[out, 1, 1, 1]);
+        conv(t, format!("{stem}.residual.6"), out, out, &[3, 3, 3]);
+        if out != inp {
+            conv(t, format!("{stem}.shortcut"), out, inp, &[1, 1, 1]);
+        }
+    };
+    conv(t, "conv1".into(), 32, 32, &[1, 1, 1]);
+    conv(t, "conv2".into(), 16, 16, &[1, 1, 1]);
+    // (each half: its first width and its last, its channels in and out, its stages' widths in
+    // and out, the blocks a stage, and the width each step between two stages leaves)
+    type Half<'a> = (
+        &'a str,
+        &'a str,
+        [usize; 4],
+        [(usize, usize); 4],
+        usize,
+        [usize; 3],
+    );
+    let halves: [Half<'_>; 2] = [
+        (
+            "encoder",
+            "downsamples",
+            [96, 3, 32, 384],
+            [(96, 96), (96, 192), (192, 384), (384, 384)],
+            2,
+            [96, 192, 384],
+        ),
+        (
+            "decoder",
+            "upsamples",
+            [384, 16, 3, 96],
+            [(384, 384), (192, 384), (192, 192), (96, 96)],
+            3,
+            [192, 192, 96],
+        ),
+    ];
+    for (half, steps, [first, inp, out, last], stages, blocks, between) in halves {
+        conv(t, format!("{half}.conv1"), first, inp, &[3, 3, 3]);
+        conv(t, format!("{half}.head.2"), out, last, &[3, 3, 3]);
+        t.put(format!("{half}.head.0.gamma"), &[last, 1, 1, 1]);
+        res(t, format!("{half}.middle.0"), 384, 384);
+        res(t, format!("{half}.middle.2"), 384, 384);
+        t.put(format!("{half}.middle.1.norm.gamma"), &[384, 1, 1]);
+        conv(t, format!("{half}.middle.1.to_qkv"), 1152, 384, &[1, 1]);
+        conv(t, format!("{half}.middle.1.proj"), 384, 384, &[1, 1]);
+        let mut at = 0;
+        for (stage, (from, to)) in stages.into_iter().enumerate() {
+            for block in 0..blocks {
+                let from = if block == 0 { from } else { to };
+                res(t, format!("{half}.{steps}.{at}"), to, from);
+                at += 1;
+            }
+            let Some(&leaves) = between.get(stage) else {
+                continue;
+            };
+            let stem = format!("{half}.{steps}.{at}");
+            conv(t, format!("{stem}.resample.1"), leaves, to, &[3, 3]);
+            let framed = if half == "encoder" {
+                stage > 0
+            } else {
+                stage < 2
+            };
+            if framed {
+                let out = if half == "encoder" { to } else { 2 * to };
+                conv(t, format!("{stem}.time_conv"), out, to, &[3, 1, 1]);
+            }
+            at += 1;
+        }
+    }
+}
+
 /// A LoRA of Krea 2 names every layer of its transformer as either codebase
 /// does, whatever the tool puts before them; the projector over the encoder's
 /// taps, one row there, is a weight a tap here.

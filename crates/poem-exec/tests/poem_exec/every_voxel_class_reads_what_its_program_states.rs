@@ -85,6 +85,7 @@ fn a_stated_most_is_what_a_lane_reads() {
 fn a_picture_vae_reads_its_largest_picture() {
     for (name, largest, factor) in [
         ("krea2-bf16-kv-bf16", 2048 * 2048, 8),
+        ("anima-bf16-kv-bf16", 1536 * 1536, 8),
         ("flux3-bf16-kv-bf16", 4096 * 4096, 8),
         ("qwen_image-bf16-kv-bf16", 2400 * 1792, 16),
         ("flux2-bf16-kv-bf16", 2048 * 2048, 8),
@@ -119,6 +120,7 @@ fn a_tiled_decode_states_its_tile() {
     for (name, tile) in [
         ("qwen_image-bf16-kv-bf16", 16 * 16),
         ("krea2-bf16-kv-bf16", 32 * 32),
+        ("anima-bf16-kv-bf16", 32 * 32),
         ("z_image-bf16-kv-bf16", 128 * 128),
         ("wan2-bf16-kv-bf16", 32 * 32),
     ] {

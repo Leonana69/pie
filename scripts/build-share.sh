@@ -24,5 +24,7 @@ mkdir -p "$out/importers"
 (cd "$root/importers" && find . \( -name '*.poem' -o -path './tokenizers/*' -type f \) | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
 test -f "$out/importers/lib/codec.poem"
 test -f "$out/importers/tokenizers/clip/merges.txt"
+test -f "$out/importers/tokenizers/qwen3/tokenizer.json"
+test -f "$out/importers/tokenizers/t5/tokenizer.json"
 echo "== importers in $out/importers"
 python3 "$root/scripts/build-path-audit.py" "$out"

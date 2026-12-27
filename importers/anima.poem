@@ -1,0 +1,123 @@
+# How a release of Anima is read onto the program `models/anima.poem` makes:
+# the three files ComfyUI reads it by, its DiT and adapter under `dit.`, its
+# Qwen 3 0.6B under `te.` and its VAE, Qwen-Image's, under `vae.`. Each
+# weight is read under its canonical name, the path of its field in the
+# model's state. Read against, by every tensor's name and shape:
+#   2b     circlestone-labs/Anima anima-base-v1.0, anima-turbo-v1.2
+#   2p9b   MiaoMiao Harem Anime Coloring 2.0, 40 blocks
+# Neither holds a tokenizer: ComfyUI ships the two it reads a prompt by, and
+# so does pie (`importers/tokenizers`).
+
+load("../models/anima.poem", "PATCH", "config")
+load("./krea2.poem", "read_te", "read_vae")
+load("./lib/codec.poem", "told")
+load("./lib/staged.poem", "reads")
+
+# What stands before the DiT's names: its trainer's `net.`, ComfyUI's, or
+# nothing.
+PREFIXES = ["net.", "model.diffusion_model.", ""]
+
+# A tensor only an Anima has, among the DiT's.
+TOLD_BY = "llm_adapter.blocks.0.cross_attn.q_proj.weight"
+
+def prefix_of():
+    """What stands before the DiT's names in the checkpoint read, `None` in
+    one that holds no Anima."""
+    for p in PREFIXES:
+        for part in ["dit.", ""]:
+            if has(part + p + TOLD_BY):
+                return part + p
+    return None
+
+def read_attention(reads, a, n, out):
+    for leg, name in [(a.q, "q_proj"), (a.k, "k_proj"), (a.v, "v_proj"), (a.out, out), (a.q_norm.w, "q_norm"), (a.k_norm.w, "k_norm")]:
+        reads.read(leg, n(name + ".weight"))
+
+def read_adapter(reads, a, p):
+    """The adapter `a`, its tensors under `p`."""
+    def biased(proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    reads.read(a.embed, p + "embed.weight")
+    for i, l in enumerate(a.layers):
+        at = "{}blocks.{}.".format(p, i)
+        reads.read(l.self_norm.w, at + "norm_self_attn.weight")
+        read_attention(reads, l.self_attn, lambda leaf: at + "self_attn." + leaf, "o_proj")
+        reads.read(l.cross_norm.w, at + "norm_cross_attn.weight")
+        read_attention(reads, l.cross_attn, lambda leaf: at + "cross_attn." + leaf, "o_proj")
+        reads.read(l.mlp_norm.w, at + "norm_mlp.weight")
+        biased(l.up, at + "mlp.0")
+        biased(l.down, at + "mlp.2")
+    biased(a.out, p + "out_proj")
+    reads.read(a.norm.w, p + "norm.weight")
+
+def read_blocks(reads, d, p):
+    """The DiT `d`'s blocks and the rest of it that is read whole, its
+    tensors under `p`."""
+    def modulation(m, stem):
+        reads.read(m.down, stem + ".1.weight")
+        reads.read(m.up, stem + ".2.weight")
+
+    reads.read(d.t_embed_1, p + "t_embedder.1.linear_1.weight")
+    reads.read(d.t_embed_2, p + "t_embedder.1.linear_2.weight")
+    reads.read(d.t_norm.w, p + "t_embedding_norm.weight")
+    for i, b in enumerate(d.blocks):
+        at = "{}blocks.{}.".format(p, i)
+        for m, a, name in [(b.self_mod, b.self_attn, "self_attn"), (b.cross_mod, b.cross_attn, "cross_attn")]:
+            modulation(m, at + "adaln_modulation_" + name)
+            read_attention(reads, a, lambda leaf: at + name + "." + leaf, "output_proj")
+        modulation(b.mlp_mod, at + "adaln_modulation_mlp")
+        reads.read(b.up, at + "mlp.layer1.weight")
+        reads.read(b.down, at + "mlp.layer2.weight")
+    modulation(d.final_mod, p + "final_layer.adaln_modulation")
+
+def read_dit(reads, d, p, c):
+    read_blocks(reads, d, p)
+
+    # A patch's channels first, the latent's and then the padding mask's,
+    # which a picture leaves at zero: its columns are not read.
+    reads.read_over(d.x_embed, p + "x_embedder.proj.1.weight", lambda e: e.slice(1, 0, c.latent_ch * PATCH * PATCH))
+
+    # A patch's channels last there, first here.
+    rows = [cell * c.latent_ch + ch for ch in range(c.latent_ch) for cell in range(PATCH * PATCH)]
+    reads.read_over(d.proj_out, p + "final_layer.linear.weight", lambda e: e.gather(0, rows))
+
+def checkpoints_of(c):
+    def read(b, m):
+        staged = reads(b)
+        p = prefix_of()
+        read_dit(staged, m.dit, p, c)
+        read_adapter(staged, m.adapter, p + "llm_adapter.")
+        read_te(staged, m.te, "te.model.")
+        staged.read(m.te.final_norm.w, "te.model.norm.weight")
+        read_vae(staged, m.vae, c.latent_ch)
+
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda chk: prefix_of() != None,
+            extra = read,
+        ),
+    ]
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer_2, ["t5_tokenizer/tokenizer.json", "shipped:t5/tokenizer.json"])
+    return checkpoints_of(config(**m.args))
+
+def loras(b, s, m):
+    """The names a LoRA of the family gives the weights it adds to: the
+    release's own, under what the tools that write LoRAs put before a part's
+    (kohya's `lora_unet_` and `lora_te_`, ComfyUI's `diffusion_model.`,
+    diffusers' `transformer.` and `text_encoder.`, the trainer's `net.`, and
+    none). A `.` in one stands for kohya's `_` too."""
+    r = reads(b)
+    for p in ["lora_unet_", "diffusion_model.", "transformer.", "net.", ""]:
+        read_blocks(r, s.dit, p)
+        read_adapter(r, s.adapter, p + "llm_adapter.")
+    for p in ["lora_te_", "lora_te1_", "text_encoder.", "text_encoder.model."]:
+        read_te(r, s.te, p)

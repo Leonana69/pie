@@ -6,98 +6,100 @@ load("./lib/codec.poem", "told", "weight")
 load("../models/krea2.poem", "config")
 load("./lib/staged.poem", "reads", "via")
 
+def read_conv(reads, cv, stem):
+    name = stem + ".weight"
+    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
+    reads.read(cv.bias, stem + ".bias")
+
+def conv_head(reads, cv, stem, rows_stored):
+    kernel = stem + ".weight"
+    natural = list(cv.w.shape)
+    natural[0] = rows_stored
+    rows = cv.w.shape[0]
+    reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
+    bias = stem + ".bias"
+    held = stored(bias)
+    want = encoding(cv.bias.dtype)
+    head = cv.bias.name + ".head"
+    reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
+    reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
+
+def read_gamma(reads, w, name):
+    reads.read_expr(w, src(name).transmute(w.shape, stored(name)), names = name)
+
+def read_resnet(reads, r, stem):
+    read_gamma(reads, r.norm1.w, stem + ".residual.0.gamma")
+    read_conv(reads, r.conv1, stem + ".residual.2")
+    read_gamma(reads, r.norm2.w, stem + ".residual.3.gamma")
+    read_conv(reads, r.conv2, stem + ".residual.6")
+    if r.shortcut != None:
+        read_conv(reads, r.shortcut, stem + ".shortcut")
+
+def read_mid(reads, mid, stem):
+    read_resnet(reads, mid.res0, stem + ".0")
+    n = lambda s: stem + ".1." + s
+    read_gamma(reads, mid.norm.w, n("norm.gamma"))
+    for leg, nm in [(mid.to_qkv, "to_qkv"), (mid.proj, "proj")]:
+        wname = n(nm) + ".weight"
+        reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)), names = wname)
+        reads.read(leg.bias, n(nm) + ".bias")
+    read_resnet(reads, mid.res1, stem + ".2")
+
+def read_vae(reads, v, latent_ch):
+    """Qwen-Image's VAE (`qwen_image_vae.safetensors`), its latents
+    `latent_ch` wide, under `vae.`."""
+    at = lambda tail: "vae." + tail
+    read_conv(reads, v.post_quant_conv, at("conv2"))
+    conv_head(reads, v.quant_conv, at("conv1"), 2 * latent_ch)
+
+    read_conv(reads, v.dec_in, at("decoder.conv1"))
+    read_mid(reads, v.dec_mid, at("decoder.middle"))
+    idx = 0
+    for stage, upc in zip(v.dec_up_res, v.dec_up_conv):
+        for block in stage:
+            read_resnet(reads, block, at("decoder.upsamples.{}".format(idx)))
+            idx += 1
+        if upc != None:
+            read_conv(reads, upc, at("decoder.upsamples.{}.resample.1".format(idx)))
+            idx += 1
+    read_gamma(reads, v.dec_norm.w, at("decoder.head.0.gamma"))
+    read_conv(reads, v.dec_out, at("decoder.head.2"))
+
+    read_conv(reads, v.enc_in, at("encoder.conv1"))
+    idx = 0
+    for stage, dnc in zip(v.enc_dn_res, v.enc_dn_conv):
+        for block in stage:
+            read_resnet(reads, block, at("encoder.downsamples.{}".format(idx)))
+            idx += 1
+        if dnc != None:
+            read_conv(reads, dnc, at("encoder.downsamples.{}.resample.1".format(idx)))
+            idx += 1
+    read_mid(reads, v.enc_mid, at("encoder.middle"))
+    read_gamma(reads, v.enc_norm.w, at("encoder.head.0.gamma"))
+    read_conv(reads, v.enc_out, at("encoder.head.2"))
+
+def read_te(reads, te, prefix):
+    """Qwen 3's table and layers, under `prefix`."""
+    reads.read(te.embed, prefix + "embed_tokens.weight")
+    for l, w in enumerate(te.layers):
+        n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
+        reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+        reads.read(w.q, n("self_attn.q_proj.weight"))
+        reads.read(w.k, n("self_attn.k_proj.weight"))
+        reads.read(w.v, n("self_attn.v_proj.weight"))
+        reads.read(w.o, n("self_attn.o_proj.weight"))
+        reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
+        reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
+        reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+        reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+        reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+
 def checkpoints_of(c):
 
     def read_b(reads, proj, stem):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
-
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
-    def conv_head(reads, cv, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(cv.w.shape)
-        natural[0] = rows_stored
-        rows = cv.w.shape[0]
-        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(cv.bias.dtype)
-        head = cv.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
-
-    def read_gamma(reads, w, name):
-        reads.read_expr(w, src(name).transmute(w.shape, stored(name)), names = name)
-
-    def read_resnet(reads, r, stem):
-        read_gamma(reads, r.norm1.w, stem + ".residual.0.gamma")
-        read_conv(reads, r.conv1, stem + ".residual.2")
-        read_gamma(reads, r.norm2.w, stem + ".residual.3.gamma")
-        read_conv(reads, r.conv2, stem + ".residual.6")
-        if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".shortcut")
-
-    def read_mid(reads, mid, stem):
-        read_resnet(reads, mid.res0, stem + ".0")
-        n = lambda s: stem + ".1." + s
-        read_gamma(reads, mid.norm.w, n("norm.gamma"))
-        for leg, nm in [(mid.to_qkv, "to_qkv"), (mid.proj, "proj")]:
-            wname = n(nm) + ".weight"
-            reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)), names = wname)
-            reads.read(leg.bias, n(nm) + ".bias")
-        read_resnet(reads, mid.res1, stem + ".2")
-
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
-        read_conv(reads, v.post_quant_conv, at("conv2"))
-        conv_head(reads, v.quant_conv, at("conv1"), 2 * c.latent_ch)
-
-        read_conv(reads, v.dec_in, at("decoder.conv1"))
-        read_mid(reads, v.dec_mid, at("decoder.middle"))
-        idx = 0
-        for stage, upc in zip(v.dec_up_res, v.dec_up_conv):
-            for block in stage:
-                read_resnet(reads, block, at("decoder.upsamples.{}".format(idx)))
-                idx += 1
-            if upc != None:
-                read_conv(reads, upc, at("decoder.upsamples.{}.resample.1".format(idx)))
-                idx += 1
-        read_gamma(reads, v.dec_norm.w, at("decoder.head.0.gamma"))
-        read_conv(reads, v.dec_out, at("decoder.head.2"))
-
-        read_conv(reads, v.enc_in, at("encoder.conv1"))
-        idx = 0
-        for stage, dnc in zip(v.enc_dn_res, v.enc_dn_conv):
-            for block in stage:
-                read_resnet(reads, block, at("encoder.downsamples.{}".format(idx)))
-                idx += 1
-            if dnc != None:
-                read_conv(reads, dnc, at("encoder.downsamples.{}.resample.1".format(idx)))
-                idx += 1
-        read_mid(reads, v.enc_mid, at("encoder.middle"))
-        read_gamma(reads, v.enc_norm.w, at("encoder.head.0.gamma"))
-        read_conv(reads, v.enc_out, at("encoder.head.2"))
-
-    def read_te(reads, te):
-        prefix = "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model."
-        reads.read(te.embed, prefix + "embed_tokens.weight")
-        for l, w in enumerate(te.layers):
-            n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.q, n("self_attn.q_proj.weight"))
-            reads.read(w.k, n("self_attn.k_proj.weight"))
-            reads.read(w.v, n("self_attn.v_proj.weight"))
-            reads.read(w.o, n("self_attn.o_proj.weight"))
-            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
-            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
     def read_proj(reads, w, name):
         if not reads.note(w, name):
@@ -149,9 +151,9 @@ def checkpoints_of(c):
     def read(reads, m, p):
         read_dit(reads, m.dit, p)
         if has_prefix("te."):
-            read_te(reads, m.te)
+            read_te(reads, m.te, "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model.")
         if has_prefix("vae."):
-            read_vae(reads, m.vae)
+            read_vae(reads, m.vae, c.latent_ch)
 
     return [
         checkpoint(
