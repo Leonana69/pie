@@ -2,6 +2,7 @@ pub mod blob;
 pub mod forward;
 pub mod frames;
 pub mod grammar;
+pub mod loras;
 pub mod media;
 pub mod model;
 pub mod pipeline;
@@ -78,6 +79,7 @@ pub fn add_to_linker(
     pie::inferlet::pipeline::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::working_set::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::model::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
+    pie::inferlet::loras::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::tokenizer::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::grammar::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::channel::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;

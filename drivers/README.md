@@ -48,7 +48,10 @@ async fn serve(
   for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read), a picture decoded by the VAE its `vae` names
-  where the model is served with more than its own (`-a vaes=...`),
+  where the model is served with more than its own (`-a vaes=...`), and drawn
+  with the LoRAs its `loras` names (`[{"name": "ink", "weight": 0.8}]`), files
+  `ztensor import` wrote into the folder `[runtime] loras_dir` names, read as
+  each request asks (requests naming other LoRAs wait for one another),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip

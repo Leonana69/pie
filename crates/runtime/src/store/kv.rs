@@ -264,6 +264,9 @@ pub struct KvStore {
     /// what every set's own domain is derived under, and what snapshots are
     /// checked against.
     domain: Hash256,
+    /// The LoRAs merged into the model's weights, where any are: what is
+    /// computed under them is keyed apart ([`Self::weights_domain`]).
+    loras: Option<Hash256>,
     /// Each live set's domain, and the scope it asked if it did
     /// ([`crate::policy::share`]).
     scopes: HashMap<WorkingSetId, SetScope>,
@@ -500,6 +503,7 @@ impl KvStore {
             flat: HashMap::new(),
             vm_suspended: HashMap::new(),
             domain: hash::cache_domain(&seed),
+            loras: None,
             scopes: HashMap::new(),
             private_seed: seed,
             private_nonce: 0,
@@ -569,6 +573,20 @@ impl KvStore {
         self.domain = domain;
     }
 
+    /// The weights hold the LoRAs `loras` names from the next pass on; `None`
+    /// for the model's own. What was cached under others stays, and is found
+    /// again once they are back.
+    pub(crate) fn set_loras(&mut self, loras: Option<Hash256>) {
+        self.loras = loras;
+    }
+
+    /// The model's domain, under the LoRAs its weights hold.
+    fn weights_domain(&self) -> Hash256 {
+        self.loras.map_or(self.domain, |loras| {
+            hash::cache_domain(&[self.domain, loras].concat())
+        })
+    }
+
     /// Whether `ws` has keyed nothing yet: no row logged, no page sealed.
     pub(crate) fn unkeyed(&self, ws: WorkingSetId) -> Result<bool, KvStoreError> {
         Ok(self.table.logged(ws)?.1 == 0 && self.table.sealed_prefix(ws)? == 0)
@@ -587,7 +605,7 @@ impl KvStore {
         if !self.prefix_caching && matches!(ask, ShareAs::Scope(..)) {
             return Ok(());
         }
-        let domain = crate::policy::share::domain_now(&self.domain, &ask);
+        let domain = crate::policy::share::domain_now(&self.weights_domain(), &ask);
         let unkeyed = self.unkeyed(ws).map_err(|error| error.to_string())?;
         let Some(entry) = self.scopes.get_mut(&ws) else {
             return Err("share: the working set is gone".to_string());
@@ -642,7 +660,7 @@ impl KvStore {
         let Some(ask) = &entry.share else {
             return Ok((entry.domain, false));
         };
-        let now = crate::policy::share::domain_now(&self.domain, ask);
+        let now = crate::policy::share::domain_now(&self.weights_domain(), ask);
         if now == entry.domain {
             return Ok((now, true));
         }
@@ -662,7 +680,7 @@ impl KvStore {
     fn private_scope(&mut self, ws: WorkingSetId) {
         self.private_nonce += 1;
         let domain = crate::policy::share::private_domain(
-            &self.domain,
+            &self.weights_domain(),
             &self.private_seed,
             self.private_nonce,
         );

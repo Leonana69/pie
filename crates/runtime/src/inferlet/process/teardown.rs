@@ -10,12 +10,16 @@ static QUIESCED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// One process context's place in [`LIVE`], given back where its teardown
 /// ends.
-pub(crate) struct Live(());
+pub(crate) struct Live {
+    /// The LoRAs its fires read the weights with: given back once the last
+    /// of them is done.
+    pub(crate) weights: Option<crate::model::loras::Lease>,
+}
 
 impl Live {
     pub(crate) fn new() -> Live {
         LIVE.fetch_add(1, Ordering::AcqRel);
-        Live(())
+        Live { weights: None }
     }
 }
 

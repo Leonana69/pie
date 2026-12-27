@@ -189,6 +189,9 @@ pub struct RuntimeConfig {
     /// Optional directory where `<language>.wasm` language components live;
     /// `None` searches `<exe_dir>/../share/pie/languages` and `<exe_dir>/languages`.
     pub languages_dir: Option<PathBuf>,
+    /// The folder a request's LoRAs are read from ([`crate::model::loras`]);
+    /// `None` reads none.
+    pub loras_dir: Option<PathBuf>,
     /// Where wasmtime caches compiled code across boots; `None` compiles
     /// every component on every boot.
     pub compile_cache_dir: Option<PathBuf>,
@@ -398,6 +401,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
     crate::policy::share::set_prefix_caching(config.runtime.prefix_caching);
+    crate::model::loras::set_dir(config.runtime.loras_dir.clone());
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,

@@ -233,6 +233,13 @@ impl Config {
         self.sandbox.validate()?;
         self.cluster.validate()?;
         self.offload.validate()?;
+        ensure!(
+            self.runtime.loras_dir.is_none()
+                || (self.offload.listen.is_none()
+                    && self.offload.prefill_min_suffix_tokens.is_none()),
+            "runtime.loras_dir with offload.listen or offload.prefill_min_suffix_tokens: a peer \
+             would compute another worker's passes with weights of its own; leave one out"
+        );
         Ok(())
     }
 
@@ -804,6 +811,11 @@ pub struct RuntimeConfig {
     /// Optional `<language>.wasm` directory; unset searches `<exe_dir>/../share/pie/languages`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages_dir: Option<PathBuf>,
+    /// Optional directory of the LoRAs a request may name (`.zt` files
+    /// `ztensor import` writes of them), read as each request asks, so one laid
+    /// there needs no restart; unset serves the model's own weights alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loras_dir: Option<PathBuf>,
     /// Optional persistent directory for installed inferlets; unset keeps uploads purely in memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferlets_dir: Option<PathBuf>,
@@ -835,6 +847,7 @@ impl Default for RuntimeConfig {
             cache_dir: None,
             models_dir: None,
             languages_dir: None,
+            loras_dir: None,
             inferlets_dir: None,
             snapshot_dir: None,
         }

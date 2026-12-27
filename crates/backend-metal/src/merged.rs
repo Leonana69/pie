@@ -195,7 +195,13 @@ impl Opened {
             let stated = (planes.keys())
                 .filter(|name| objects.get(*name).is_some_and(|o| o.blob.blocks.is_some()))
                 .map(String::as_str);
-            artifact.verify(&stated.collect::<Vec<_>>())?;
+            (artifact.verify(&stated.collect::<Vec<_>>())).map_err(|why| {
+                tracing::warn!(%why, "backend-metal: a LoRA's file is damaged");
+                refused(
+                    path,
+                    "is damaged: its file no longer holds what was written; import it again",
+                )
+            })?;
         }
         Ok(Opened { artifact, planes })
     }
@@ -588,10 +594,10 @@ impl Weights {
             .saturating_sub(beside)
             .saturating_sub(next.as_ref().map_or(0, Recut::bytes));
         if !holds.is_empty() && need > have {
-            return Err(Fault::Ceiling {
-                what: "bytes for the weights these LoRAs change",
-                need,
-                have,
+            return Err(Fault::DoesNotFit {
+                needed: need,
+                room: have,
+                why: "the weights these LoRAs change".into(),
             });
         }
 

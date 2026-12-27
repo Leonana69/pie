@@ -53,6 +53,7 @@ pub mod driver_world {
         with: {
             "pie:inferlet/types@0.3.0": crate::pie::inferlet::types,
             "pie:inferlet/model@0.3.0": crate::pie::inferlet::model,
+            "pie:inferlet/loras@0.3.0": crate::pie::inferlet::loras,
             "pie:inferlet/tokenizer@0.3.0": crate::pie::inferlet::tokenizer,
             "pie:inferlet/pipeline@0.3.0": crate::pie::inferlet::pipeline,
             "pie:inferlet/working-set@0.3.0": crate::pie::inferlet::working_set,
@@ -153,6 +154,10 @@ pub mod model {
 
 pub mod runtime {
     pub use crate::pie::inferlet::system::*;
+}
+
+pub mod loras {
+    pub use crate::pie::inferlet::loras::{Lora, merge};
 }
 
 pub async fn sleep(duration: std::time::Duration) {

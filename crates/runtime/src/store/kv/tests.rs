@@ -57,6 +57,31 @@ fn tests_every_case() {
     idle_cache_goes_to_the_host_and_comes_back_on_a_hit();
     an_exited_owner_holds_its_kv_until_its_working_set_is_released();
     new_weights_find_no_page_the_old_ones_sealed();
+    a_page_sealed_under_loras_is_found_under_them_alone();
+}
+
+/// Weights holding LoRAs find no page sealed under others, and their own
+/// again once they are back; a set that asked to share before they came
+/// keys under them all the same.
+fn a_page_sealed_under_loras_is_found_under_them_alone() {
+    let mut store = KvStore::new(16, h(43));
+    let tokens: Vec<u32> = (0..40).map(|t| 1500 + t).collect();
+    sealed_and_gone(&mut store, &tokens, ProcessId::from_u128(43));
+    let found = |store: &mut KvStore, loras: Option<Hash256>| {
+        store.set_loras(None);
+        let reader = store.create_shared_working_set();
+        store.set_loras(loras);
+        store.pass_domain(reader).expect("a live set");
+        let keys = keys_ahead(store, reader, 0, &tokens);
+        store.release_working_set(reader, store.current_epoch());
+        store.cached_run(&keys).len()
+    };
+    assert_eq!(found(&mut store, None), 2);
+    assert_eq!(found(&mut store, Some(h(1))), 0);
+    sealed_and_gone(&mut store, &tokens, ProcessId::from_u128(44));
+    assert_eq!(found(&mut store, Some(h(1))), 2);
+    assert_eq!(found(&mut store, Some(h(2))), 0);
+    assert_eq!(found(&mut store, None), 2, "kept, and found again");
 }
 
 /// A reload in place rekeys the cache: what the old weights sealed is

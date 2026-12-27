@@ -626,7 +626,7 @@ impl ProcessCtx {
             let fwd: Resource<ForwardPass> = Resource::new_borrow(*rep);
             let _ = self.ctx().table.get(&fwd)?;
         }
-        crate::inferlet::process::ensure_execution_admitted(self).await;
+        crate::inferlet::process::ensure_execution_admitted(self).await?;
         crate::inferlet::process::gate::residency_gate(self).await?;
         let pipeline = self.ctx().table.get(&on)?;
         if !pipeline.scope.is_closed() {
@@ -1441,7 +1441,7 @@ impl ProcessCtx {
                 Err(e) => return Ok(Err(e.coded())),
             };
             let t_register = t0.elapsed();
-            crate::inferlet::process::ensure_bind_admitted(self).await;
+            crate::inferlet::process::ensure_bind_admitted(self).await?;
 
             let decls = prog.bound.container.channels.clone();
             // Each channel as this instance carries it: a row-extent channel

@@ -1,3 +1,4 @@
+pub(crate) mod loras;
 pub mod reload;
 pub use artifact::tokenizers;
 
@@ -326,6 +327,7 @@ pub(crate) fn register_classes(classes: poem_ir::LaneClasses) {
 pub(crate) fn reset() {
     MODEL.clear();
     COVER_FINGERPRINT.clear();
+    loras::reset();
     reload::reset();
 }
 

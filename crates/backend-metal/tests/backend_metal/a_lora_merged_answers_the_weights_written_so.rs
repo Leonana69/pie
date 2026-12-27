@@ -124,7 +124,11 @@ const JOINED: (&str, [&str; 2]) = ("proj", ["q", "v"]);
 fn write(path: &Path, planes: &[(String, [usize; 2], Vec<f32>)]) {
     let mut planes: Vec<_> = planes.iter().collect();
     planes.sort_by_key(|(name, ..)| name);
-    let mut writer = ztensor::Writer::create(path).expect("the container opens");
+    let mut writer = (ztensor::Writer::options()
+        .canonical(false)
+        .blocks(checkpoint::BLOCK_BYTES))
+    .create(path)
+    .expect("the container opens");
     for (name, shape, values) in planes {
         let shape: Vec<u64> = shape.iter().map(|&side| side as u64).collect();
         let join = (name == JOINED.0).then(|| poem::Join {
@@ -476,6 +480,20 @@ fn a_weight_a_lora_changes_is_held_once() {
         again.expect("and the next merges");
         assert!(held(&mut engine, &wide) == want(&[(&ends, 0.25)]));
     }
+
+    // A LoRA whose bytes are not those written is refused, not merged.
+    let mut bytes = std::fs::read(at("middle")).expect("the LoRA's file");
+    let plane = bf16_bytes(&middle[0].a);
+    let at_plane = (bytes.windows(plane.len()))
+        .position(|held| held == plane)
+        .expect("the LoRA's own numbers");
+    bytes[at_plane] ^= 1;
+    std::fs::write(at("damaged"), bytes).expect("a damaged copy");
+    let refused = (engine.weights().expect("a loaded engine's weights"))
+        .merge(&merge(&dir, &[("damaged", 1.0)]))
+        .expect_err("a damaged file");
+    assert!(refused.to_string().contains("damaged"), "{refused}");
+    assert!(held(&mut engine, &wide) == want(&[(&ends, 0.25)]));
 
     // A file written over since the load no longer holds the model to read
     // back: refused, whatever is asked, and the weights are as they were.

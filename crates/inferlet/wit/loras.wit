@@ -1,0 +1,17 @@
+/// The LoRAs a deployment reads from its folder of them (`[runtime]
+/// loras_dir`), merged into the model's own weights.
+interface loras {
+
+    use types.{error};
+
+    /// `name` is its file's in the folder, without the extension; `strength`
+    /// scales what it adds (1: as it was trained).
+    record lora { name: string, strength: f32 }
+
+    /// This process's passes read the weights with `loras` merged in, all of
+    /// them together, until it ends; a process that does not ask reads the
+    /// checkpoint's own. Asked once, before the first pipeline, working set
+    /// or pass; refused after it. Every process reads the one copy of the
+    /// weights, so this waits while others read it with other LoRAs.
+    merge: func(loras: list<lora>) -> result<_, error>;
+}

@@ -374,6 +374,18 @@ impl ProcessCtx {
         self.handles = Some(handles);
     }
 
+    /// Its lease of the weights it reads, once it has asked for or been given
+    /// one ([`super::read_weights`]).
+    pub(crate) fn weights_read(&self) -> Option<&crate::model::loras::Lease> {
+        self.live.as_ref()?.weights.as_ref()
+    }
+
+    pub(crate) fn set_weights_read(&mut self, lease: Option<crate::model::loras::Lease>) {
+        if let Some(live) = &mut self.live {
+            live.weights = lease;
+        }
+    }
+
     pub(crate) fn handles(&mut self) -> Option<&mut crate::handle::Bag> {
         self.handles.as_mut()
     }

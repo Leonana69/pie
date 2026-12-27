@@ -425,8 +425,8 @@ pub(crate) async fn reload_weights(
     Ok(serde_json::from_slice(&answer)?)
 }
 
-/// Adds LoRAs to `scheduler`'s weights, behind every fire queued before.
-#[allow(dead_code, reason = "a request names its LoRAs in a later change")]
+/// Holds `scheduler`'s weights with `merge`'s LoRAs added, behind every fire
+/// queued before.
 pub(crate) async fn merge_loras(
     scheduler: &SchedulerHandle,
     merge: ::engine::lora::Merge,

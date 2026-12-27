@@ -380,7 +380,7 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
         this: Resource<WorkingSet>,
         end: u32,
     ) -> Result<Result<(), String>> {
-        crate::inferlet::process::ensure_bind_admitted(self).await;
+        crate::inferlet::process::ensure_bind_admitted(self).await?;
         crate::inferlet::process::gate::residency_gate(self).await?;
         let (kv_rep, cursor) = {
             let ws = self.ctx().table.get(&this)?;

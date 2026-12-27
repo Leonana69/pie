@@ -283,6 +283,7 @@ fn runtime_config(
             allow_weight_reload: user.server.allow_weight_reload,
             prefix_caching: user.runtime.prefix_caching,
             languages_dir: user.runtime.languages_dir.clone(),
+            loras_dir: user.runtime.loras_dir.clone(),
             compile_cache_dir,
         },
         model,

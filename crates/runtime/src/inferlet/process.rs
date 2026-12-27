@@ -876,9 +876,30 @@ pub(crate) fn reset() {
     residency::reset();
 }
 
-pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
+/// `ctx` reads the weights with `set` merged in until it is torn down. Taken
+/// before any seat, never after, its prewarm permit given back first: one
+/// that waits here holds nothing that a process reading the weights waits
+/// on, or is ordered behind, at a gate.
+pub(crate) async fn read_weights(
+    ctx: &mut ProcessCtx,
+    set: crate::model::loras::Set,
+) -> Result<()> {
+    if crate::model::loras::served() {
+        drop(ctx.take_prewarm_permit());
+    }
+    let lease = said("loras", ctx.id(), crate::model::loras::lease(set)).await?;
+    ctx.set_weights_read(lease);
+    Ok(())
+}
+
+/// Admits `ctx` to bind, reading the model's own weights where it asked for
+/// no LoRAs before.
+pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) -> Result<()> {
     if ctx.execution_admitted() {
-        return;
+        return Ok(());
+    }
+    if ctx.weights_read().is_none() {
+        read_weights(ctx, crate::model::loras::Set::default()).await?;
     }
     let pid = ctx.id();
     if let Some(gate) = BIND_ADMISSION.get().flatten() {
@@ -894,19 +915,20 @@ pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
         }
     }
     drop(ctx.take_prewarm_permit());
+    Ok(())
 }
 
-pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
-    ensure_bind_admitted(ctx).await;
+pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) -> Result<()> {
+    ensure_bind_admitted(ctx).await?;
     if ctx.execution_admitted() {
-        return;
+        return Ok(());
     }
     let started = Instant::now();
     let pid = ctx.id();
     let planner = crate::planner::planner_of(pid);
     let bind = seats_held().get_mut(&pid).and_then(|seat| seat.bind.take());
     let Some(seat) = take_seat(pid, planner.as_deref(), bind, admission_gates()).await else {
-        return;
+        return Ok(());
     };
     let seated = seat.exec.is_some();
     if let Some(gate) = ADMISSION.get().flatten()
@@ -921,6 +943,7 @@ pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
     }
     crate::store::waiting::left(ctx.id());
     crate::policy::report(crate::policy::Event::Started(ctx.id()));
+    Ok(())
 }
 
 #[allow(

@@ -69,6 +69,22 @@ fn asked_vae(name: Option<&str>) -> std::result::Result<Option<&str>, ApiError> 
     }
 }
 
+/// Adds the LoRAs a request names to the weights its passes read, once those
+/// before it that read others are done. Before its first pass, and once all
+/// that can be refused without one is.
+fn with_loras(loras: &[images::Lora]) -> std::result::Result<(), ApiError> {
+    if loras.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<_> = (loras.iter())
+        .map(|lora| inferlet::loras::Lora {
+            name: lora.name.clone(),
+            strength: lora.weight,
+        })
+        .collect();
+    inferlet::loras::merge(&named).map_err(ApiError::openai_server)
+}
+
 /// What a picture is decoded by beside its latent.
 struct Decoder<'a> {
     /// The VAE its request names ([`asked_vae`]); none, the model's own.
@@ -1318,6 +1334,7 @@ async fn generate(
     let (mut width, mut height) = (lw * sc, lh * sc);
     let mut lat = [1, lh, lw, c];
     let mut n = lh * lw;
+    with_loras(&req.loras)?;
     let mut sched = schedule_of(asked_sampler, steps, n).await?;
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());

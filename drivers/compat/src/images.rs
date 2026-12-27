@@ -13,6 +13,9 @@
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
 //! `vae` names the VAE that decodes its pictures, of those the model holds.
+//! `loras` names the LoRAs added to the model's weights while they are drawn,
+//! each `{"name": ..., "weight": ...}` ([`Lora`]); a form states it as the
+//! same JSON.
 //! What asks for a picture this route does not draw is refused by name
 //! (`background: transparent`, `stream`, `partial_images`, a
 //! `output_compression` below 100, `input_fidelity: high`, and another
@@ -30,6 +33,14 @@ pub const MAX_IMAGES: u32 = 10;
 /// The size a request that names none (or `auto`) gets.
 pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
 
+/// A LoRA a request names: how strongly it is added is its `weight`, 1 (as
+/// it was trained) where unstated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lora {
+    pub name: String,
+    pub weight: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
@@ -37,6 +48,8 @@ pub struct ImageRequest {
     pub negative_prompt: Option<String>,
     /// The VAE its pictures are decoded by, where named.
     pub vae: Option<String>,
+    /// The LoRAs its pictures are drawn with, all together.
+    pub loras: Vec<Lora>,
     pub n: u32,
     pub width: u32,
     pub height: u32,
@@ -58,11 +71,12 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 26] = [
+const KEYS: [&str; 27] = [
     "model",
     "prompt",
     "negative_prompt",
     "vae",
+    "loras",
     "n",
     "size",
     "width",
@@ -316,6 +330,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         prompt,
         negative_prompt,
         vae,
+        loras: loras(body)?,
         n,
         width,
         height,
@@ -328,6 +343,43 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         references,
         unread,
     })
+}
+
+/// The `loras` a request names, in order.
+fn loras(body: &Map<String, Value>) -> Result<Vec<Lora>, ApiError> {
+    let wrong = |why: &str| invalid(format!("`loras` {why}"), "loras");
+    let listed = match body.get("loras") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(listed)) => listed,
+        Some(_) => return Err(wrong("must be a list of `{\"name\", \"weight\"}`")),
+    };
+    (listed.iter())
+        .map(|lora| {
+            let lora = (lora.as_object()).ok_or_else(|| wrong("must hold objects"))?;
+            // (a misspelt weight would draw at another strength, unsaid)
+            if let Some(key) = lora
+                .keys()
+                .find(|key| !["name", "weight"].contains(&key.as_str()))
+            {
+                return Err(wrong(&format!(
+                    "holds a LoRA with a `{key}`, which is not read"
+                )));
+            }
+            let name = (lora.get("name").and_then(Value::as_str))
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| wrong("must give each LoRA's `name`"))?;
+            let weight = match lora.get("weight") {
+                None | Some(Value::Null) => 1.0,
+                Some(weight) => (weight.as_f64().map(|weight| weight as f32))
+                    .filter(|weight| weight.is_finite())
+                    .ok_or_else(|| wrong("must give each `weight` as a number"))?,
+            };
+            Ok(Lora {
+                name: name.to_string(),
+                weight,
+            })
+        })
+        .collect()
 }
 
 /// A 400 for a `vae` the model is not served with, naming those it is
@@ -389,6 +441,8 @@ pub fn parse_form<S: Source + ?Sized>(
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
                     },
+                    "loras" => serde_json::from_str(text)
+                        .map_err(|_| invalid("`loras` must be JSON", "loras"))?,
                     _ => Value::String(text.into()),
                 };
                 fields.insert(name.into(), value);
@@ -792,6 +846,49 @@ mod tests {
             let message = refused.body["error"]["message"].as_str().unwrap();
             assert!(message.contains(says), "{message}");
         }
+    }
+
+    #[test]
+    fn loras_are_read_by_name_and_weight() {
+        let lora = |name: &str, weight: f32| Lora {
+            name: name.into(),
+            weight,
+        };
+        let loras = |loras: Value| parse(&json!({"prompt": "x", "loras": loras}));
+        assert_eq!(parse(&json!({"prompt": "x"})).unwrap().loras, []);
+        assert_eq!(loras(Value::Null).unwrap().loras, []);
+        assert_eq!(loras(json!([])).unwrap().loras, []);
+        assert_eq!(
+            loras(json!([{"name": "ink", "weight": 0.8}, {"name": "pixel"}, {"name": "x", "weight": -1}]))
+                .unwrap()
+                .loras,
+            [lora("ink", 0.8), lora("pixel", 1.0), lora("x", -1.0)]
+        );
+        for wrong in [
+            json!("ink"),
+            json!(["ink"]),
+            json!([{"weight": 1}]),
+            json!([{"name": ""}]),
+            json!([{"name": "ink", "weight": "strong"}]),
+            json!([{"name": "ink", "weight": 1e300}]),
+            json!([{"name": "ink", "strength": 0.5}]),
+        ] {
+            let refused = loras(wrong.clone()).expect_err(&wrong.to_string());
+            assert_eq!(refused.status, 400);
+            assert_eq!(refused.body["error"]["param"], "loras", "{wrong}");
+        }
+        let form = |loras: &str| {
+            let part = |name: &str, text: &str| {
+                format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{text}\r\n")
+            };
+            let form = format!("{}{}--b--\r\n", part("prompt", "x"), part("loras", loras));
+            parse_form("multipart/form-data; boundary=b", form.as_bytes())
+        };
+        assert_eq!(
+            form(r#"[{"name": "ink", "weight": 0.5}]"#).unwrap().loras,
+            [lora("ink", 0.5)]
+        );
+        assert_eq!(form("ink").unwrap_err().body["error"]["param"], "loras");
     }
 
     #[test]
