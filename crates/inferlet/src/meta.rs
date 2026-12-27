@@ -358,7 +358,10 @@ pub fn start() -> Result<Start, String> {
 /// A prompt as the text reading `reading` writes it: tokenized by the
 /// model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
 /// `tokens` ids, its output `output` read out: only the row of its last
-/// token where `end_row` (where a CLIP pools), else every row.
+/// token where `end_row` (where a CLIP pools), else every row. Where not
+/// `padded` it is read as many ids as it has, one pad where it has none, and
+/// the rows past them are zeros. `beside` is the encoding whose lane the
+/// reading's own reads, in its group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoding {
     pub reading: String,
@@ -366,6 +369,8 @@ pub struct Encoding {
     pub output: String,
     pub tokens: u32,
     pub end_row: bool,
+    pub padded: bool,
+    pub beside: Option<Box<Encoding>>,
 }
 
 /// What the denoiser's input `input` is made of from a prompt: `blocks` of
@@ -542,6 +547,15 @@ impl Encoding {
                 Some("end") => true,
                 Some(_) => return None,
             },
+            padded: match e.get("pad").and_then(Value::as_str) {
+                None => true,
+                Some("none") => false,
+                Some(_) => return None,
+            },
+            beside: match e.get("beside") {
+                None => None,
+                Some(other) => Some(Box::new(Encoding::of(other)?)),
+            },
         })
     }
 }
@@ -549,8 +563,8 @@ impl Encoding {
 impl Condition {
     /// Each denoiser input a prompt makes that `meta` states
     /// (`conditions`: a list of `{input, blocks, width}`, each block a list
-    /// of `{reading, tokenizer, output, tokens, rows}`), in the order it
-    /// states them; empty where it states none, or one unreadably.
+    /// of `{reading, tokenizer, output, tokens, rows, pad, beside}`), in the
+    /// order it states them; empty where it states none, or one unreadably.
     #[must_use]
     pub fn all_of(meta: &Value) -> Vec<Condition> {
         let Some(Value::Array(conditions)) = meta.get("conditions") else {
