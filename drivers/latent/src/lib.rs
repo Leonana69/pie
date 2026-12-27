@@ -59,17 +59,66 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     Ok(())
 }
 
+/// The VAE a request names (`vae`), one the model holds: a value of its `vae`
+/// switch, which a model holding its own alone does not declare.
+fn asked_vae(name: Option<&str>) -> std::result::Result<Option<&str>, ApiError> {
+    let held = model::switch("vae").map_or_else(Vec::new, |switch| switch.values);
+    match name {
+        Some(name) if !held.iter().any(|vae| vae == name) => Err(images::vae_refused(name, &held)),
+        name => Ok(name),
+    }
+}
+
+/// What a picture is decoded by beside its latent.
+struct Decoder<'a> {
+    /// The VAE its request names ([`asked_vae`]); none, the model's own.
+    vae: Option<&'a str>,
+    /// The rows the decode appends that the program embeds by id, a lane a
+    /// stream beside the picture's in its group ([`video::decode_streams`]).
+    appended: Vec<(String, u32)>,
+    /// Whether a lane of the decode holds state.
+    stateful: bool,
+}
+
+impl<'a> Decoder<'a> {
+    /// The decoder of a request naming `vae`, its picture's lane holding
+    /// state where `stateful`.
+    fn of(vae: Option<&'a str>, mut stateful: bool) -> Result<Decoder<'a>> {
+        let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
+            lane("vae.decode", name).is_ok()
+        })?;
+        for (name, _) in &appended {
+            stateful |= lane("vae.decode", name)?.state;
+        }
+        Ok(Decoder {
+            vae,
+            appended,
+            stateful,
+        })
+    }
+
+    /// Lane `at` of `pass` decoding `stream`.
+    fn on(&self, pass: &ForwardPass, at: u32, stream: &str) -> Result<()> {
+        on(pass, at, "vae.decode", stream)?;
+        if let Some(vae) = self.vae {
+            pass.switch(at, "vae", vae)?;
+        }
+        Ok(())
+    }
+}
+
 /// A decode pass's `pictures` (tiles of one, or the whole), a group each:
 /// the picture's lane, then a lane for each stream of the rows its decode
-/// appends beside it (`appended`, [`video::decode_streams`]), of its ids
+/// appends beside it (`decoder.appended`), of its ids
 /// `0..n`, the program embedding them. The lanes a picture takes, `1 +`
 /// the streams'; picture `k`'s first is `k` times that.
-fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -> Result<u32> {
+fn decode_lanes(pass: &ForwardPass, decoder: &Decoder<'_>, pictures: u32) -> Result<u32> {
+    let appended = &decoder.appended;
     let per = 1 + appended.len() as u32;
     let (mut ids, mut indptr) = (Vec::new(), vec![0u32]);
     for k in 0..pictures {
         let first = k * per;
-        on(pass, first, "vae.decode", "latents")?;
+        decoder.on(pass, first, "latents")?;
         if appended.is_empty() {
             continue;
         }
@@ -77,7 +126,7 @@ fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -
         indptr.push(indptr[indptr.len() - 1]);
         for (i, (name, n)) in appended.iter().enumerate() {
             let at = first + 1 + i as u32;
-            on(pass, at, "vae.decode", name)?;
+            decoder.on(pass, at, name)?;
             pass.group(at, k)?;
             ids.extend(0..*n as i32);
             indptr.push(indptr[indptr.len() - 1] + n);
@@ -87,20 +136,6 @@ fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -
         pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
     }
     Ok(per)
-}
-
-/// The rows the decode appends that the program embeds by id, a lane a
-/// stream beside the picture's in its group, and whether a lane of the
-/// decode holds state (`stateful`, its picture's lane's).
-fn decode_appended(stateful: bool) -> Result<(Vec<(String, u32)>, bool)> {
-    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
-        lane("vae.decode", name).is_ok()
-    })?;
-    let mut stateful = stateful;
-    for (name, _) in &appended {
-        stateful |= lane("vae.decode", name)?.state;
-    }
-    Ok((appended, stateful))
 }
 
 /// A decode pass's state, where a lane of it holds any: a set a lane.
@@ -1188,6 +1223,7 @@ async fn generate(
     // Each picture a clip of one frame, beside its prompt's `context` lane.
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
+    let asked_vae = asked_vae(req.vae.as_deref())?;
     let vae = lane("vae.decode", "latents")?;
     // A size past the latents a reading reads a lane is the request's to
     // fix. The bound is what this deployment seats (its input's `most`);
@@ -1510,7 +1546,7 @@ async fn generate(
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
-    let (appended, stateful) = decode_appended(vae.state)?;
+    let decoder = Decoder::of(asked_vae, vae.state)?;
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
@@ -1519,7 +1555,7 @@ async fn generate(
                 &tiling,
                 x,
                 [lh, lw, c],
-                (&appended, stateful, one_fire),
+                (&decoder, one_fire),
                 colours,
                 &mut trace,
             )
@@ -1531,8 +1567,7 @@ async fn generate(
             pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
-        let (pixels, _held) =
-            decode_whole(&pipe, x, [lh, lw, c], (&appended, stateful), colours, sc)?;
+        let (pixels, _held) = decode_whole(&pipe, x, [lh, lw, c], &decoder, colours, sc)?;
         if let Some(trace) = &mut trace {
             trace.passes.push("vae.decode".into());
         }
@@ -1552,20 +1587,20 @@ async fn generate(
 /// `vae.decode` on `pipe`: its RGB pixels, `[lh * sc * lw * sc, 3]` in the
 /// model's own range, [-1, 1], `sc` pixels a latent a side; a decoder
 /// reading out `colours` past 3 has the rest left out. Beside it in its
-/// group, the rows its decode appends (`appended`, [`decode_appended`]).
+/// group, the rows its decode appends (`decoder`).
 /// The working sets it returns hold a stateful decoder's state until its
 /// pixels are read.
 fn decode_whole(
     pipe: &Pipeline,
     x: Channel,
     [lh, lw, c]: [u32; 3],
-    (appended, stateful): (&[(String, u32)], bool),
+    decoder: &Decoder<'_>,
     colours: u32,
     sc: u32,
 ) -> std::result::Result<(Channel, Vec<WorkingSet>), Failed> {
     let pass = ForwardPass::new();
-    let lanes = decode_lanes(&pass, appended, 1)?;
-    let sets = decode_state(&pass, lanes, stateful)?;
+    let lanes = decode_lanes(&pass, decoder, 1)?;
+    let sets = decode_state(&pass, lanes, decoder.stateful)?;
     let frame = Channel::new([lh, lw, c], dtype::f32).queued();
     pass.input(0, "latents", &frame)?;
     pass.prologue(move || {
@@ -1596,14 +1631,14 @@ fn decode_whole(
 /// tile at a time as the model's meta states its release tiles it
 /// ([`tile`]): a row of tiles as many a fire of `vae.decode` as the load
 /// seats it (`one_fire`, latents), each beside the rows its decode appends
-/// (`appended`) in its own group, read back and blended into its
+/// (`decoder`) in its own group, read back and blended into its
 /// neighbours, the picture made of the blend.
 async fn decode_tiled(
     pipe: &Pipeline,
     tiling: &tile::Tiling,
     x: Channel,
     [lh, lw, c]: [u32; 3],
-    (appended, stateful, one_fire): (&[(String, u32)], bool, Option<u32>),
+    (decoder, one_fire): (&Decoder<'_>, Option<u32>),
     colours: u32,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<inferlet::frames::Frames, Failed> {
@@ -1617,7 +1652,7 @@ async fn decode_tiled(
         values: vec![0.0; (height * width * 3) as usize],
     };
     // As many tiles a fire as it seats, beside the rows each appends.
-    let beside: u32 = appended.iter().map(|(_, n)| n).sum();
+    let beside: u32 = decoder.appended.iter().map(|(_, n)| n).sum();
     let mut above: Option<Vec<tile::Pixels>> = None;
     for row in tiling.tiles(lh, lw) {
         let mut decoded = Vec::with_capacity(row.len());
@@ -1625,8 +1660,8 @@ async fn decode_tiled(
         let fits = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
         for chunk in row.chunks(fits as usize) {
             let pass = ForwardPass::new();
-            let per = decode_lanes(&pass, appended, chunk.len() as u32)?;
-            let _sets = decode_state(&pass, per * chunk.len() as u32, stateful)?;
+            let per = decode_lanes(&pass, decoder, chunk.len() as u32)?;
+            let _sets = decode_state(&pass, per * chunk.len() as u32, decoder.stateful)?;
             let mut parts = Vec::with_capacity(chunk.len());
             let mut outs = Vec::with_capacity(chunk.len());
             for (k, t) in chunk.iter().enumerate() {

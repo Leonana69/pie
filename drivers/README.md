@@ -47,7 +47,8 @@ async fn serve(
   `/v1/images/edits` (its pictures read in the model's `reference` stream;
   for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
-  states, its prompt not read),
+  states, its prompt not read), a picture decoded by the VAE its `vae` names
+  where the model is served with more than its own (`-a vaes=...`),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip

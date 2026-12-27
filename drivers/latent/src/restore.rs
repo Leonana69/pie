@@ -28,7 +28,7 @@ use compat::images::ImageRequest;
 use inferlet::latent::prelude::*;
 use serde_json::Value;
 
-use crate::{Failed, MORE_MEMORY, decode_appended, decode_whole, lane, on, reference, video};
+use crate::{Decoder, Failed, MORE_MEMORY, asked_vae, decode_whole, lane, on, reference, video};
 
 /// A one-step restorer's statement in its meta (`latent.restore`).
 #[derive(Debug, Clone, PartialEq)]
@@ -382,7 +382,7 @@ pub async fn draw(
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
-    let (appended, stateful) = decode_appended(decode.state)?;
+    let decoder = Decoder::of(asked_vae(req.vae.as_deref())?, decode.state)?;
 
     // The source's pixels, [-1, 1], padded to a tile by its edge pixels.
     let source: Vec<f32> = (picture.encode(inferlet::frames::ImageFormat::RawRgb8, None)?)
@@ -430,14 +430,8 @@ pub async fn draw(
                 let all = Channel::from_shaped([1, tile * tile * 3], pixels);
                 let x = reference::encode_pixels(&pipe, all, [tile, tile]).await?;
                 let stepped = step(&pipe, x, [lt, c], &restore.index, baked, t)?;
-                let (decoded, held) = decode_whole(
-                    &pipe,
-                    stepped,
-                    [lt, lt, c],
-                    (&appended, stateful),
-                    colours,
-                    sc,
-                )?;
+                let (decoded, held) =
+                    decode_whole(&pipe, stepped, [lt, lt, c], &decoder, colours, sc)?;
                 Some(Submitted {
                     cell: (r, col),
                     decoded,

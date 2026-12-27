@@ -872,6 +872,40 @@ fn each_video_decoder_reads_the_streams_its_meta_appends() {
     }
 }
 
+/// A program holding VAEs beside its own is asked for one by its `vae` switch, its own where
+/// a lane names none; each is another VAE of its own's very weights. One holding none declares
+/// no such switch.
+#[test]
+fn a_program_of_named_vaes_chooses_one_by_a_switch() {
+    for (alone, beside) in [
+        (
+            "sdxl(size=base_1p0)",
+            "sdxl(size=base_1p0, vaes=soft+sharp)",
+        ),
+        ("sd15(size=base)", "sd15(size=base, vaes=soft+sharp)"),
+    ] {
+        let traced = |entry: &str| {
+            (opened(entry).trace(entry, Platform::Cuda, &Knobs::default()))
+                .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+        };
+        assert!(traced(alone).facts.check("vae", "default").is_err());
+        let facts = traced(beside).facts;
+        for vae in ["default", "soft", "sharp"] {
+            (facts.check("vae", vae)).unwrap_or_else(|e| panic!("{beside}: {e}"));
+        }
+        let program = opened(beside);
+        let weights = (program.declared_weights(&Knobs::default(), &[])).expect("its weights");
+        let under = |prefix: &str| -> BTreeSet<(String, Vec<u64>)> {
+            (weights.iter())
+                .filter_map(|w| Some((w.name.strip_prefix(prefix)?.to_string(), w.shape.clone())))
+                .collect()
+        };
+        assert!(!under("vae.").is_empty());
+        assert_eq!(under("vae."), under("vaes.soft."));
+        assert_eq!(under("vae."), under("vaes.sharp."));
+    }
+}
+
 /// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
 /// model states it (`text.pad`), never left unstated.
 #[test]

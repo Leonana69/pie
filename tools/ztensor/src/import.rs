@@ -13,13 +13,11 @@ use checkpoint::file::serve::{
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
-use checkpoint::types::{
-    CheckpointFormat, DType, Encoding, FileId, TensorDecl, TensorId, Visibility,
-};
+use checkpoint::types::{CheckpointFormat, DType, Encoding, TensorDecl, TensorId};
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
-pub const AUX_PREFIX: &str = "aux.";
+use crate::overlay::{Overlay, VaeArg};
 
 pub(crate) fn pie_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -29,6 +27,8 @@ pub(crate) fn pie_version() -> &'static str {
 pub struct ImportOptions {
     pub source: String,
     pub aux: Option<String>,
+    /// The VAEs imported in place of the release's, or beside it (`--vae`).
+    pub vaes: Vec<VaeArg>,
     /// The program imported to a target (`--arch`); none named, the entry
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
@@ -183,6 +183,21 @@ fn serve_spec_at(
     Ok(stem)
 }
 
+/// `spec` holding the VAEs `names` beside its own (its argument `vaes`).
+fn holding_vaes(mut spec: SpecTarget, names: &[&str]) -> Result<SpecTarget> {
+    spec.arch.args.set("vaes", poem::Arg::Str(names.join("+")));
+    spec.arch
+        .open_with_importer(spec.importer.as_deref())
+        .map_err(|why| {
+            anyhow!(
+                "--vae NAME=PATH: `{}` is not built with a VAE beside its own: {}",
+                spec.arch.file,
+                why.0
+            )
+        })?;
+    Ok(spec)
+}
+
 pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
     // The deployment imported to and the architecture `--arch` and `-a`
     // name, what the import's own check serves the artifact by again.
@@ -217,7 +232,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         None => parse_metadata(&source.path),
     }
     .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?;
-    let onto_artifact = args.aux.is_some()
+    let onto_artifact = (args.aux.is_some() || !args.vaes.is_empty())
         && metadata
             .files
             .iter()
@@ -229,19 +244,36 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     if onto_artifact {
         bail!(
-            "{}: a head is laid over the checkpoint an artifact is imported from, not over the \
-             artifact: import that checkpoint again with `--aux`",
+            "{}: a head or a VAE is laid over the checkpoint an artifact is imported from, not \
+             over the artifact: import that checkpoint again with `--aux` or `--vae`",
             crate::ui::short_path(&source.path)
         );
     }
-    let overlay = match &args.aux {
+    let head = match &args.aux {
         Some(spec) => {
             let head = resolve_source(spec)?;
             source.origin = format!("{} +aux {}", source.origin, head.origin);
-            Some(stage_overlay(&head, &out_file)?)
+            Some(Overlay::head(&head, &out_file)?)
         }
         None => None,
     };
+    let mut vaes = Vec::new();
+    for (at, VaeArg { name, path }) in args.vaes.iter().enumerate() {
+        if args.vaes[..at].iter().any(|before| before.name == *name) {
+            match name {
+                Some(name) => bail!("--vae: two VAEs are named `{name}`"),
+                None => bail!(
+                    "--vae: one VAE stands in place of the release's; name another to hold it \
+                     beside (`--vae NAME=PATH`)"
+                ),
+            }
+        }
+        let vae = resolve_source(path)?;
+        let stated = name.as_ref().map(|name| format!("{name}="));
+        let stated = stated.unwrap_or_default();
+        source.origin = format!("{} +vae {stated}{}", source.origin, vae.origin);
+        vaes.push(Overlay::vae(&vae, name.as_deref(), &out_file)?);
+    }
     let source = source;
 
     if metadata
@@ -259,14 +291,23 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         )));
     }
     let mut opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
-    if let Some(overlay) = &overlay {
-        let head = ztensor::Source::open(&overlay.path)
-            .with_context(|| format!("open {}", overlay.path.display()))?;
-        opened = ztensor::Source::merge(vec![opened, head])
-            .with_context(|| "merge the overlay into the checkpoint's name space")?;
-        merge_metadata(&mut metadata, overlay.metadata.clone());
+    for overlay in head.iter().chain(&vaes) {
+        opened = overlay.over(opened, &mut metadata)?;
     }
     let metadata = metadata;
+    // The VAEs it holds beside its own are the program's to state, so one its
+    // weights name is opened again holding them.
+    let named_vaes: Vec<&str> = args.vaes.iter().filter_map(|v| v.name.as_deref()).collect();
+    let as_stored = match (as_stored, named_vaes.is_empty()) {
+        (spec, true) => spec,
+        (Some(spec), false) => Some(holding_vaes(spec, &named_vaes)?),
+        (None, false) => {
+            let (_, arch) = identified(&source, &opened, &metadata)?;
+            picked = "identified by its weights; `--arch` names another".to_string();
+            let importer = None;
+            Some(holding_vaes(SpecTarget { arch, importer }, &named_vaes)?)
+        }
+    };
     if let Some(mut spec) = as_stored {
         if let Some(args) = args_told(&spec, &source, &opened, &metadata)? {
             picked = format!("named by --arch, the checkpoint telling {args}");
@@ -397,6 +438,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .map_err(|err| anyhow!("{deployment}: the contract does not fit this checkpoint: {err}"))?;
     let split = split_contract(&contract, &landing, &metadata)?;
     let read = read_of(&contract, &consulted);
+    if vaes
+        .iter()
+        .any(|vae| !read.iter().any(|name| vae.holds(name)))
+    {
+        bail!("`{deployment}` reads no VAE, so `--vae` has nothing to stand in place of");
+    }
     let left_out = Unread::of(&metadata, &read, &source.path);
     let unread = left_out.count();
     eprintln!(
@@ -471,7 +518,11 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         }
     }
     meta.push((CONFIG_OBJECT.to_string(), ztensor::vocab::CONFIG, config));
-    for (folder, bytes) in carry_component_configs(&source)? {
+    let mut component_configs = carry_component_configs(&source)?;
+    for vae in &vaes {
+        vae.configs_over(&mut component_configs)?;
+    }
+    for (folder, bytes) in component_configs {
         let object = component_config_object(&folder);
         eprintln!(
             "convert: carrying the {folder} component's config.json ({} bytes) as {object}",
@@ -666,7 +717,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         Ok(bytes)
     })();
     drop(spool);
-    drop(overlay);
+    drop((head, vaes));
     let written_bytes = match write_res {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -891,92 +942,6 @@ impl Unread {
         if let Some(sentence) = self.sentence() {
             eprintln!("{sentence}");
         }
-    }
-}
-
-struct Overlay {
-    path: PathBuf,
-    metadata: Metadata,
-}
-
-impl Drop for Overlay {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn stage_overlay(head: &Source, out_file: &Path) -> Result<Overlay> {
-    let metadata = parse_metadata(&head.path)
-        .map_err(|err| anyhow!("cannot read {}: {err}", head.path.display()))?;
-    if let Some(parent) = out_file.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    let path = out_file.with_extension("aux.zt");
-    let mut writer = Writer::create(&path, &BTreeMap::new())
-        .map_err(|err| anyhow!("cannot stage the overlay at {}: {err}", path.display()))?;
-    let groups = checkpoint::file::read::parse_groups(&head.path)
-        .map_err(|err| anyhow!("cannot read {}: {err}", head.path.display()))?;
-    for (object, planes) in groups {
-        let planes = planes.into_iter().map(|name| format!("{AUX_PREFIX}{name}"));
-        writer
-            .group(format!("{AUX_PREFIX}{object}"), planes)
-            .map_err(|err| anyhow!("cannot stage '{object}': {err}"))?;
-    }
-    let mut tensors: Vec<&RawTensor> = metadata.weights().collect();
-    tensors.sort_by_cached_key(|raw| writer.order_key(&format!("{AUX_PREFIX}{}", raw.name)));
-    let mut copied = 0u64;
-    for (id, raw) in tensors.iter().enumerate() {
-        let file = metadata
-            .files
-            .iter()
-            .find(|file| file.id == raw.file_id)
-            .ok_or_else(|| anyhow!("'{}' points at a file the overlay lacks", raw.name))?;
-        let mut bytes = vec![0u8; usize::try_from(raw.span_bytes)?];
-        std::fs::File::open(&file.path)
-            .and_then(|f| read_exact_at(&f, &mut bytes, raw.file_offset))
-            .with_context(|| format!("cannot read '{}' from {}", raw.name, file.path))?;
-        let decl = TensorDecl {
-            id: TensorId(u32::try_from(id)?),
-            name: format!("{AUX_PREFIX}{}", raw.name),
-            shape: raw.shape.clone(),
-            encoding: raw.encoding.clone(),
-            alignment: 1,
-            visibility: Visibility::default(),
-        };
-        writer
-            .add_tensor(&decl, &bytes)
-            .map_err(|err| anyhow!("cannot stage '{}': {err}", decl.name))?;
-        copied += raw.span_bytes;
-    }
-    writer
-        .finish()
-        .map_err(|err| anyhow!("cannot stage the overlay: {err}"))?;
-    let staged = checkpoint::file::zt::parse(&path)
-        .map_err(|err| anyhow!("cannot read back {}: {err}", path.display()))?;
-    eprintln!(
-        "convert: overlaying {} tensor(s) ({}) from {} under `{AUX_PREFIX}`",
-        tensors.len(),
-        crate::ui::bytes(copied),
-        crate::ui::short_path(&head.path),
-    );
-    Ok(Overlay {
-        path,
-        metadata: staged,
-    })
-}
-
-fn merge_metadata(base: &mut Metadata, extra: Metadata) {
-    let files = u32::try_from(base.files.len()).expect("a file count inside u32");
-    let tensors = u32::try_from(base.tensors.len()).expect("a tensor count inside u32");
-    for mut file in extra.files {
-        file.id = FileId(file.id.0 + files);
-        base.files.push(file);
-    }
-    for mut tensor in extra.tensors {
-        tensor.id = TensorId(tensor.id.0 + tensors);
-        tensor.file_id = FileId(tensor.file_id.0 + files);
-        base.tensors.push(tensor);
     }
 }
 
@@ -1255,13 +1220,13 @@ fn remove_cache_file(path: &Path) -> Result<()> {
 use checkpoint::consume::{SourceLedger, release};
 
 #[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, at)
 }
 
 #[cfg(windows)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut done = 0usize;
     while done < buf.len() {
@@ -2506,6 +2471,7 @@ impl TensorSink for Handoff<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use checkpoint::types::{FileId, Visibility};
 
     #[test]
     fn an_entry_at_a_size_is_named_by_its_file_and_that_size() {

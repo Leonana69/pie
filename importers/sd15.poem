@@ -5,6 +5,7 @@
 load("./lib/codec.poem", "told")
 load("../models/sd15.poem", "config")
 load("./lib/staged.poem", "via")
+load("../models/lib/vae.poem", "vae_names")
 
 def checkpoints_of(c):
 
@@ -146,8 +147,8 @@ def checkpoints_of(c):
                 reads.read(leg.bias, n(nm) + ".bias")
             read_vae_resnet(reads, mid.res1, stem + ".block_2")
 
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
+    def read_vae(reads, v, p):
+        at = lambda tail: p + tail
         read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
         conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
         diffusers = has(at("decoder.mid_block.resnets.0.conv1.weight"))
@@ -190,12 +191,19 @@ def checkpoints_of(c):
         elif has("text_encoder.text_model.embeddings.token_embedding.weight"):
             read_clip(reads, m.te, "text_encoder.")
         if has_prefix("vae."):
-            read_vae(reads, m.vae)
+            read_vae(reads, m.vae, "vae.")
+        # Those held beside the model's own (`ztensor import --vae NAME=PATH`).
+        for name in vae_names(c.vaes):
+            read_vae(reads, getattr(m.vaes, name), "vaes.{}.".format(name))
 
+    # The scale of the latents each VAE decodes: SDXL's has SD 1.5's very shapes.
+    held = ["vae"] + ["vaes." + name for name in vae_names(c.vaes)]
+    states = {vae + ".scaling_factor": c.vae_scale for vae in held}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda chk: (
                 (
                     has("unet.down_blocks.3.resnets.0.conv1.weight")

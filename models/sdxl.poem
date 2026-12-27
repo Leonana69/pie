@@ -17,7 +17,7 @@ load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
-load("./lib/vae.poem", "vae")
+load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sdxl(c, kv = dtype.bf16):
     """The Stable Diffusion XL model of dimensions `c`."""
@@ -49,6 +49,7 @@ def sdxl(c, kv = dtype.bf16):
     sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1024, "height": 1024}, "timestep_spacing": c.spacing}
     at_default = default_voxels(sampling, 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
+    autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default)
     s = struct(
         unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents, context = c.te1_max_pos, pair = True, latents_default = at_default),
         te1 = clip_encoder(
@@ -77,7 +78,8 @@ def sdxl(c, kv = dtype.bf16):
             with_proj = True,
             readout = "split",
         ),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default),
+        vae = autoencoder(),
+        vaes = named_vaes(c.vaes, autoencoder),
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = CLIP_G_TOKENIZER,
     )
@@ -90,7 +92,7 @@ def sdxl(c, kv = dtype.bf16):
         s.te1(reading("text"))
         s.te2(reading("text_2"))
         s.unet(reading("denoise"))
-        s.vae(reading("vae.decode"), reading("vae.encode"))
+        chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     return program(
         s,
@@ -173,6 +175,8 @@ SIZES = {
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_scale = 0.13025,
+        # The VAEs held beside its own, by name (`-a vaes=soft+sharp`).
+        vaes = "",
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

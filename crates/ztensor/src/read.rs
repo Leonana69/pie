@@ -404,6 +404,14 @@ impl Source {
         })
     }
 
+    /// This source less the tensors whose name `left_out` holds of.
+    #[must_use]
+    pub fn without(mut self, left_out: impl Fn(&str) -> bool) -> Source {
+        self.catalog.retain(|name| !left_out(name));
+        self.clashed.retain(|name, _| !left_out(name));
+        self
+    }
+
     /// `model` with the containers `beside` it (sidecars a user writes next
     /// to a release) for the names the model does not hold: the model wins
     /// a name it shares with one, and a name two of them hold is left out,

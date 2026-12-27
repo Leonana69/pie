@@ -10,6 +10,7 @@ load("./lib/codec.poem", "told")
 load("../models/sdxl.poem", "config")
 load("./lib/staged.poem", "via")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
+load("../models/lib/vae.poem", "vae_names")
 
 # Where Stability's single file keeps each part.
 SINGLE_FILE = struct(
@@ -115,6 +116,11 @@ def checkpoints_of(c):
         read_gn(reads, v.enc_norm, at("encoder.conv_norm_out" if diffusers else "encoder.norm_out"))
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
 
+    # Those held beside the model's own (`ztensor import --vae NAME=PATH`).
+    def read_named_vaes(reads, m):
+        for name in vae_names(c.vaes):
+            read_vae(reads, getattr(m.vaes, name), "vaes.{}.".format(name))
+
     def unet_prefix():
         if has("unet.down_blocks.0.resnets.0.conv1.weight"):
             return "unet."
@@ -132,6 +138,7 @@ def checkpoints_of(c):
             read_clip(reads, m.te2, "te2.")
         if has_prefix("vae."):
             read_vae(reads, m.vae, "vae.")
+        read_named_vaes(reads, m)
 
     def read_single_file(reads, m):
         at = SINGLE_FILE
@@ -143,13 +150,21 @@ def checkpoints_of(c):
             read_clip(reads, m.te1, at.te1)
         if has_prefix(at.te2):
             read_open_clip(reads, m.te2, at.te2)
-        if has_prefix(at.vae):
-            read_vae(reads, m.vae, at.vae)
+        # One imported in place of the file's own (`ztensor import --vae`) is
+        # a component of its own, as a pipeline's is.
+        vae = "vae." if has_prefix("vae.") else at.vae
+        if has_prefix(vae):
+            read_vae(reads, m.vae, vae)
+        read_named_vaes(reads, m)
 
+    # The scale of the latents each VAE decodes: SD 1.5's has SDXL's very shapes.
+    held = ["vae"] + ["vaes." + name for name in vae_names(c.vaes)]
+    states = {vae + ".scaling_factor": c.vae_scale for vae in held}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             # Its embedding of sizes and pooled text: SD 1.5 holds the same
             # block names.
             recognizes = lambda chk: any([
@@ -161,6 +176,7 @@ def checkpoints_of(c):
         checkpoint(
             "hf",
             told = told,
+            states = states,
             # The same embedding, as Stability's code names it.
             recognizes = lambda chk: (
                 has(SINGLE_FILE.unet + "input_blocks.0.0.weight")

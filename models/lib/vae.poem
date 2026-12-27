@@ -2,7 +2,8 @@
 # (`load("//lib/vae.poem", ...)`): the spatial GroupNorm, the ResNet block
 # over a 2D grid or a causal 3D one, the ResNet-attention-ResNet mid block,
 # the up and down stages, and the AutoencoderKL that decodes latents to
-# pixels and encodes pixels to latents.
+# pixels and encodes pixels to latents; and the VAEs a program holds beside its
+# own, one of them chosen by a lane (`named_vaes`, `chosen_vae`).
 #
 # A block normalizes with GroupNorm where it is given `groups`, and with a
 # per-channel RMSNorm where it is not. Its convolutions hold bf16 taps beside
@@ -267,3 +268,37 @@ def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, q
         output("pixels", (mf * scale).cast(mean.dtype), grid = egrid)
 
     return module(s, forward)
+
+# What the `vae` switch reads where a lane names none: the model's own.
+OWN_VAE = "default"
+
+def vae_names(stated):
+    """The names of the VAEs a program holds beside its own, as its argument
+    `vaes` states them (`-a vaes=soft+sharp`; empty, none). A program's
+    spelling holds them, so a name is a word of it."""
+    names = stated.split("+") if stated else []
+    for name in names:
+        if not name[:1].isalpha() or not all([c.isalnum() or c == "_" for c in name.elems()]):
+            fail("a VAE is named in letters, digits and `_`, a letter first, not `{}`".format(name))
+        if name == OWN_VAE:
+            fail("`{}` is the model's own VAE: name another by another name".format(name))
+        if len([other for other in names if other == name]) > 1:
+            fail("two VAEs are named `{}`".format(name))
+    return names
+
+def named_vaes(stated, make):
+    """A VAE `make()` makes for each of `vae_names(stated)`, in the field of
+    its name."""
+    return struct(**{name: make() for name in vae_names(stated)})
+
+def chosen_vae(own, named, decode_arm, encode_arm):
+    """Decodes and encodes each lane by the VAE its `vae` switch names, of
+    those `named` holds (`named_vaes`), or by the model's `own`. Where it holds
+    none there is no such switch."""
+    if not dir(named):
+        own(decode_arm, encode_arm)
+        return
+    switch("vae", [OWN_VAE] + dir(named))
+    for name, by in [(OWN_VAE, own)] + [(name, getattr(named, name)) for name in dir(named)]:
+        chosen = fact.switch("vae", name)
+        by(decode_arm.on(chosen), encode_arm.on(chosen))

@@ -5,6 +5,7 @@ use daemon::ui;
 mod check;
 mod facts;
 mod import;
+mod overlay;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -85,6 +86,15 @@ pub struct ImportArgs {
     /// Optional auxiliary head checkpoint directory (`mtp`, `dflash`, `eagle`, ...).
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
+
+    /// A VAE imported in place of the release's, or under a `NAME` beside it,
+    /// for each picture to choose by that name (`"vae": "NAME"`; serve it with
+    /// `-a vaes=NAME+...`). Its file (as diffusers or as Stability's code names
+    /// its tensors), its folder, or a whole checkpoint whose VAE it is. It
+    /// decodes the same latents as the release's, so it is one made for this
+    /// model's family. Repeatable.
+    #[arg(long = "vae", value_name = "[NAME=]PATH")]
+    pub vaes: Vec<overlay::VaeArg>,
 
     /// The architecture the checkpoint is imported for: a model file
     /// (`qwen35.poem`, one of `share/pie/models`) or a path to one. None
@@ -463,6 +473,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
+                vaes: args.vaes,
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 precision: args.precision,
                 out: args.out,

@@ -231,7 +231,8 @@ fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(found)
 }
 
-fn json_file(path: &Path) -> Result<Value, Error> {
+/// The JSON file at `path`, as the attribute value a source carries.
+pub fn json_file(path: &Path) -> Result<Value, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|why| Error::Checkpoint(format!("cannot read {}: {why}", path.display())))?;
     let json: serde_json::Value = serde_json::from_str(&text)

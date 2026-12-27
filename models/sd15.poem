@@ -16,7 +16,7 @@ load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
-load("./lib/vae.poem", "vae")
+load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sd15(c, kv = None):
     """The Stable Diffusion 1.5 model of dimensions `c`."""
@@ -50,10 +50,12 @@ def sd15(c, kv = None):
     sampling = {"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}
     at_default = default_voxels(sampling, 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
+    autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default)
     s = struct(
         unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default),
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default),
+        vae = autoencoder(),
+        vaes = named_vaes(c.vaes, autoencoder),
         tokenizer = CLIP_L_TOKENIZER,
     )
 
@@ -67,7 +69,7 @@ def sd15(c, kv = None):
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
         s.unet(reading("denoise"))
-        s.vae(reading("vae.decode"), reading("vae.encode"))
+        chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     return program(
         s,
@@ -134,6 +136,8 @@ SIZES = {
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_scale = 0.18215,
+        # The VAEs held beside its own, by name (`-a vaes=soft+sharp`).
+        vaes = "",
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

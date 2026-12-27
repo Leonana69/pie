@@ -652,6 +652,190 @@ fn sdxl_single_file_of_another_schedule_is_refused() {
     });
 }
 
+/// The single file with a VAE imported in place of its own (`ztensor import
+/// --vae`): the VAE is read where a pipeline's is, as diffusers names it.
+#[test]
+fn sdxl_single_file_with_another_vae() {
+    reads_spelled("sdxl.poem", &[], sdxl_with_another_vae);
+}
+
+/// SD 1.5's VAE has SDXL's very shapes, and decodes latents of another
+/// scale: one that states its scale is refused.
+#[test]
+#[should_panic(expected = "`vae.scaling_factor` as 0.18215")]
+fn sdxl_refuses_a_vae_of_another_scale() {
+    let release = sdxl_with_another_vae(&params_of("sdxl.poem", &[]))
+        .written()
+        .with_file("config.json", r#"{"vae": {"scaling_factor": 0.18215}}"#);
+    reads_whole("sdxl.poem", &[], &release);
+}
+
+/// A VAE imported beside the release's own under a name (`ztensor import
+/// --vae NAME=PATH`), onto the program holding one of that name, whichever
+/// way either is spelled.
+#[test]
+fn sdxl_with_a_named_vae() {
+    for (single_file, named_as_file) in [(true, false), (false, true)] {
+        let release = sdxl_beside_a_named_vae(single_file, named_as_file).written();
+        reads_whole("sdxl.poem", &["vaes=soft"], &release);
+    }
+}
+
+#[test]
+#[should_panic(expected = "`vaes.soft.scaling_factor` as 0.18215")]
+fn sdxl_refuses_a_named_vae_of_another_scale() {
+    let release = sdxl_beside_a_named_vae(true, false).written().with_file(
+        "config.json",
+        r#"{"vaes": {"soft": {"scaling_factor": 0.18215}}}"#,
+    );
+    reads_whole("sdxl.poem", &["vaes=soft"], &release);
+}
+
+fn sdxl_with_another_vae(params: &Params) -> Tensors {
+    let mut held = sdxl_spelled(params, true).0;
+    held.retain(|(name, ..)| !name.starts_with("first_stage_model."));
+    held.extend(sdxl_vae(params, false, "vae."));
+    Tensors(held)
+}
+
+fn sdxl_beside_a_named_vae(single_file: bool, named_as_file: bool) -> Tensors {
+    let params = params_of("sdxl.poem", &[]);
+    let mut held = sdxl_spelled(&params, single_file);
+    (held.0).extend(sdxl_vae(&params, named_as_file, "vaes.soft."));
+    held
+}
+
+/// The tensors of SDXL's VAE as Stability's code (`single_file`) or as
+/// diffusers names them, under `prefix`.
+fn sdxl_vae(
+    params: &Params,
+    single_file: bool,
+    prefix: &str,
+) -> Vec<(String, Vec<u64>, &'static str)> {
+    let own = if single_file {
+        "first_stage_model."
+    } else {
+        "vae."
+    };
+    (sdxl_spelled(params, single_file).0.into_iter())
+        .filter_map(|(name, shape, dtype)| {
+            Some((format!("{prefix}{}", name.strip_prefix(own)?), shape, dtype))
+        })
+        .collect()
+}
+
+/// SD 1.5's pipeline, alone and with a VAE imported beside its own.
+#[test]
+fn sd15_with_a_named_vae() {
+    let params = params_of("sd15.poem", &[]);
+    reads_whole("sd15.poem", &[], &sd15_spelled(&params).written());
+    let mut held = sd15_spelled(&params).0;
+    let named: Vec<_> = (held.iter())
+        .filter_map(|(name, shape, dtype)| {
+            let name = name.strip_prefix("vae.")?;
+            Some((format!("vaes.soft.{name}"), shape.clone(), *dtype))
+        })
+        .collect();
+    held.extend(named);
+    reads_whole("sd15.poem", &["vaes=soft"], &Tensors(held).written());
+}
+
+/// SD 1.5's release: a diffusers pipeline's components under their prefixes.
+fn sd15_spelled(params: &Params) -> Tensors {
+    let mut stems = clip_stems("te", "te.text_model.");
+    let mut put = |field: &str, name: &str| stems.push((field.to_string(), name.to_string()));
+    for (field, name) in VAE_KL {
+        put(field, name);
+    }
+    for conv in ["vae.quant_conv", "vae.post_quant_conv"] {
+        put(conv, conv);
+    }
+    for leaf in ["conv_in", "conv_norm_out", "conv_out"] {
+        put(&format!("unet.{leaf}"), &format!("unet.{leaf}"));
+    }
+    for linear in ["linear_1", "linear_2"] {
+        put(
+            &format!("unet.time_embed.{linear}"),
+            &format!("unet.time_embedding.{linear}"),
+        );
+    }
+    put(
+        "unet.down_conv.{}",
+        "unet.down_blocks.{}.downsamplers.0.conv",
+    );
+    put("unet.up_conv.{}", "unet.up_blocks.{}.upsamplers.0.conv");
+    for (field, stem) in [
+        ("down_res.{}.{}", "down_blocks.{}.resnets.{}"),
+        ("mid_res0", "mid_block.resnets.0"),
+        ("mid_res1", "mid_block.resnets.1"),
+        ("up_res.{}.{}", "up_blocks.{}.resnets.{}"),
+    ] {
+        for (leaf, name) in [
+            ("norm1", "norm1"),
+            ("conv1", "conv1"),
+            ("time_proj", "time_emb_proj"),
+            ("norm2", "norm2"),
+            ("conv2", "conv2"),
+            ("shortcut", "conv_shortcut"),
+        ] {
+            put(
+                &format!("unet.{field}.{leaf}"),
+                &format!("unet.{stem}.{name}"),
+            );
+        }
+    }
+    for (field, stem) in [
+        ("down_attn.{}.{}", "down_blocks.{}.attentions.{}"),
+        ("mid_attn", "mid_block.attentions.0"),
+        ("up_attn.{}.{}", "up_blocks.{}.attentions.{}"),
+    ] {
+        for leaf in ["norm", "proj_in", "proj_out"] {
+            put(
+                &format!("unet.{field}.{leaf}"),
+                &format!("unet.{stem}.{leaf}"),
+            );
+        }
+        for (leaf, name) in TRANSFORMER_BLOCK {
+            put(
+                &format!("unet.{field}.blocks.{{}}.{leaf}"),
+                &format!("unet.{stem}.transformer_blocks.{{}}.{name}"),
+            );
+        }
+    }
+    let stems = borrowed(&stems);
+    let plain = by_names(&[], &stems);
+    release(params, |p, path, at| {
+        (plain(p, path, at).into_iter())
+            .map(|(name, at)| {
+                let mut at = sdxl_stored(&name, &at);
+                // (its transformers' projections are convolutions of one pixel)
+                if name.ends_with(".proj_in.weight") || name.ends_with(".proj_out.weight") {
+                    at.extend([1, 1]);
+                }
+                (name, at)
+            })
+            .collect()
+    })
+}
+
+/// The modules of a U-Net's transformer block, as the program and as every
+/// release names them.
+const TRANSFORMER_BLOCK: [(&str, &str); 13] = [
+    ("norm1", "norm1"),
+    ("attn1_q", "attn1.to_q"),
+    ("attn1_k", "attn1.to_k"),
+    ("attn1_v", "attn1.to_v"),
+    ("attn1_out", "attn1.to_out.0"),
+    ("norm2", "norm2"),
+    ("attn2_q", "attn2.to_q"),
+    ("attn2_k", "attn2.to_k"),
+    ("attn2_v", "attn2.to_v"),
+    ("attn2_out", "attn2.to_out.0"),
+    ("norm3", "norm3"),
+    ("ff_in", "ff.net.0.proj"),
+    ("ff_out", "ff.net.2"),
+];
+
 /// SDXL Base's release: a diffusers pipeline's components under their
 /// prefixes, or (`single_file`) the one file Stability's code writes.
 fn sdxl_spelled(params: &Params, single_file: bool) -> Tensors {
@@ -756,21 +940,7 @@ fn sdxl_unet_stems(single_file: bool) -> Vec<(String, String)> {
         for leaf in ["norm", "proj_in", "proj_out"] {
             out.push((format!("{field}.{leaf}"), format!("{p}{stem}.{leaf}")));
         }
-        for (leaf, name) in [
-            ("norm1", "norm1"),
-            ("attn1_q", "attn1.to_q"),
-            ("attn1_k", "attn1.to_k"),
-            ("attn1_v", "attn1.to_v"),
-            ("attn1_out", "attn1.to_out.0"),
-            ("norm2", "norm2"),
-            ("attn2_q", "attn2.to_q"),
-            ("attn2_k", "attn2.to_k"),
-            ("attn2_v", "attn2.to_v"),
-            ("attn2_out", "attn2.to_out.0"),
-            ("norm3", "norm3"),
-            ("ff_in", "ff.net.0.proj"),
-            ("ff_out", "ff.net.2"),
-        ] {
+        for (leaf, name) in TRANSFORMER_BLOCK {
             out.push((
                 format!("{field}.blocks.{{}}.{leaf}"),
                 format!("{p}{stem}.transformer_blocks.{{}}.{name}"),

@@ -11,6 +11,7 @@
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
+//! `vae` names the VAE that decodes its pictures, of those the model holds.
 //! What asks for a picture this route does not draw is refused by name
 //! (`background: transparent`, `stream`, `partial_images`, a
 //! `output_compression` below 100, `input_fidelity: high`, and another
@@ -33,6 +34,8 @@ pub struct ImageRequest {
     pub prompt: String,
     /// The text its pictures are guided away from, where named.
     pub negative_prompt: Option<String>,
+    /// The VAE its pictures are decoded by, where named.
+    pub vae: Option<String>,
     pub n: u32,
     pub width: u32,
     pub height: u32,
@@ -51,10 +54,11 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 24] = [
+const KEYS: [&str; 25] = [
     "model",
     "prompt",
     "negative_prompt",
+    "vae",
     "n",
     "size",
     "width",
@@ -283,6 +287,11 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(invalid("`trace` must be a boolean", "trace")),
     };
+    let vae = match body.get("vae") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(invalid("`vae` must be a string", "vae")),
+    };
     let negative_prompt = match body.get("negative_prompt") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.clone()),
@@ -296,6 +305,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     Ok(ImageRequest {
         prompt,
         negative_prompt,
+        vae,
         n,
         width,
         height,
@@ -307,6 +317,17 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         references,
         unread,
     })
+}
+
+/// A 400 for a `vae` the model is not served with, naming those it is
+/// (`held`; none, its own alone).
+#[must_use]
+pub fn vae_refused(name: &str, held: &[String]) -> ApiError {
+    let held = match held {
+        [] => "it is served with its own alone, which a request leaves unnamed".to_string(),
+        held => format!("its `vae` is one of `{}`", held.join("`, `")),
+    };
+    invalid(format!("this model has no VAE `{name}`: {held}"), "vae")
 }
 
 /// The form fields read as numbers, as a JSON body states them.
@@ -706,6 +727,24 @@ mod tests {
 
     /// A negative prompt is read as written, spaces and all; an empty one is
     /// as none is to the sampler, which reads the empty prompt for both.
+    #[test]
+    fn a_vae_is_read_by_name_and_refused_naming_those_there_are() {
+        let vae = |body: Value| parse(&body).unwrap().vae;
+        assert_eq!(vae(json!({"prompt": "x"})), None);
+        assert_eq!(vae(json!({"prompt": "x", "vae": null})), None);
+        let named = vae(json!({"prompt": "x", "vae": "soft"}));
+        assert_eq!(named.as_deref(), Some("soft"));
+        let wrong = parse(&json!({"prompt": "x", "vae": 1})).unwrap_err();
+        assert_eq!(wrong.body["error"]["param"], "vae");
+        for (held, says) in [(vec![], "its own alone"), (vec!["soft".into()], "`soft`")] {
+            let refused = vae_refused("sharp", &held);
+            assert_eq!(refused.status, 400);
+            assert_eq!(refused.body["error"]["param"], "vae");
+            let message = refused.body["error"]["message"].as_str().unwrap();
+            assert!(message.contains(says), "{message}");
+        }
+    }
+
     #[test]
     fn a_negative_prompt_is_read_as_written() {
         let negative = |body: Value| parse(&body).unwrap().negative_prompt;
