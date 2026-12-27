@@ -81,6 +81,19 @@ fn meta(spelling: &str) -> Value {
     serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
 }
 
+#[test]
+fn qwen_sizes_state_their_past_call_format() {
+    for (size, format) in [
+        ("d4b", "qwen35_python"),
+        ("d27b", "qwen35_python"),
+        ("3p6_27b", "qwen35"),
+        ("3p6_35b_a3b", "qwen35"),
+    ] {
+        let spelling = format!("qwen35(size={size})");
+        assert_eq!(meta(&spelling)["format"], format, "{size}");
+    }
+}
+
 /// A format whose template writes no system message refuses one to an
 /// inferlet too, by the format's name, not writing the prompt without it.
 #[test]

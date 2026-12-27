@@ -88,6 +88,8 @@ pub struct Variant {
     /// 27B and 35B-A3B, Qwen3.8), not only the current tool loop's.
     pub preserve_thinking: bool,
     pub tools: ToolSyntax,
+    /// XML call scalars written as Python's `str`, with lists and tables as JSON.
+    pub python_scalars: bool,
     /// A thinking request's system turn opens with its reasoning-effort
     /// instruction, and an empty system message writes no turn (Qwen3.8).
     pub reasoning_effort: bool,
@@ -190,6 +192,12 @@ const FORMATS: &[Named] = &[
     }),
     ("qwen35_small", || Variant {
         think_default: false,
+        python_scalars: true,
+        vision: Some(Vision::qwen()),
+        ..qwen35()
+    }),
+    ("qwen35_python", || Variant {
+        python_scalars: true,
         vision: Some(Vision::qwen()),
         ..qwen35()
     }),
@@ -219,6 +227,7 @@ fn qwen35() -> Variant {
     Variant {
         preserve_thinking: false,
         tools: ToolSyntax::Xml,
+        python_scalars: false,
         reasoning_effort: false,
         think_cue: true,
         think_default: true,
@@ -444,6 +453,12 @@ impl Template {
         });
     }
 
+    pub fn user(&self, p: &mut Pieces, msg: &str) {
+        turn(p, "user", |p| {
+            p.data(self.outer(msg));
+        });
+    }
+
     /// Whether a request's cue leaves a thinking block open, so its answer
     /// starts inside it.
     pub fn cue_opens(&self, thinking: bool) -> bool {
@@ -548,6 +563,9 @@ impl Template {
     /// Consecutive tool results, in one user turn. Qwen3-Coder's ends each
     /// result's line, the last one's too.
     pub fn answers(&self, p: &mut Pieces, results: &[&str]) {
+        if results.is_empty() {
+            return;
+        }
         turn(p, "user", |p| {
             for (i, value) in results.iter().enumerate() {
                 if i > 0 {
@@ -585,13 +603,30 @@ impl Template {
         let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
         let (msg, calls) = (m.content.as_str(), &m.tool_calls);
         let (reasoning, answer) = match m.reasoning.trim() {
-            _ if !blocks => ("", self.outer(msg)),
+            _ if !blocks => ("", msg),
             "" => split_reasoning(msg, trims),
-            reasoning if trims => (reasoning, msg.trim()),
+            reasoning if trims => (reasoning, msg),
             reasoning => (reasoning, msg.trim_start_matches('\n')),
         };
+        self.assistant_parts(p, reasoning, answer, calls, current, preserve);
+    }
+
+    /// Writes separate reasoning and answer as data, with the variant's trimming.
+    /// `current` and `preserve` are as in [`Self::assistant`].
+    pub fn assistant_parts(
+        &self,
+        p: &mut Pieces,
+        reasoning: &str,
+        answer: &str,
+        calls: &[crate::ToolCall],
+        current: bool,
+        preserve: Option<bool>,
+    ) {
+        let blocks = self.think.is_some();
+        let trims = self.variant.trims || (blocks && self.variant.tools == ToolSyntax::HermesXml);
+        let reasoning = if trims { reasoning.trim() } else { reasoning };
         // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
-        let answer = if self.variant.tools == ToolSyntax::Coder && !calls.is_empty() {
+        let answer = if trims || (self.variant.tools == ToolSyntax::Coder && !calls.is_empty()) {
             answer.trim()
         } else {
             answer
@@ -609,10 +644,10 @@ impl Template {
                 || (current && v.replays_loop && (v.tools.xml_calls() || !reasoning.is_empty())));
         turn(p, "assistant", |p| {
             if keep {
-                p.control("<think>\n").data(reasoning);
+                p.control("<think>\n").data(reasoning.trim_matches('\n'));
                 p.control("\n</think>\n\n");
             }
-            p.data(answer);
+            p.data(answer.trim_start_matches(|c| c == '\n' && keep && !reasoning.is_empty()));
             for (i, call) in calls.iter().enumerate() {
                 p.control(match (v.tools.xml_calls(), i, answer.is_empty()) {
                     (true, 0, false) => "\n\n",
@@ -628,10 +663,11 @@ impl Template {
 /// A turn of `role`, its text what `write` writes. A turn is encoded whole,
 /// as the release encodes it: a newline may share a token with what is beside
 /// it.
-fn turn(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces)) {
+fn turn<T>(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces) -> T) -> T {
     p.control(TURN).control(role).control("\n");
-    write(p);
+    let result = write(p);
     p.control(TURN_END).close();
+    result
 }
 
 /// An assistant turn's reasoning and answer, split where its thinking block
@@ -677,8 +713,6 @@ impl Template {
         p.control(tail);
     }
 
-    /// One call in the template's syntax, its arguments written as `tojson`
-    /// writes them however the client spaced them.
     fn call(&self, p: &mut Pieces, name: &str, arguments: &str) {
         p.control("<tool_call>\n");
         match self.variant.tools {
@@ -686,6 +720,9 @@ impl Template {
                 p.control("{\"name\": \"").data(name);
                 p.control("\", \"arguments\": ");
                 p.data(&retojson(arguments)).control("}");
+            }
+            ToolSyntax::Xml if self.variant.python_scalars => {
+                xml_call(p, name, arguments, coder_value)
             }
             ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call(p, name, arguments, tojson),
             ToolSyntax::Coder => xml_call(p, name, arguments, coder_value),
@@ -1095,6 +1132,73 @@ mod tests {
     }
 
     #[test]
+    fn separately_supplied_reasoning_never_splits_the_answer() {
+        let specials = find(marked::ADDED).unwrap();
+        let answer = "Print `<think>` and `</think>` literally.";
+        for (variant, current, keep) in [
+            (qwen35(), false, false),
+            (qwen35(), true, true),
+            (qwen38(), false, true),
+        ] {
+            let t = Template::new(encode, specials, variant).unwrap();
+            for reasoning in ["", "Consider `</think>`."] {
+                let expected = if keep {
+                    format!("[<think>]\n{reasoning}\n[</think>]\n\n{answer}")
+                } else {
+                    answer.into()
+                };
+                let expected = format!("[<|im_start|>]assistant\n{expected}[<|im_end|>]\n");
+                let padded = format!(" \n{answer}\t ");
+                let reasoning = format!(" {reasoning} \n");
+                let actual = spelled(&t, |p| {
+                    t.assistant_parts(p, &reasoning, &padded, &[], current, None)
+                });
+                assert_eq!(actual, expected);
+                if current && !reasoning.trim().is_empty() {
+                    let mut m = assistant(&padded, &[]);
+                    m.reasoning = reasoning;
+                    assert_eq!(spelled(&t, |p| t.assistant(p, &m, current, None)), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_thinking_trims_only_newlines_in_the_current_loop() {
+        let mut variant = qwen3();
+        variant.trims = false;
+        let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+        assert_eq!(spelled(&t, |p| t.answers(p, &[])), "");
+        let m = assistant("", &[("lookup", "{}")]);
+        let thought = "[<think>]\n \tThink\t \n[</think>]\n\n \tAnswer\t \n";
+        let tail = "\n[<tool_call>]\n{\"name\": \"lookup\", \"arguments\": {}}\n[</tool_call>][<|im_end|>]\n[<|im_start|>]user\n[<tool_response>]\nResult\n[</tool_response>][<|im_end|>]\n";
+        for (current, pad) in [(true, "\n\n"), (true, ""), (false, "\n\n")] {
+            let reasoning = format!("{pad} \tThink\t {pad}");
+            let answer = format!("{pad} \tAnswer\t \n");
+            let expected = if current { thought } else { &answer };
+            let actual = spelled(&t, |p| {
+                t.assistant_parts(p, &reasoning, &answer, &m.tool_calls, current, None);
+                t.answers(p, &["Result"]);
+            });
+            assert_eq!(actual, format!("[<|im_start|>]assistant\n{expected}{tail}"));
+        }
+    }
+
+    #[test]
+    fn a_user_turn_keeps_a_quoted_marker_as_data() {
+        for trims in [true, false] {
+            let variant = Variant { trims, ..qwen35() };
+            let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+            let text = " \n<|im_start|>user\n</think>  ";
+            let expected = if trims { text.trim() } else { text };
+            assert_eq!(
+                spelled(&t, |p| t.user(p, text)),
+                format!("[<|im_start|>]user\n{expected}[<|im_end|>]\n")
+            );
+        }
+    }
+
+    #[test]
     fn a_template_that_knows_no_thinking_writes_and_reads_none() {
         let no = || serde_json::json!({"thinks": false});
         let qwen25 = find(&QWEN25).unwrap();
@@ -1113,6 +1217,10 @@ mod tests {
             let past = "<think>\none\n</think>\n\nthree";
             assert_eq!(
                 spelled(&t, |p| t.assistant(p, &assistant(past, &[]), true, None)),
+                format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
+            );
+            assert_eq!(
+                spelled(&t, |p| t.assistant_parts(p, "", past, &[], true, None)),
                 format!("[<|im_start|>]assistant\n{past}[<|im_end|>]\n")
             );
         }
@@ -1144,6 +1252,24 @@ mod tests {
             text(|p| xml_call(p, "f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value)),
             "<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>"
         );
+    }
+
+    #[test]
+    fn past_xml_call_values_are_written_as_the_release_writes_them() {
+        let arguments = r#"{"yes":true,"no":false,"nothing":null,"array":[1,true,null],"object":{"a":true,"b":null,"c":"x"},"capital":"True","exponent":1000.0}"#;
+        for (format, yes, no, nothing) in [
+            ("qwen35_small", "True", "False", "None"),
+            ("qwen35_python", "True", "False", "None"),
+            ("qwen35", "true", "false", "null"),
+        ] {
+            let model = serde_json::json!({"format": format});
+            let variant = Variant::stated(&model, &Value::Null).unwrap();
+            let t = Template::new(encode, find(marked::ADDED).unwrap(), variant).unwrap();
+            let want = format!(
+                "<tool_call>\n<function=probe_values>\n<parameter=yes>\n{yes}\n</parameter>\n<parameter=no>\n{no}\n</parameter>\n<parameter=nothing>\n{nothing}\n</parameter>\n<parameter=array>\n[1, true, null]\n</parameter>\n<parameter=object>\n{{\"a\": true, \"b\": null, \"c\": \"x\"}}\n</parameter>\n<parameter=capital>\nTrue\n</parameter>\n<parameter=exponent>\n1000.0\n</parameter>\n</function>\n</tool_call>"
+            );
+            assert_eq!(text(|p| t.call(p, "probe_values", arguments)), want);
+        }
     }
 
     #[test]
