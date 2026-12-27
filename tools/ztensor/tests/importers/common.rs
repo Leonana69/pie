@@ -21,7 +21,6 @@ pub enum Dtype {
     I32,
     U32,
     U8,
-    U32,
 }
 
 impl Dtype {
@@ -35,7 +34,6 @@ impl Dtype {
             Dtype::I32 => "I32",
             Dtype::U32 => "U32",
             Dtype::U8 => "U8",
-            Dtype::U32 => "U32",
         }
     }
 
