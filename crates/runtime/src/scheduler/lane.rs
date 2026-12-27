@@ -1235,8 +1235,8 @@ impl Lane {
     /// on the landing queue), or fires it settled have not yet been acted on
     /// by its scheduler (which has not parked since), whose next launch
     /// follows from them. Either way the request that comes is taken with no
-    /// wake. With neither, it sleeps in the select over the queues until one
-    /// has a request.
+    /// wake. With neither, it sleeps over the queues, with a timed wake where
+    /// the engine reads idle pressure.
     fn next_request(
         queues: &Queues,
         turn: &mut LaneTurn,
@@ -1424,11 +1424,10 @@ impl Lane {
         // settled inside the submit, or a step landed): until it parks
         // again it is acting on them.
         let mut settled_at: Option<u64> = None;
-        let mut outside = 0.0;
-        let mut trim_epoch = 0;
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut outside_since: Option<Instant> = None;
+        use crate::policy::{Event, report};
+        use std::sync::atomic::Ordering::{AcqRel, Release};
         let vm = crate::store::vm::tracker(engine_idx);
-        let take_trim = || vm.as_ref().map_or(0, |vm| vm.trim_epoch.swap(0, AcqRel));
         loop {
             let request = match stash.take() {
                 Some(stashed) => {
@@ -1452,27 +1451,25 @@ impl Lane {
                     // the engine now, in order, rather than ahead of the
                     // next fire's submit.
                     let behind = |poll: &mut bool| {
-                        if let Some(engine) = engine.as_mut() {
-                            use crate::policy::{Event, report, retention::TRIM_EPOCH};
-                            let flushed = crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                        if let (Some(engine), Some(vm)) = (engine.as_mut(), vm.as_ref()) {
+                            // Take before flushing the frees that authorized it.
+                            let release = vm.release_idle.swap(false, AcqRel);
+                            let flushed = vm.flush_pending_ops(engine)
                                 .inspect_err(|error| tracing::debug!(%error, "vm flush while idle; the next fire flushes"));
-                            trim_epoch = trim_epoch.max(take_trim());
-                            let wanted = || trim_epoch == TRIM_EPOCH.load(Acquire) && !arrived();
-                            let claim = || {
-                                let idle = crate::pipeline::IDLE_TRIM.try_lock().ok()?;
-                                wanted().then_some(idle)
-                            };
-                            let trim = (flushed.is_ok() && wanted()).then_some(&claim as &_);
-                            let reading = engine.idle_pressure(trim);
-                            if !wanted() || reading.is_none_or(|pressure| pressure <= 0.0) {
-                                trim_epoch = 0;
-                            }
+                            let reading =
+                                engine.idle_pressure(&|| release && flushed.is_ok() && !arrived());
                             *poll = reading.is_some();
-                            let reading = reading.unwrap_or(0.0);
-                            if reading != outside {
-                                TRIM_EPOCH.fetch_add(u64::from(reading == 0.0), AcqRel);
-                                outside = reading;
-                                report(Event::OutsidePressure(reading));
+                            if reading.is_some_and(|(pressure, _)| pressure > 0.0) && !arrived() {
+                                let since = outside_since.get_or_insert_with(Instant::now);
+                                report(Event::OutsidePressure(
+                                    since.elapsed().as_millis().try_into().unwrap_or(i64::MAX),
+                                ));
+                            } else if outside_since.take().is_some() {
+                                report(Event::OutsidePressure(0));
+                            }
+                            if release && !(flushed.is_ok() && reading.is_none_or(|(_, done)| done))
+                            {
+                                vm.release_idle.store(true, Release);
                             }
                         }
                         Self::measure_behind(engine_idx, &mut engine, &arrived)
@@ -1488,8 +1485,12 @@ impl Lane {
                 LaneRequest::Launch { .. } | LaneRequest::Landed { .. }
             ) {
                 settled_at = Some(parks.count());
-                trim_epoch = 0;
-                take_trim();
+                if let Some(vm) = vm.as_ref() {
+                    vm.release_idle.store(false, Release);
+                }
+                if outside_since.take().is_some() {
+                    report(Event::OutsidePressure(0));
+                }
             }
             let work = match &request {
                 LaneRequest::Control { .. } => Some(LaneWork::Control),

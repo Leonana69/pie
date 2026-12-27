@@ -1445,11 +1445,11 @@ impl RsStore {
             .chain(entry.wbuffer.iter().flatten().copied())
     }
 
-    fn drop_checkpoints(&mut self, drop: impl Fn(&Self, RsWorkingSetId) -> bool) -> usize {
+    fn drop_checkpoints(&mut self, drop: impl Fn(&Self, &RsCheckpoint) -> bool) -> usize {
         let keys: Vec<Hash256> = self
             .checkpoints
             .iter()
-            .filter(|&(_, entry)| drop(self, entry.snapshot))
+            .filter(|&(_, entry)| drop(self, entry))
             .map(|(&key, _)| key)
             .collect();
         self.drop_keys(&keys);
@@ -1467,10 +1467,21 @@ impl RsStore {
         freed
     }
 
-    /// Drops every idle checkpoint whose row lets it sit nowhere, set aside
-    /// or not: a shard keeps the backing of one set aside until it is freed.
+    /// Drop idle checkpoints whose tier row allows nowhere, including aside.
     pub(crate) fn drop_disallowed(&mut self, keys: impl Keys) -> usize {
-        self.reclaim_ordered(keys, true, true)
+        if self.checkpoints.is_empty() {
+            return 0;
+        }
+        let live = self.live_slots();
+        self.drop_checkpoints(|this, entry| {
+            let Some(ws) = this.working_sets.get(entry.snapshot) else {
+                return false;
+            };
+            let at = u64::from(Self::position(ws)).saturating_sub(1);
+            keys.cache_tiers_at(entry.owner, at) == 0
+                && Self::slots(ws).any(|id| !live.contains(&id))
+                && Self::slots(ws).all(|id| this.newest_touch(id).is_none())
+        })
     }
 
     /// Drops the snapshots sharing a slot with `working_sets`, so the sets'
@@ -1487,7 +1498,7 @@ impl RsStore {
             .filter(|entry| self.working_sets.get(entry.snapshot).is_some())
             .map(|entry| entry.snapshot)
             .collect();
-        self.drop_checkpoints(|_, snapshot| droppable.contains(&snapshot))
+        self.drop_checkpoints(|_, entry| droppable.contains(&entry.snapshot))
     }
 
     /// Frees the idle checkpoints of one group, lowest retention key first,
@@ -1500,36 +1511,19 @@ impl RsStore {
 
     /// [`Self::reclaim_cache`], where `at_rest` of those no fire in flight reads.
     pub fn reclaim_checkpoints(&mut self, keys: impl Keys, at_rest: bool) -> usize {
-        self.reclaim_ordered(keys, at_rest, false)
-    }
-
-    fn reclaim_ordered(&mut self, keys: impl Keys, at_rest: bool, disallowed: bool) -> usize {
         if self.checkpoints.is_empty() {
             return 0;
         }
-        let snapshots: HashSet<RsWorkingSetId> = self
-            .checkpoints
-            .values()
-            .map(|entry| entry.snapshot)
-            .collect();
-        let live: HashSet<RsSlotId> = self
-            .working_sets
-            .iter()
-            .filter(|(ws, _)| !snapshots.contains(ws))
-            .flat_map(|(_, entry)| Self::slots(entry))
-            .collect();
+        let live = self.live_slots();
         let mut groups: HashMap<(Option<ProcessId>, i64), (Vec<Hash256>, Instant)> = HashMap::new();
         for (&key, entry) in &self.checkpoints {
             let Some(ws) = self.working_sets.get(entry.snapshot) else {
                 continue;
             };
             let read = || Self::slots(ws).any(|id| self.newest_touch(id).is_some());
-            let frees = |id: RsSlotId| !live.contains(&id) && (disallowed || !self.is_aside(id));
+            let frees = |id: RsSlotId| !live.contains(&id) && !self.is_aside(id);
             if Self::slots(ws).any(frees) && !(at_rest && read()) {
                 let at = u64::from(Self::position(ws)).saturating_sub(1);
-                if disallowed && keys.cache_tiers_at(entry.owner, at) != 0 {
-                    continue;
-                }
                 let group = groups
                     .entry((entry.owner, keys.key_at(entry.owner, at)))
                     .or_insert_with(|| (Vec::new(), entry.last_use));
@@ -1544,18 +1538,29 @@ impl RsStore {
         order.sort_unstable_by_key(|(order, _)| *order);
         let mut freed = 0;
         for (_, of) in order {
-            let aside = self.set_aside(&of, &live, &keys);
-            freed += if aside > 0 {
-                aside
-            } else {
-                self.drop_keys(&of)
-            };
-            if freed > 0 && !disallowed {
+            freed += self.set_aside(&of, &live, &keys);
+            if freed == 0 {
+                freed += self.drop_keys(&of);
+            }
+            if freed > 0 {
                 break;
             }
         }
         self.retire_idle();
         freed
+    }
+
+    fn live_slots(&self) -> HashSet<RsSlotId> {
+        let snapshots: HashSet<RsWorkingSetId> = self
+            .checkpoints
+            .values()
+            .map(|entry| entry.snapshot)
+            .collect();
+        self.working_sets
+            .iter()
+            .filter(|(ws, _)| !snapshots.contains(ws))
+            .flat_map(|(_, entry)| Self::slots(entry))
+            .collect()
     }
 
     fn unsettled(&self, snapshot: RsWorkingSetId) -> bool {
@@ -1792,9 +1797,9 @@ impl RsStore {
         if evicted.is_empty() {
             return 0;
         }
-        let dropped = self.drop_checkpoints(|this, snap| {
+        let dropped = self.drop_checkpoints(|this, entry| {
             this.working_sets
-                .get(snap)
+                .get(entry.snapshot)
                 .is_some_and(|e| Self::slots(e).any(|id| evicted.contains(&id)))
         });
         self.retire_idle();

@@ -381,6 +381,15 @@ fn a_parked_fire_s_record_is_suspended_and_comes_back_under_its_id() {
 /// still kept: a hit takes the room for it again before it adopts it.
 #[test]
 fn a_checkpoint_set_aside_takes_room_before_it_is_adopted() {
+    struct Nowhere;
+    impl crate::policy::retention::Keys for Nowhere {
+        fn key_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> i64 {
+            0
+        }
+        fn cache_tiers_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> u8 {
+            0
+        }
+    }
     for facts in [windowed_facts(), hybrid_facts()] {
         let (shared, stores) = stores_of(&facts);
         let used = || shared.lock().unwrap().used_state_chunks();
@@ -408,43 +417,13 @@ fn a_checkpoint_set_aside_takes_room_before_it_is_adopted() {
         let ws = rs.create_working_set(geom());
         let (adopted, pins) = rs.adopt_checkpoint_checked(ws, &key).unwrap();
         assert!(adopted && !pins.is_empty(), "pinned on the shard first");
-        // Let go and dropped, it leaves nothing out.
         rs.release_working_set(ws);
-        rs.drop_cache();
+        assert!(rs.reclaim_cache(|_| 0) > 0);
+        assert!(rs.keeps_checkpoint(&key) && !rs.has_checkpoint(&key));
+        assert!(rs.drop_disallowed(Nowhere) > 0, "dropped aside backing");
+        assert!(!rs.keeps_checkpoint(&key));
         rs.retire_idle();
         assert_eq!(used(), empty);
-    }
-}
-
-/// A checkpoint set aside whose row then lets it sit nowhere is dropped:
-/// set aside, the shard still holds its backing.
-#[test]
-fn a_checkpoint_set_aside_goes_when_its_row_allows_no_tier() {
-    struct Nowhere;
-    impl crate::policy::retention::Keys for Nowhere {
-        fn key_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> i64 {
-            0
-        }
-        fn cache_tiers_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> u8 {
-            0
-        }
-    }
-    for facts in [windowed_facts(), hybrid_facts()] {
-        let (_shared, stores) = stores_of(&facts);
-        let mut rs = stores.rs.lock().unwrap();
-        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
-        let key = [1; 32];
-        let ws = warm(&mut rs, 6);
-        assert!(rs.checkpoint(ws, key, None).unwrap());
-        rs.release_working_set(ws);
-        rs.retire_idle();
-        assert!(rs.reclaim_cache(|_| 0) > 0);
-        assert!(
-            rs.keeps_checkpoint(&key) && !rs.has_checkpoint(&key),
-            "set aside"
-        );
-        rs.drop_disallowed(Nowhere);
-        assert!(!rs.keeps_checkpoint(&key), "dropped");
     }
 }
 

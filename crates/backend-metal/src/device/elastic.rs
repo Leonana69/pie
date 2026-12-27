@@ -346,9 +346,8 @@ fn leak<T: ?Sized + objc2::Message>(object: Retained<T>) {
     let _ = Retained::into_raw(object);
 }
 
-/// Waits for an unmap. If the wait expires, the GPU may still use the
-/// emptied heaps, so neither freeing them nor further Metal work is safe:
-/// the process ends.
+/// After a failed mapping wait (up to 60 s), the tile ledger has changed
+/// but the unmap is unproven. Neither freeing heaps nor reuse is safe.
 #[cfg(target_vendor = "apple")]
 fn flush_unmap(sparse: &Sparse) -> u64 {
     sparse.flush().unwrap_or_else(|error| {

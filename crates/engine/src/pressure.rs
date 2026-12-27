@@ -13,9 +13,8 @@
 //! system says. The rule itself is [`crate::memory::target`].
 //!
 //! Each source is the system's own continuous reading, named with its
-//! documentation; macOS beside this process reads 0 below a warning
-//! ([`Source::MacosBesideOwn`]). Where the system states none, or its
-//! source does not read, a yield above 0 has
+//! documentation; none is thresholded, mapped or smoothed here. Where the
+//! system states none, or its source does not read, a yield above 0 has
 //! nothing to follow: [`Source::of_this_system`] says why, and the load is
 //! refused by name rather than yielding nothing. This module keeps no clock
 //! and logs nothing: a caller reads a source at most once a
@@ -100,8 +99,7 @@ pub enum Source {
     /// process's own memory counted as available (the GPU memory its engine
     /// holds, [`Self::sample_beside`], else its physical footprint), so the
     /// reading is the pressure the rest of the system puts on the machine
-    /// ([`macos_available_beside`]); 0, without reading the process's own,
-    /// below `kern.memorystatus_vm_pressure_level`'s warning. For a load
+    /// ([`macos_available_beside`]). For a load
     /// whose engine already holds its pool within the room its own host
     /// side leaves (`Engine::host_room`): the pool yields to other
     /// processes, never to its own load.
@@ -188,7 +186,7 @@ impl Source {
             Source::MacosAvailable => "macOS kern.memorystatus_level, 1 - available / 100",
             Source::MacosBesideOwn => {
                 "macOS kern.memorystatus_level beside this process: 1 - (available + its \
-                 footprint) / 100, 0 below warning"
+                 footprint) / 100"
             }
             Source::WindowsAvailable => {
                 "Windows GlobalMemoryStatusEx, 1 - available physical / total physical"
@@ -240,6 +238,17 @@ impl Source {
         self.sample_beside(|| None)
     }
 
+    /// Whether macOS reports a memory warning or critical pressure.
+    /// # Errors
+    /// The system's reading is missing or invalid.
+    pub fn macos_warns() -> Result<bool, String> {
+        match macos::sysctl_u32(macos::PRESSURE)? {
+            1 => Ok(false),
+            2 | 4 => Ok(true),
+            level => Err(format!("unknown macOS pressure level {level}")),
+        }
+    }
+
     /// As [`Self::sample`], [`Source::MacosBesideOwn`] counting `own` bytes
     /// as this process's where it reads them, else its footprint.
     ///
@@ -270,12 +279,6 @@ impl Source {
             }
             Source::MacosBesideOwn => {
                 let level = macos::sysctl_u32(macos::AVAILABLE)?;
-                if !matches!(macos::sysctl_u32(macos::PRESSURE)?, 2 | 4) {
-                    return Ok(Sample {
-                        raw: f64::from(level),
-                        pressure: 0.0,
-                    });
-                }
                 let total = macos::physical_memory()?;
                 let own = own().map_or_else(macos::footprint, Ok)?;
                 let pressure = macos_available_beside(level, own, total).ok_or_else(|| {
@@ -430,11 +433,6 @@ mod beside_tests {
         );
         assert_eq!(macos_available_beside(101, 0, 32 * gib), None);
         assert_eq!(macos_available_beside(50, 0, 0), None);
-        #[cfg(target_os = "macos")]
-        if !matches!(super::macos::sysctl_u32(super::macos::PRESSURE), Ok(2 | 4)) {
-            let below = super::Source::MacosBesideOwn.sample_beside(|| panic!("own memory read"));
-            assert_eq!(below.map(|s| s.pressure), Ok(0.0), "below warning");
-        }
     }
 }
 

@@ -326,7 +326,6 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
         host.set_now(now);
         now
     };
-    let mut faults = 0;
     loop {
         // The next report, or the next call a policy asked for. A round runs
         // here, so nothing it commits waits to be noticed.
@@ -361,11 +360,6 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
             port.put_working_sets();
             port.host.tick(port.counters());
             port.host.run(force);
-            let stats = port.host.stats();
-            let seen = stats.traps + stats.deadlines;
-            if std::mem::replace(&mut faults, seen) != seen {
-                retention::TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
-            }
         }
         let version = port.host.version();
         if version != port.version {
@@ -378,10 +372,11 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
 
 impl Port {
     fn reload(&mut self, (name, component): (String, Vec<u8>)) -> Result<(), String> {
-        self.host.unload(&self.loaded.0);
+        let (old, old_component) = &self.loaded;
+        self.host.unload(old);
         // What it noted for the cluster goes with it.
         super::withdraw_published();
-        let result = match self.host.load(&name, &component) {
+        match self.host.load(&name, &component) {
             Ok(imports) => {
                 tracing::info!(policy = %name, ?imports, "worker policy reloaded (PLEX 1.1)");
                 self.loaded = (name, component);
@@ -389,12 +384,10 @@ impl Port {
             }
             Err(error) => {
                 tracing::error!(%error, "worker policy not reloaded; the running one goes on");
-                let _ = self.host.load(&self.loaded.0, &self.loaded.1);
+                let _ = self.host.load(old, old_component);
                 Err(error)
             }
-        };
-        retention::TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
-        result
+        }
     }
 
     fn apply(&mut self, event: Event) {
@@ -667,10 +660,10 @@ impl Port {
                     Some(Value::Text(reading.band.name().into())),
                 );
             }
-            Event::OutsidePressure(value) => host.attr(
+            Event::OutsidePressure(ms) => host.attr(
                 Subject::Worker(WORKER.to_string()),
-                "pie/outside-pressure",
-                Some(Value::Float(value)),
+                "pie/outside-pressure-ms",
+                Some(Value::Int(ms)),
             ),
             Event::CacheEmptied(owner, by) => {
                 // A live process's working set ends with the process.
@@ -879,10 +872,6 @@ impl Port {
         retention::apply(retention::Change {
             keys,
             key_default,
-            gone: tiers
-                .iter()
-                .filter_map(|((id, _), _)| (!self.put.contains(id)).then_some(*id))
-                .collect(),
             tiers,
             tiers_default,
         });

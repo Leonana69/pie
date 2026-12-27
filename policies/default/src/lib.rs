@@ -12,8 +12,8 @@
 //!   Nothing moves while the device has room for the fires to come, nor to
 //!   the disk. Live processes and resting handles keep the column's default
 //!   (every tier), so a suspended or parked set still moves down.
-//! - While the worker is idle and reads outside demand on the machine
-//!   (`pie/outside-pressure` above 0) for 500 ms, that cache may sit on no
+//! - While the worker is idle and reports outside demand lasting 500 ms
+//!   (`pie/outside-pressure-ms`), that cache may sit on no
 //!   tier, prompt included, so its memory goes back; its rows are written
 //!   again once the demand ends.
 //! - Among that cache, its decoded tail goes before its prompt:
@@ -34,14 +34,27 @@
 //! order (first come, first served). `noop` is the policy that writes no
 //! rows.
 
+use std::collections::HashMap;
+
 use policy::prelude::*;
-use worker_defaults::{Defaults, wake};
+use worker_defaults::{Defaults, IdleCache, wake};
 
 #[derive(Default)]
 struct Default {
     defaults: Defaults,
-    pressure_since: Option<Mark>,
+    kept: HashMap<WorkingSetId, Option<u32>>,
     dropping: bool,
+}
+
+fn write_rows(set: &WorkingSetId, prompt: Option<u32>, dropping: bool) {
+    if !dropping {
+        IdleCache::write(set, prompt);
+        return;
+    }
+    retention::tiers::set(&Prefix::all(set.as_str()), &[]).ok();
+    if let Some(prompt) = prompt.filter(|&p| p > 0) {
+        retention::tiers::set(&Prefix::upto(set.as_str(), prompt), &[]).ok();
+    }
 }
 
 impl Policy for Default {
@@ -50,27 +63,30 @@ impl Policy for Default {
     }
 
     fn on_retained(&mut self, retention: &Retention, _now: Mark) {
-        self.defaults.cache.on_retained(retention);
+        if let Some(prompt) = self.defaults.cache.left(retention) {
+            let set = &retention.working_set;
+            write_rows(set, prompt, self.dropping);
+            self.kept.insert(set.clone(), prompt);
+        }
     }
 
     fn plan(&mut self, now: Mark) {
-        let pressured = snapshot::get_workers()
+        let dropping = snapshot::get_workers()
             .into_iter()
             .find(|worker| worker.running == 0 && worker.waiting == 0)
             .and_then(|worker| {
-                snapshot::get_attr(&Subject::Worker(worker.id), "pie/outside-pressure").float()
+                snapshot::get_attr(&Subject::Worker(worker.id), "pie/outside-pressure-ms").int()
             })
-            .is_some_and(|pressure| pressure > 0.0);
-        let since = self.pressure_since.unwrap_or(now);
-        self.pressure_since = pressured.then_some(since);
-        let confirm = self.pressure_since.map(|since| since + 500 * MILLISECOND);
-        let dropping = confirm.is_some_and(|at| at <= now);
-        let scheduling = self.defaults.plan(now, |_| 0);
-        if dropping || self.dropping {
-            self.defaults.cache.rewrite(dropping);
+            .is_some_and(|ms| ms >= 500);
+        self.kept
+            .retain(|set, _| snapshot::get_working_set(set).is_some());
+        if dropping != self.dropping {
+            for (set, &prompt) in &self.kept {
+                write_rows(set, prompt, dropping);
+            }
         }
         self.dropping = dropping;
-        wake([scheduling, confirm.filter(|&at| at > now)]);
+        wake([self.defaults.plan(now, |_| 0)]);
     }
 }
 

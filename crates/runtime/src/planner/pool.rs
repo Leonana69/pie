@@ -2696,18 +2696,17 @@ impl PoolPort for RegistryPool {
     }
 
     fn drop_disallowed(&self) -> usize {
-        use crate::policy::retention::{Installed, TRIM_EPOCH};
-        use std::sync::atomic::Ordering::{Acquire, Release};
-        let epoch = TRIM_EPOCH.load(Acquire);
+        use crate::policy::retention::Installed;
         let tracker = crate::store::vm::tracker(self.engine);
         let slots = tracker
             .as_ref()
-            .filter(|_| crate::pipeline::none_active())
             .map_or(0, |_| self.with_rs(|rs| rs.drop_disallowed(Installed)));
         let dropped =
             slots + self.with_kv_tagged("planner-tiers", |kv| kv.drop_disallowed(Installed));
         if let Some(tracker) = tracker.filter(|_| dropped > 0) {
-            tracker.trim_epoch.fetch_max(epoch, Release);
+            tracker
+                .release_idle
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         dropped
     }

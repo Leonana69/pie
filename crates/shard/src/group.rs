@@ -1754,15 +1754,15 @@ impl ShardGroup {
         self.eta_shard_mut().settle_frame(ticket)
     }
 
-    pub fn idle_pressure(&self, trim: engine::wire::Trim<'_>) -> Option<f64> {
+    pub fn idle_pressure(&self, release: &dyn Fn() -> bool) -> Option<(f64, bool)> {
         self.shards
             .values()
             .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {
-                crate::Transport::Local(core) => core.idle_pressure(trim),
+                crate::Transport::Local(core) => core.idle_pressure(release),
                 #[cfg(not(target_arch = "wasm32"))]
                 crate::Transport::Loopback(_) | crate::Transport::Remote(_) => None,
             })
-            .reduce(f64::max)
+            .reduce(|(a, done_a), (b, done_b)| (a.max(b), done_a && done_b))
     }
 
     #[must_use]

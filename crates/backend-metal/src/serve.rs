@@ -3501,6 +3501,8 @@ impl Shell {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn own_memory_in_use(&self) -> Option<u64> {
+        // At idle, 26 GiB allocated on a 36 GiB Mac plus 33% available
+        // hid a warning: only the in-use part can be credited as available.
         Some(crate::device::iokit::gpu_system_in_use()?.min(self.device.allocated()))
     }
 

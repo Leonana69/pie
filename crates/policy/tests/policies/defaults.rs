@@ -120,7 +120,7 @@ pub fn hold_in_the_cluster(policy: &str) {
     assert!(row.contains(&"2"), "placed once there is room: {row:?}");
 }
 
-/// Outside demand lets idle cache go, prompt included, until it ends; a set gone gets no row.
+/// Only confirmed outside demand lets idle cache go, prompt included.
 #[test]
 fn outside_demand_lets_idle_cache_go_until_it_ends() {
     let mut rig = Rig::new("default");
@@ -129,19 +129,28 @@ fn outside_demand_lets_idle_cache_go_until_it_ends() {
     let rows = |rig: &Rig, id: &str| {
         [whole(id), (id.to_string(), Some(100))].map(|p| rig.tiers.rows.get(&p).copied())
     };
-    for id in ["a", "b"] {
-        rig.at_worker(id, "t", None, &[]);
-        rig.host.started(id);
-        rig.completed(id, None);
-    }
-    rig.at(100);
-    rig.attr(worker("self"), "pie/outside-pressure", Value::Float(0.5));
-    rig.host.run(true);
+    rig.at_worker("a", "t", None, &[]);
+    rig.host.started("a");
+    rig.completed("a", None);
+    rig.at(0);
+    let report = |rig: &mut Rig, at, ms| {
+        rig.attr(worker("self"), "pie/outside-pressure-ms", Value::Int(ms));
+        rig.host.run(true);
+        rig.at(at);
+    };
+    report(&mut rig, 100, 100);
+    assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "unconfirmed");
+    report(&mut rig, 200, 0);
     rig.at(700);
+    assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "cleared");
+    report(&mut rig, 800, 600);
     assert_eq!(rows(&rig, "a"), [Some(0), Some(0)], "its prompt too");
-    rig.host.evicted("b", "self", "policy", true);
-    rig.attr(worker("self"), "pie/outside-pressure", Value::Float(0.0));
-    rig.at(800);
+    rig.at_worker("b", "t", None, &[]);
+    rig.host.started("b");
+    rig.completed("b", None);
+    rig.at(850);
+    report(&mut rig, 900, 0);
     assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "written again");
-    assert_eq!(rows(&rig, "b"), [None, None], "gone: no row");
+    assert_eq!(rig.priority.rows.get(&whole("b")), Some(&-1));
+    assert_eq!(rig.priority.rows.get(&("b".into(), Some(100))), Some(&0));
 }
