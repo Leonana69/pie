@@ -11,7 +11,7 @@
 
 use crate::args::{Args, one_of};
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Part, Role, ToolChoice};
+use crate::{ChatRequest, Role, ToolCall, ToolChoice};
 use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
 
@@ -401,6 +401,76 @@ impl Template {
 }
 
 impl Chat {
+    /// The conversation's opening with all its system text, if given.
+    pub fn open(
+        &self,
+        p: &mut Pieces,
+        system: Option<&str>,
+        tools: &[String],
+    ) -> Result<(), String> {
+        if !tools.is_empty() {
+            return Err("this model's template describes no tools".into());
+        }
+        p.control(&self.open);
+        if let Some(text) = system {
+            self.system(p, text);
+        }
+        if let Some(close) = &self.close {
+            p.control(close);
+        }
+        Ok(())
+    }
+
+    fn system(&self, p: &mut Pieces, text: &str) {
+        if let Some(pattern) = &self.system {
+            p.control(&pattern.before);
+            self.body(p, pattern, text, Role::System);
+        }
+    }
+
+    pub fn user(&self, p: &mut Pieces, text: &str) {
+        p.control(&self.user.before);
+        self.body(p, &self.user, text, Role::User);
+    }
+
+    /// These patterns carry answer text alone; callers can supply thoughts,
+    /// calls and results elsewhere as text.
+    pub fn assistant_parts(
+        &self,
+        p: &mut Pieces,
+        _thought: &str,
+        answer: &str,
+        _calls: &[ToolCall],
+        _current: bool,
+    ) {
+        p.control(&self.assistant.before);
+        self.body(p, &self.assistant, answer, Role::Assistant);
+    }
+
+    pub fn results(&self, _p: &mut Pieces, _results: &[(&str, &str)]) {}
+
+    pub fn cue(&self, p: &mut Pieces, _thinking: bool) {
+        p.control(&self.cue);
+    }
+
+    pub fn cue_opens(&self, _thinking: bool) -> bool {
+        false
+    }
+
+    fn body(&self, p: &mut Pieces, pattern: &Pattern, text: &str, role: Role) {
+        let strip = self.strip && (role != Role::System || self.close.is_none());
+        let text = if strip { text.trim() } else { text };
+        let said = (self.squeeze && role != Role::System).then(|| text.replace("\n\n", "\n"));
+        let text = said.as_deref().unwrap_or(text);
+        if role == Role::User {
+            let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
+            p.user(text, &switches);
+        } else {
+            p.data(text);
+        }
+        p.control(&pattern.after);
+    }
+
     /// The conversation and the cue, each picture by `picture`. A turn may
     /// open on plain text, so no message's end is marked ([`Pieces::close`]).
     /// The conversation's opening is written once, ahead of all else; a
@@ -421,10 +491,7 @@ impl Chat {
         if let Some(close) = &self.close {
             open(&mut pieces, &mut opening);
             for m in req.messages.iter().filter(|m| m.role == Role::System) {
-                if let Some(pattern) = &self.system {
-                    pieces.control(&pattern.before).data(&text(m));
-                    pieces.control(&pattern.after);
-                }
+                self.system(&mut pieces, &m.content);
             }
             pieces.control(close);
         }
@@ -432,16 +499,27 @@ impl Chat {
             if self.close.is_some() && m.role == Role::System {
                 continue;
             }
-            let (pattern, squeeze) = match m.role {
-                Role::System => (self.system.as_ref(), false),
-                Role::User => (Some(&self.user), self.squeeze),
-                Role::Assistant => (Some(&self.assistant), self.squeeze),
-                Role::Tool => (None, false),
+            let pattern = match m.role {
+                Role::System => self.system.as_ref(),
+                Role::User => Some(&self.user),
+                Role::Assistant => Some(&self.assistant),
+                Role::Tool => None,
             };
             // A role with no pattern was refused ([`Template::refuses`]).
             let Some(pattern) = pattern else { continue };
-            let said = text(m);
-            let text = if self.strip { said.trim() } else { &said };
+            let said = m.content.as_str();
+            if m.images.is_empty() {
+                open(&mut pieces, &mut opening);
+                match m.role {
+                    Role::System => self.system(&mut pieces, said),
+                    Role::User => self.user(&mut pieces, said),
+                    Role::Assistant => {
+                        self.assistant_parts(&mut pieces, &m.reasoning, said, &m.tool_calls, false)
+                    }
+                    Role::Tool => {}
+                }
+                continue;
+            }
             if !pattern.before.is_empty() {
                 open(&mut pieces, &mut opening);
             }
@@ -451,35 +529,12 @@ impl Chat {
                 open(&mut pieces, &mut opening);
             }
             open(&mut pieces, &mut opening);
-            let text = if squeeze {
-                std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
-            } else {
-                std::borrow::Cow::Borrowed(text)
-            };
-            if m.role == Role::User {
-                let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
-                pieces.user(&text, &switches);
-            } else {
-                pieces.data(&text);
-            }
-            pieces.control(&pattern.after);
+            self.body(&mut pieces, pattern, said, m.role);
         }
         open(&mut pieces, &mut opening);
-        pieces.control(&self.cue);
+        self.cue(&mut pieces, false);
         Ok(pieces)
     }
-}
-
-/// A message's text, its parts one after another with nothing between, as
-/// the templates write them.
-fn text(m: &Message) -> String {
-    m.parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            Part::Image(_) | Part::Audio(_) => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -538,14 +593,30 @@ mod tests {
             (Role::User, "d"),
         ]);
         assert_eq!(t.refuses(&req), None);
+        let chat = t.chat.unwrap();
+        let whole = chat.write(&req, |_, _, _| Ok(())).unwrap();
         assert_eq!(
-            t.chat
-                .unwrap()
-                .write(&req, |_, _, _| Ok(()))
-                .unwrap()
-                .text(),
+            whole.text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
         );
+        let mut parts = Pieces::new();
+        assert!(chat.open(&mut parts, None, &["{}".into()]).is_err());
+        let m = &req.messages;
+        chat.open(&mut parts, Some(&m[0].content), &[]).unwrap();
+        chat.user(&mut parts, &m[1].content);
+        chat.assistant_parts(&mut parts, "", &m[2].content, &[], false);
+        chat.user(&mut parts, &m[3].content);
+        chat.cue(&mut parts, true);
+        assert_eq!(parts.text(), whole.text());
+        let encode = |run: &[(Mark, &str)]| {
+            run.iter()
+                .flat_map(|&(mark, text)| {
+                    let control = 256 * (mark == Mark::Control) as u32;
+                    text.bytes().map(move |byte| u32::from(byte) + control)
+                })
+                .collect()
+        };
+        assert_eq!(parts.encode(encode), whole.encode(encode));
     }
 
     /// Phi-4-mini-reasoning's template writes every system message, wherever
