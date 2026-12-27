@@ -34,7 +34,7 @@ const ELSEWHERE: [&str; 6] = [
 ];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 13] = [
+const SERVED: [&str; 14] = [
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
@@ -42,6 +42,7 @@ const SERVED: [&str; 13] = [
     "flux2(size=klein_9b).poem",
     "flux3(size=klein)",
     "krea2(size=12b)",
+    "moss_image(size=5b)",
     "p_image(size=oss)",
     "qwen_image(size=2p1)",
     "sd15(size=base)",
@@ -401,6 +402,7 @@ fn each_latent_program_states_how_its_release_guides_it() {
             "krea2.poem",
             "ltx2.poem",
             "minimax_h3.poem",
+            "moss_image.poem",
             "p_image.poem",
             "qwen_image.poem",
             "sd15.poem",
@@ -495,6 +497,7 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
             "krea2.poem",
             "ltx2.poem",
             "minimax_h3.poem",
+            "moss_image.poem",
             "p_image.poem",
             "qwen_image.poem",
             "stable_audio.poem",
@@ -643,6 +646,7 @@ fn each_stated_size_is_one_the_program_reads() {
             "flux2(size=klein_9b).poem",
             "flux3(size=klein)",
             "krea2(size=12b)",
+            "moss_image(size=5b)",
             "p_image(size=oss)",
             "qwen_image(size=2p1)",
             "sd15(size=base)",
@@ -1063,6 +1067,7 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
             "flux2(size=klein_9b).poem",
             "flux3(size=klein)",
             "krea2(size=12b)",
+            "moss_image(size=5b)",
             "p_image(size=oss)",
             "sd15(size=base)",
             "sd35(size=large)",

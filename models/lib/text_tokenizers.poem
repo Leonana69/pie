@@ -480,6 +480,18 @@ QWEN35_TOKENIZER = tokenizer.byte_bpe(
     shown = QWEN_SHOWN,
 )
 
+# MOSS-Image's: Qwen 3.5's, split as Qwen 2's is, a combining mark no letter
+# (OpenMOSS-Team/MOSS-Image-SFT tokenizer/tokenizer.json, which transformers
+# reads it by; its tokenizer_config.json's `pretokenize_regex` is Qwen 3.5's
+# and goes unread).
+MOSS_IMAGE_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248070,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN35_SPECIALS,
+    shown = QWEN_SHOWN,
+)
+
 # Qwen 3.8's added tokens: Qwen 3.5's, and its audio tokens pinned after.
 QWEN38_SPECIALS = dict(QWEN35_SPECIALS, **{
     "<|audio_start|>": 248070,

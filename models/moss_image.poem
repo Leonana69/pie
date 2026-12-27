@@ -1,0 +1,341 @@
+# MOSS-Image as a program: `def model(size)` is the program its argument
+# names (`-a size=5b`), `moss_image(c)` the model of dimensions `c`.
+# OpenMOSS' single-stream flow-matching image DiT (MOSS-Image-Base and -SFT,
+# one layout), its text encoder Qwen 3.5 9B's trunk read past its final norm,
+# its VAE FLUX.2's with the narrower decoder. Its readings: `text`,
+# `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow schedule it
+# samples under (a static shift, on the grid of its train steps). Its DiT
+# blocks' projections are the group `blocks`, the rest of its DiT's
+# `conditioning`; its text encoder's groups are Qwen 3.5's (`proj`, `ba`,
+# `table`); the VAE states its own dtypes. How a diffusers pipeline (`dit.`,
+# `te.`, `vae.`) is read onto it is `importers/moss_image.poem`.
+#
+# "pipeline" below is the release's own code, `pipeline_moss_image.py`
+# (OpenMOSS-Team/MOSS-Image-SFT).
+
+load("./flux2.poem", "PACK", "vae")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "trained_range_flow_sigmas")
+load("./lib/sizes.poem", "default_voxels", "published", "sized")
+load("./lib/text_tokenizers.poem", "MOSS_IMAGE_TOKENIZER")
+load("./qwen35.poem", "decoder_layer")
+
+# The position axes a row is placed on: a reference's, a frame's, a height's
+# and a width's. A picture made of text alone leaves the first at 0.
+AXES = 4
+
+def turned(x, positions, c):
+    """`x`'s heads turned by their rows' `positions`, an even share of each
+    head an axis, its pairs half a head apart (pipeline `_rotate`)."""
+    hd = c.head_dim
+    return ops.elemwise.rope_axes(x, positions, [hd // AXES] * AXES, [c.rope_theta] * AXES, "neox", hd, hd)
+
+def situ(gate, up, c):
+    """SiTU-GLU, both sides capped (pipeline `_situ`)."""
+    return glu(gate, gating.situ(c.gate_cap, up_cap = c.up_cap), up = up)
+
+def text_block(c):
+    """A block of the text refiner: unmodulated, its projections biased."""
+    dim = c.dim
+    biased = lambda n, m: linear(n, m, group = "conditioning", bias = True)
+    s = struct(
+        norm1 = rmsnorm(dim, eps = c.eps),
+        qkv = biased(dim, 3 * dim),
+        q_norm = rmsnorm_head(c.head_dim, eps = c.eps),
+        k_norm = rmsnorm_head(c.head_dim, eps = c.eps),
+        out = biased(dim, dim),
+        norm2 = rmsnorm(dim, eps = c.eps),
+        ffn_gate = biased(dim, c.inter),
+        ffn_up = biased(dim, c.inter),
+        ffn_down = biased(c.inter, dim),
+    )
+
+    def forward(s, x, positions, attention):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(x)), dim, dim)
+        o = attention(turned(s.q_norm(q), positions, c), turned(s.k_norm(k), positions, c), v)
+        x = residual_add(s.out(o), x)
+        h = s.norm2(x)
+        return residual_add(s.ffn_down(situ(s.ffn_gate(h), s.ffn_up(h), c)), x)
+
+    return module(s, forward)
+
+def dit_block(c):
+    """A block of the joint sequence, under the modulation all of them share."""
+    dim = c.dim
+    plain = lambda n, m: linear(n, m, group = "blocks")
+    s = struct(
+        norm1 = rmsnorm(dim, eps = c.eps),
+        q = plain(dim, dim),
+        k = plain(dim, dim),
+        v = plain(dim, dim),
+        q_norm = rmsnorm_head(c.head_dim, eps = c.eps),
+        k_norm = rmsnorm_head(c.head_dim, eps = c.eps),
+        out = plain(dim, dim),
+        norm2 = rmsnorm(dim, eps = c.eps),
+        ffn_gate = plain(dim, c.inter),
+        ffn_up = plain(dim, c.inter),
+        ffn_down = plain(c.inter, dim),
+    )
+
+    def forward(s, x, mods, lanes, positions, attention):
+        h = modulate(s.norm1(x), mods.attn, lanes, "shift_scale")
+        o = attention(turned(s.q_norm(s.q(h)), positions, c), turned(s.k_norm(s.k(h)), positions, c), s.v(h))
+        x = gated_residual_add(x, mods.attn_gate, s.out(o), lanes)
+        h = modulate(s.norm2(x), mods.ffn, lanes, "shift_scale")
+        return gated_residual_add(x, mods.ffn_gate, s.ffn_down(situ(s.ffn_gate(h), s.ffn_up(h), c)), lanes)
+
+    return module(s, forward)
+
+def denoiser(c):
+    """The diffusion transformer over a prompt's rows and a picture's."""
+    dim = c.dim
+    in_ch = c.latent_ch * PACK * PACK
+    patch = [1, PACK, PACK]
+    cell = [1, 1, 1]
+    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
+    biased = lambda n, m: linear(n, m, group = "conditioning", bias = True)
+    s = struct(
+        x_embed = biased(in_ch, dim),
+        context_embed = biased(c.te_hidden, dim),
+        refiner = [text_block(c) for _ in range(c.refiners)],
+        t_embed_1 = biased(c.t_freq_dim, dim),
+        t_embed_2 = biased(dim, dim),
+        modulation = biased(dim, 6 * dim),
+        blocks = [dit_block(c) for _ in range(c.layers)],
+        norm_out = rmsnorm(dim, eps = c.eps),
+        mod_out = biased(dim, 2 * dim),
+        proj_out = linear(dim, in_ch, group = "conditioning"),
+    )
+
+    def forward(s, arm):
+        text = fact.switch("stream", "context")
+        txt_in, img_in = arm.on(text), arm.on(~text)
+        lanes = arm.request_of_token()
+        given = fact.switch("positions", "given")
+
+        # A text row sits at `(0, p, 0, 0)`, its place in its prompt; a
+        # picture's at `(0, L, h - (H - 1) / 2, w - (W - 1) / 2)`, the frame
+        # after its group's L text rows, its grid centred on the origin
+        # (pipeline `_RoPE.forward`).
+        def cells(sub, box):
+            return ops.gather.split_cols(ops.conv.cells(sub.token_grid(box), sub.positions(), 0), 3)
+
+        place, _ = ops.gather.split_cols(cells(txt_in, cell)[0], 1)
+        none = fill_like(place, 0.0)
+        text_cells = ops.gather.concat_cols([none, place, none, none])
+        at, size = cells(img_in, patch)
+        frame, hw = ops.gather.split_cols(at, 1)
+        _, extent = ops.gather.split_cols(size, 1)
+        follow = ops.gather.group_rows(txt_in.group_indptr(), arm.group_of_lane(), lanes)
+        image_cells = ops.gather.concat_cols([
+            fill_like(frame, 0.0),
+            ops.elemwise.add(frame, follow.on(~text)),
+            hw - (extent * 0.5 - 0.5),
+        ])
+        computed = merge([text_cells, image_cells])
+        positions = merge([arm.on(given).input("positions", dtype.f32, "row", AXES), computed.on(~given)])
+
+        def attention_over(perm, csr, mask):
+            pack = ops.gather.pack_rows
+
+            def attention(q, k, v):
+                o = ops.attn.ragged(pack(q, perm), pack(k, perm), pack(v, perm), csr, csr, c.head_dim, sm_scale, mask)
+                return ops.gather.unpack_rows(o, perm)
+
+            return attention
+
+        # The text refiner reads a prompt's own rows both ways; the blocks,
+        # every row of a group.
+        own = attention_over(txt_in.row_permutation(), txt_in.lane_indptr(), unmasked())
+        joint = attention_over(arm.row_permutation(), arm.group_indptr(), group_block_diagonal())
+
+        # The timestep as the schedule states it, in f32, and no activation
+        # between its embedder and the modulations (pipeline
+        # `MOSSImageTransformer.forward`).
+        t = arm.input("timestep", dtype.f32, "lane", 1)
+        temb = s.t_embed_2(ops.elemwise.silu(s.t_embed_1(sinusoid(t, c.t_freq_dim, 10000.0, True, 1.0))))
+        attn, rest = ops.gather.split_cols(s.modulation(temb), 2 * dim)
+        attn_gate, rest = ops.gather.split_cols(rest, dim)
+        ffn, ffn_gate = ops.gather.split_cols(rest, 2 * dim)
+        mods = struct(attn = attn, attn_gate = attn_gate, ffn = ffn, ffn_gate = ffn_gate)
+
+        txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.te_hidden))
+        for b in s.refiner:
+            txt = b(txt, positions.on(text), own)
+
+        # A lane's latents: the largest picture's at most.
+        grid, tgrid = img_in.grid(), img_in.token_grid(patch)
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64), default = default_voxels(c.sampling, 8))
+        x = merge([txt, s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))])
+        for b in s.blocks:
+            x = b(x, mods, lanes, positions, joint)
+
+        h = modulate(s.norm_out(x.on(~text)), s.mod_out(temb.on(~text)), lanes.on(~text), "shift_scale")
+        velocity = ops.conv.unpatchify(s.proj_out(h), tgrid, patch, grid)
+        output("velocity", velocity)
+        return velocity
+
+    return module(s, forward)
+
+def text_encoder(c, kv):
+    """Qwen 3.5's trunk, its rows read past its final norm (transformers'
+    `last_hidden_state`)."""
+    t = struct(
+        hidden = c.te_hidden,
+        inter = c.te_inter,
+        attn_every = c.te_attn_every,
+        q_heads = c.te_q_heads,
+        kv_heads = c.te_kv_heads,
+        head_dim = c.te_head_dim,
+        rotary_dim = c.te_rotary_dim,
+        theta = c.te_theta,
+        k_heads = c.te_k_heads,
+        v_heads = c.te_v_heads,
+        k_dim = c.te_k_dim,
+        v_dim = c.te_v_dim,
+        conv_kernel = c.te_conv_kernel,
+        norm_eps = c.te_eps,
+        kv = kv,
+        adapted = False,
+    )
+    s = struct(
+        embed = embed(c.te_vocab, c.te_hidden, group = "table"),
+        head = None,
+        layers = [decoder_layer(l, t) for l in range(c.te_layers)],
+        final_norm = rmsnorm(c.te_hidden, eps = c.te_eps, plus_one = True),
+    )
+
+    def forward(s, arm):
+        y = s.embed(arm.tokens())
+        for layer in s.layers:
+            y = layer(y, arm, arm)
+        y = s.final_norm(y)
+        output("hidden", y)
+        return y
+
+    return module(s, forward)
+
+def moss_image(c, kv = dtype.bf16):
+    """The MOSS-Image model of dimensions `c`."""
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA: heads * head_dim must equal dim")
+    s = struct(
+        tokenizer = MOSS_IMAGE_TOKENIZER,
+        dit = denoiser(c),
+        te = text_encoder(c, kv),
+        vae = vae(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("stream", ["context", "latents"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.te(reading("text"))
+        trained_range_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS, snapped = True)
+        s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
+
+    # Imported to a target, the DiT blocks' projections and the text
+    # encoder's are held at it: those Comfy-Org's int8 repackage quantizes
+    # (Comfy-Org/MOSS-Image). The text refiner, the embedders, the
+    # modulations and the final layer stay wide, as there; so do the text
+    # encoder's table and its recurrences' gates.
+    def precisions(target):
+        return {group: compute(target) for group in ["conditioning", "table", "ba"]}
+
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+        meta = published(c, {
+            # Its release tokenizes the whole chat, cut at its end to 4096
+            # ids, and reads each prompt alone, unpadded (pipeline
+            # `encode_prompt`; "padded tokens cannot influence either text or
+            # joint attention", `MOSSImageTransformer`).
+            "text": {"max_tokens": 4096, "cut": "end", "pad": "none"},
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "sampling": c.sampling,
+            "latent": {
+                "channels": c.latent_ch,
+                "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, a token's square of them)
+                "size_multiple": 8 * PACK,
+                "temporal_compression": 1,
+                "first_frames": 1,
+                # (`cfg`: it is guided beside the unconditional where
+                # `guidance` is past 1)
+                "guidance": "cfg",
+            },
+        }),
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # MOSS-Image Base and SFT: a 5B DiT of 42 blocks, Qwen 3.5 9B's trunk
+    # and FLUX.2's VAE.
+    "5b": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (pipeline `__call__`: 50 steps, `guidance_scale` 3, at
+        # 1024x1024).
+        sampling = {"steps": 50, "guidance": 3.0, "size": {"width": 1024, "height": 1024}},
+        # Its largest picture, 4 MP (2K): OpenMOSS/MOSS-Image USERGUIDE.md:7.
+        largest = 2048 * 2048,
+        largest_source = "OpenMOSS/MOSS-Image USERGUIDE.md:7 (0.25M, 512x512, to 4M, 2K)",
+        layers = 42,
+        refiners = 2,
+        dim = 3072,
+        heads = 24,
+        head_dim = 128,
+        inter = 8192,
+        latent_ch = 32,
+        t_freq_dim = 256,
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        gate_cap = 4.0,
+        up_cap = 25.0,
+        shift = 5.0,
+        te_vocab = 248320,
+        te_hidden = 4096,
+        te_layers = 32,
+        te_inter = 12288,
+        te_attn_every = 4,
+        te_q_heads = 16,
+        te_kv_heads = 4,
+        te_head_dim = 256,
+        te_rotary_dim = 64,
+        te_theta = 10000000.0,
+        te_k_heads = 16,
+        te_v_heads = 32,
+        te_k_dim = 128,
+        te_v_dim = 128,
+        te_conv_kernel = 4,
+        te_eps = 1e-6,
+        vae_blocks = [128, 256, 512, 512],
+        vae_decoder_blocks = [96, 192, 384, 384],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+}
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"5b": "moss_image"}
+
+def config(size = "5b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`dim = 256`)."""
+    return sized("MOSS-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+
+def model(size = "5b", kv_dtype = None, **overrides):
+    """MOSS-Image of the size `size` names (`SIZES`), its text encoder's kv
+    rows at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
+    return moss_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

@@ -626,3 +626,153 @@ fn single_proj_out(
         _ => None,
     }
 }
+
+/// MOSS-Image as OpenMOSS' diffusers pipeline stores it, narrow and few blocks deep: its blocks'
+/// up and gate sides one tensor, its text encoder a `Qwen3_5Model`, its VAE's decoder narrower
+/// than its encoder.
+#[test]
+fn moss_image() {
+    let args = [
+        "size=5b",
+        "layers=2",
+        "dim=256",
+        "heads=2",
+        "inter=512",
+        "te_hidden=256",
+        "te_inter=512",
+        "te_layers=4",
+    ];
+    let (dim, inter, head, te) = (256, 512, 128, 256);
+    let mut t = crate::common::Tensors::new("dit.");
+    t.biased("video_embedder", dim, 128);
+    t.biased("text_embedder.proj", dim, te);
+    for i in 0..2 {
+        let s = format!("text_embedder.blocks.{i}.");
+        for (norm, width) in [
+            ("norm1", dim),
+            ("norm2", dim),
+            ("q_norm", head),
+            ("k_norm", head),
+        ] {
+            t.put(format!("{s}{norm}.weight"), &[width]);
+            t.put(format!("layers.{i}.{norm}.weight"), &[width]);
+        }
+        t.biased(format!("{s}qkv"), 3 * dim, dim);
+        t.biased(format!("{s}proj"), dim, dim);
+        t.biased(format!("{s}ffn_gate"), inter, dim);
+        t.biased(format!("{s}ffn_up"), inter, dim);
+        t.biased(format!("{s}ffn_down"), dim, inter);
+        for leg in ["q", "k", "v", "o"] {
+            t.linear(format!("layers.{i}.proj.{leg}"), dim, dim);
+        }
+        t.linear(format!("layers.{i}.proj.ffn_up_gate"), 2 * inter, dim);
+        t.linear(format!("layers.{i}.proj.ffn_down"), dim, inter);
+    }
+    t.biased("time_embedding.0", dim, 256);
+    t.biased("time_embedding.2", dim, dim);
+    t.biased("shared_block_modulation", 6 * dim, dim);
+    t.put("final_norm_video.weight", &[dim]);
+    t.biased("video_head_modulation", 2 * dim, dim);
+    t.linear("final_linear_video", 128, dim);
+
+    t.under("te.language_model.");
+    t.linear("embed_tokens", 248_320, te);
+    t.put("norm.weight", &[te]);
+    for l in 0..4 {
+        let s = format!("layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[te]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[te]);
+        t.linear(format!("{s}mlp.gate_proj"), 512, te);
+        t.linear(format!("{s}mlp.up_proj"), 512, te);
+        t.linear(format!("{s}mlp.down_proj"), te, 512);
+        if l == 3 {
+            t.linear(format!("{s}self_attn.q_proj"), 2 * 16 * 256, te);
+            t.linear(format!("{s}self_attn.k_proj"), 4 * 256, te);
+            t.linear(format!("{s}self_attn.v_proj"), 4 * 256, te);
+            t.linear(format!("{s}self_attn.o_proj"), te, 16 * 256);
+            t.put(format!("{s}self_attn.q_norm.weight"), &[256]);
+            t.put(format!("{s}self_attn.k_norm.weight"), &[256]);
+        } else {
+            let g = format!("{s}linear_attn.");
+            t.linear(format!("{g}in_proj_qkv"), 8192, te);
+            t.linear(format!("{g}in_proj_z"), 4096, te);
+            t.linear(format!("{g}in_proj_b"), 32, te);
+            t.linear(format!("{g}in_proj_a"), 32, te);
+            t.conv1d(format!("{g}conv1d"), 8192, 1, 4, false);
+            t.put(format!("{g}dt_bias"), &[32]);
+            t.put_as(format!("{g}A_log"), &[32], Dtype::F32);
+            t.put(format!("{g}norm.weight"), &[128]);
+            t.linear(format!("{g}out_proj"), te, 4096);
+        }
+    }
+
+    let mut t = t.at(Dtype::F32);
+    t.under("vae.");
+    flux2_vae(&mut t, [128, 256, 512, 512], [96, 192, 384, 384]);
+    reads_whole("moss_image.poem", &args, &t.release());
+}
+
+/// FLUX.2's VAE (`AutoencoderKLFlux2`), its encoder's and decoder's stages these many channels
+/// wide.
+fn flux2_vae(t: &mut crate::common::Tensors, encoder: [usize; 4], decoder: [usize; 4]) {
+    let conv = |t: &mut crate::common::Tensors, stem: &str, out, inp, side| {
+        t.put(format!("{stem}.weight"), &[out, inp, side, side]);
+        t.put(format!("{stem}.bias"), &[out]);
+    };
+    let resnet = |t: &mut crate::common::Tensors, stem: &str, inp, out| {
+        t.norm(format!("{stem}.norm1"), inp);
+        conv(t, &format!("{stem}.conv1"), out, inp, 3);
+        t.norm(format!("{stem}.norm2"), out);
+        conv(t, &format!("{stem}.conv2"), out, out, 3);
+        if inp != out {
+            conv(t, &format!("{stem}.conv_shortcut"), out, inp, 1);
+        }
+    };
+    let ends = |t: &mut crate::common::Tensors, half: &str, top: usize, last: usize| {
+        for i in 0..2 {
+            resnet(t, &format!("{half}.mid_block.resnets.{i}"), top, top);
+        }
+        let attn = format!("{half}.mid_block.attentions.0.");
+        t.norm(format!("{attn}group_norm"), top);
+        for leg in ["to_q", "to_k", "to_v", "to_out.0"] {
+            t.biased(format!("{attn}{leg}"), top, top);
+        }
+        t.norm(format!("{half}.conv_norm_out"), last);
+    };
+    t.put("bn.running_mean", &[128]);
+    t.put("bn.running_var", &[128]);
+    conv(t, "quant_conv", 64, 64, 1);
+    conv(t, "post_quant_conv", 32, 32, 1);
+
+    conv(t, "encoder.conv_in", encoder[0], 3, 3);
+    let mut from = encoder[0];
+    for (i, to) in encoder.into_iter().enumerate() {
+        for r in 0..2 {
+            let stem = format!("encoder.down_blocks.{i}.resnets.{r}");
+            resnet(t, &stem, from, to);
+            from = to;
+        }
+        if i < 3 {
+            let stem = format!("encoder.down_blocks.{i}.downsamplers.0.conv");
+            conv(t, &stem, to, to, 3);
+        }
+    }
+    ends(t, "encoder", encoder[3], encoder[3]);
+    conv(t, "encoder.conv_out", 64, encoder[3], 3);
+
+    conv(t, "decoder.conv_in", decoder[3], 32, 3);
+    ends(t, "decoder", decoder[3], decoder[0]);
+    let mut from = decoder[3];
+    for (i, to) in decoder.into_iter().rev().enumerate() {
+        for r in 0..3 {
+            let stem = format!("decoder.up_blocks.{i}.resnets.{r}");
+            resnet(t, &stem, from, to);
+            from = to;
+        }
+        if i < 3 {
+            let stem = format!("decoder.up_blocks.{i}.upsamplers.0.conv");
+            conv(t, &stem, to, to, 3);
+        }
+    }
+    conv(t, "decoder.conv_out", 3, decoder[0], 3);
+}
