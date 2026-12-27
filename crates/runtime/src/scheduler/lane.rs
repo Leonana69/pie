@@ -1456,13 +1456,18 @@ impl Lane {
                             let release = vm.release_idle.swap(false, AcqRel);
                             let flushed = vm.flush_pending_ops(engine)
                                 .inspect_err(|error| tracing::debug!(%error, "vm flush while idle; the next fire flushes"));
+                            let sampled_at = Instant::now();
                             let reading =
                                 engine.idle_pressure(&|| release && flushed.is_ok() && !arrived());
                             *poll = reading.is_some();
                             if reading.is_some_and(|(pressure, _)| pressure > 0.0) && !arrived() {
-                                let since = outside_since.get_or_insert_with(Instant::now);
+                                let since = outside_since.get_or_insert(sampled_at);
                                 report(Event::OutsidePressure(
-                                    since.elapsed().as_millis().try_into().unwrap_or(i64::MAX),
+                                    sampled_at
+                                        .duration_since(*since)
+                                        .as_millis()
+                                        .try_into()
+                                        .unwrap_or(i64::MAX),
                                 ));
                             } else if outside_since.take().is_some() {
                                 report(Event::OutsidePressure(0));
