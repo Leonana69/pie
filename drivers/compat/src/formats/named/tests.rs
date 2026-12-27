@@ -148,6 +148,14 @@ fn every_served_program_states_a_format_its_driver_holds() {
             if driver == "harmony" {
                 assert_eq!(meta["format"], driver.as_str(), "{program}");
             }
+            if driver == "muse" {
+                let expected = match program.as_str() {
+                    "muse_glimmer(size=30b)" => "glimmer",
+                    "muse_glimmer(size=1p5_30b)" => "glimmer15",
+                    _ => panic!("unlisted Muse release: {program}"),
+                };
+                assert_eq!(meta["format"], expected, "{program}");
+            }
             continue;
         }
         let Some(format) = meta.get("format") else {
