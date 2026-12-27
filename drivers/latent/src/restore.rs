@@ -337,6 +337,12 @@ pub async fn draw(
             "steps",
         ));
     }
+    if req.sampler.is_some() {
+        return Err(refused(
+            "this model restores in one step of its own: it takes no `sampler`".into(),
+            "sampler",
+        ));
+    }
     if let Some(guidance) = req.guidance.filter(|&g| g != 1.0) {
         return Err(crate::unguided(guidance).into());
     }

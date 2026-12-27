@@ -6,7 +6,8 @@
 //! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
 //! refused: nothing here repaints a region. Beyond the API's own fields a request
 //! may name the sampler's `seed` (0 by default; picture `i` is seeded
-//! `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the empty
+//! `seed + i`), its `steps` and `guidance`, the `sampler` that steps it (one
+//! the model states it samples with), a `negative_prompt` (the empty
 //! one by default) the sampler guides away from, and `trace: true`, which returns
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file. `width` and `height` each stand in for their
@@ -42,6 +43,9 @@ pub struct ImageRequest {
     pub seed: u32,
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
+    /// The solver it is stepped with, by its name; the model's own where
+    /// it names none.
+    pub sampler: Option<String>,
     pub trace: bool,
     /// Whether the request names its `size` (`auto` names none).
     pub sized: bool,
@@ -54,7 +58,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 25] = [
+const KEYS: [&str; 26] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -71,6 +75,7 @@ const KEYS: [&str; 25] = [
     "trace",
     "seed",
     "steps",
+    "sampler",
     "background",
     "stream",
     "partial_images",
@@ -302,6 +307,11 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             ));
         }
     };
+    let sampler = match body.get("sampler") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(invalid("`sampler` must be a string", "sampler")),
+    };
     Ok(ImageRequest {
         prompt,
         negative_prompt,
@@ -312,6 +322,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         seed: uint(body, "seed")?.unwrap_or(0),
         steps: uint(body, "steps")?,
         guidance,
+        sampler,
         trace,
         sized,
         references,
@@ -396,6 +407,20 @@ pub fn steps_required() -> ApiError {
     invalid(
         "`steps` is required: this model states no number of its own",
         "steps",
+    )
+}
+
+/// A 400 for a `sampler` the model does not sample with, naming those it
+/// does (`offered`, its own first).
+#[must_use]
+pub fn sampler_refused(name: &str, offered: &[&str]) -> ApiError {
+    let offered: Vec<String> = offered.iter().map(|name| format!("`{name}`")).collect();
+    invalid(
+        format!(
+            "this model does not sample with `{name}`; its `sampler` is {}",
+            offered.join(", ")
+        ),
+        "sampler",
     )
 }
 
@@ -663,6 +688,30 @@ mod tests {
         assert_eq!(
             param(json!({"prompt": "x", "negative_prompt": 1})),
             "negative_prompt"
+        );
+        assert_eq!(param(json!({"prompt": "x", "sampler": 1})), "sampler");
+    }
+
+    #[test]
+    fn a_sampler_is_read_by_name_and_refused_naming_those_there_are() {
+        let sampler = |body: Value| {
+            let req = parse(&body).unwrap();
+            assert!(req.unread.is_empty(), "{:?}", req.unread);
+            req.sampler
+        };
+        assert_eq!(sampler(json!({"prompt": "x"})), None);
+        assert_eq!(sampler(json!({"prompt": "x", "sampler": null})), None);
+        assert_eq!(
+            sampler(json!({"prompt": "x", "sampler": "dpmpp_2m"})).as_deref(),
+            Some("dpmpp_2m")
+        );
+        let refused = sampler_refused("ddim", &["euler", "dpmpp_2m"]);
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.body["error"]["param"], "sampler");
+        let message = refused.body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`ddim`") && message.ends_with("`euler`, `dpmpp_2m`"),
+            "{message}"
         );
     }
 
