@@ -1,10 +1,15 @@
 //! LoRAs merged into the weights ([`engine::lora`]): each weight one touches
 //! is computed whole, the checkpoint's own plus what every LoRA adds, into a
-//! buffer beside it, and the weight's handle points there. The checkpoint's
-//! planes, most of them the serving file's own pages, are never written, so
-//! taking the LoRAs off points the handles back at them.
+//! buffer of its own, and the weight's handle points there. The serving
+//! file's pages are never written, and those of a weight that differs are let
+//! go of ([`crate::windowed`]), so the model takes about what it took: the
+//! next merge reads the checkpoint's own back from the file, and so does
+//! taking the LoRAs off. (A weight the load derived, a convolution's, is the
+//! one kept beside its buffer: no plane of the file is it.)
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -15,27 +20,36 @@ use checkpoint::types::{Axis, DType, Encoding};
 use engine::lora::{Merge, Merged, PLANES};
 use poem_ir::{Dtype, ParamLayout, Trace, gate_up_row};
 
-use crate::device::handles::Binding;
-use crate::device::{Buffer, Context, Handles, Pipelines};
+use crate::device::alloc::FileWriter;
+use crate::device::{Binding, Buffer, Context, Handles, Pipelines};
 use crate::encode::Sink;
 use crate::error::{Fault, Result};
 use crate::kernels_metal::Tensor;
 use crate::kernels_metal::encode::{Arg, Encode, Fire, Grid};
 use crate::run::WeightRow;
 use crate::weights::Weights;
+use crate::windowed::{Recut, Span, Windows};
 
-/// The factors one command buffer reads, at most: what the host holds of
-/// them at a time beside the merged weights.
+/// The bytes of factors one command buffer reads, at most: all a merge takes
+/// beside the weights it computes.
 const STAGED: u64 = 256 << 20;
 
 const FILE: &str = "linear/lora_merge.metal";
+
+/// Where the checkpoint's own of a weight lies: in the serving file, or in
+/// memory the load wrote it to.
+#[derive(Debug, Clone)]
+enum Own {
+    Filed(Span),
+    Held(Binding),
+}
 
 /// A weight that differs from the checkpoint's: its handle, where the
 /// checkpoint's own lies, and the buffer it is read from now.
 #[derive(Debug)]
 struct Overlaid {
     handle: u32,
-    own: Binding,
+    own: Own,
     buffer: Buffer,
 }
 
@@ -114,9 +128,19 @@ impl Target {
         (self.plane.width as usize).div_ceil(4)
     }
 
+    /// The bytes it takes.
+    fn bytes(&self) -> u64 {
+        let element = arm(self.plane.dtype).map_or(0, |(bytes, _)| bytes);
+        u64::from(self.plane.rows) * u64::from(self.plane.width) * element
+    }
+
+    fn floats(&self) -> usize {
+        self.rank() * (self.runs() * 4 + self.plane.rows as usize)
+    }
+
+    /// The bytes its factors take, as the kernel reads them.
     fn staged(&self) -> u64 {
-        let floats = self.rank() * (self.runs() * 4 + self.plane.rows as usize);
-        floats as u64 * 4
+        self.floats() as u64 * 4
     }
 }
 
@@ -309,7 +333,7 @@ fn targets(trace: &Trace, weights: &Weights, opened: &[(PathBuf, Opened)]) -> Re
 /// `target`'s factors as the kernel reads them: `a`, its rows padded, then
 /// `b`, each LoRA's rank after the last's and its strength in `b`.
 fn stage(
-    into: &mut Vec<f32>,
+    into: &mut [f32],
     target: &Target,
     layout: &ParamLayout,
     opened: &[(PathBuf, Opened)],
@@ -317,9 +341,8 @@ fn stage(
 ) -> Result<()> {
     let (rows, width) = (target.plane.rows as usize, target.plane.width as usize);
     let (rank, stride) = (target.rank(), target.runs() * 4);
-    let start = into.len();
-    into.resize(start + rank * (stride + rows), 0.0);
-    let (a, b) = into[start..].split_at_mut(rank * stride);
+    into.fill(0.0);
+    let (a, b) = into.split_at_mut(rank * stride);
     let columns: Vec<usize> = (0..width).map(|c| stored_column(layout, c)).collect();
     let mut before = 0;
     for part in &target.parts {
@@ -341,8 +364,86 @@ fn stage(
     Ok(())
 }
 
+/// A weight's own to read from the serving file: the buffer it goes in, and
+/// `(into, from, bytes)`.
+type Read = (FileWriter, (u64, u64, u64));
+
+/// Stages `now`'s factors in `into`, one weight's after another's, by as many
+/// threads as there are performance cores, while as many read `reads` from the
+/// serving file: the weights' own, each into its buffer.
+fn read(
+    into: &mut [f32],
+    trace: &Trace,
+    now: &[Target],
+    opened: &[(PathBuf, Opened)],
+    strengths: &[f32],
+    file: Option<&File>,
+    reads: Vec<Read>,
+) -> Result<()> {
+    let cores = (crate::chip::perf_cores() as usize).max(1);
+    let mut shares: Vec<Vec<Read>> = (0..cores).map(|_| Vec::new()).collect();
+    for (at, read) in reads.into_iter().enumerate() {
+        shares[at % cores].push(read);
+    }
+    let mut rest = into;
+    let mut seats: Vec<Vec<(&Target, &mut [f32])>> = Vec::new();
+    for run in now.chunks(now.len().div_ceil(cores).max(1)) {
+        let mut seated = Vec::with_capacity(run.len());
+        for target in run {
+            let (own, after) = std::mem::take(&mut rest).split_at_mut(target.floats());
+            rest = after;
+            seated.push((target, own));
+        }
+        seats.push(seated);
+    }
+    let done: Vec<Result<()>> = std::thread::scope(|scope| {
+        let mut working = Vec::new();
+        for share in shares {
+            working.push(scope.spawn(move || {
+                let Some(file) = file else { return Ok(()) };
+                (share.iter()).try_for_each(|(into, job)| into.pread(file, &[*job], 1))
+            }));
+        }
+        for seated in seats {
+            working.push(scope.spawn(move || {
+                (seated.into_iter()).try_for_each(|(target, into)| {
+                    let layout = &trace.params[target.param].layout;
+                    stage(into, target, layout, opened, strengths)
+                })
+            }));
+        }
+        (working.into_iter())
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.into_iter().collect()
+}
+
+/// `targets` in runs whose factors take [`STAGED`] bytes at most, or of one.
+fn batches(targets: &[Target]) -> Vec<&[Target]> {
+    let mut batches = Vec::new();
+    let mut rest = targets;
+    while !rest.is_empty() {
+        let mut staged = 0;
+        let count = (rest.iter())
+            .take_while(|target| {
+                staged += target.staged();
+                staged <= STAGED
+            })
+            .count();
+        let (now, later) = rest.split_at(count.max(1));
+        batches.push(now);
+        rest = later;
+    }
+    batches
+}
+
 impl Overlay {
-    /// The bytes the weights that differ take beside the checkpoint's.
+    /// The bytes the weights that differ take.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.weights.values().map(|held| held.buffer.bytes()).sum()
@@ -354,17 +455,6 @@ impl Overlay {
             bytes: self.bytes(),
             computed,
         }
-    }
-
-    /// Points every weight back at the checkpoint's own.
-    fn take_off(&mut self, device: &Context, handles: &Handles) -> Result<()> {
-        self.holds.clear();
-        for held in self.weights.values() {
-            handles.point(held.handle, held.own.clone())?;
-        }
-        device.hold_resident(self.weights.values().map(|held| held.buffer.slab()), false)?;
-        self.weights.clear();
-        Ok(())
     }
 }
 
@@ -430,14 +520,16 @@ impl Weights {
 
     /// Holds the checkpoint's weights with `merge`'s LoRAs added. No fire is
     /// in flight: the caller waited for them. A merge refused for what it
-    /// names leaves the weights as they were; one that fails on the device
-    /// leaves the checkpoint's own.
+    /// names leaves the weights as they were; one that fails on the device or
+    /// the file leaves the checkpoint's own, or, where they do not come back
+    /// either, the weights `torn`.
     pub fn merge(
         &mut self,
         device: &Context,
         handles: &Handles,
         trace: &Trace,
         merge: &Merge,
+        torn: &mut bool,
     ) -> Result<Merged> {
         let mut holds = Vec::new();
         for lora in &merge.loras {
@@ -458,12 +550,11 @@ impl Weights {
         if holds == self.overlay.holds {
             return Ok(self.overlay.merged(false));
         }
-        if holds.is_empty() {
-            self.overlay.take_off(device, handles)?;
-            return Ok(self.overlay.merged(true));
-        }
 
         // All that can be refused is, before a weight moves.
+        if let Some(windows) = &self.mapped {
+            windows.unchanged()?;
+        }
         let mut opened = Vec::with_capacity(holds.len());
         for held in &holds {
             let checked = self.overlay.checked.contains(&held.file);
@@ -474,107 +565,157 @@ impl Weights {
             self.overlay.checked.insert(held.file.clone());
         }
         let targets = targets(trace, self, &opened)?;
-        let needs = |target: &Target| {
-            let element = arm(target.plane.dtype).map_or(0, |(bytes, _)| bytes);
-            u64::from(target.plane.rows) * u64::from(target.plane.width) * element
+        let need: u64 = targets.iter().map(Target::bytes).sum();
+        // (a fire's own handles, which the last left, bind the weights too)
+        if handles.sealed() > 0 {
+            handles.rewind();
+        }
+        // What the weights hold beside what this merge replaces.
+        let beside = (device.allocated())
+            .saturating_sub(self.overlay.bytes())
+            .saturating_sub(self.mapped_bytes());
+        let next = match &mut self.mapped {
+            Some(windows) => {
+                windows.note(handles);
+                let gone = (targets.iter().map(|target| target.plane.buf))
+                    .filter(|&handle| windows.home(handle).is_some())
+                    .collect();
+                Some(windows.recut(device, gone)?)
+            }
+            None => None,
         };
-        let need: u64 = targets.iter().map(needs).sum();
-        // The last merge's buffers go first: what they held is room.
-        let have = (device.working_set().saturating_sub(device.allocated()))
-            .saturating_add(self.overlay.bytes());
-        if need > have {
+        let have = (device.working_set())
+            .saturating_sub(beside)
+            .saturating_sub(next.as_ref().map_or(0, Recut::bytes));
+        if !holds.is_empty() && need > have {
             return Err(Fault::Ceiling {
-                what: "bytes beside the model for the weights these LoRAs change",
+                what: "bytes for the weights these LoRAs change",
                 need,
                 have,
             });
         }
 
-        self.overlay.take_off(device, handles)?;
         let strengths: Vec<f32> = holds.iter().map(|held| held.strength).collect();
+        self.overlay.holds.clear();
         let minted = handles.len();
-        let laid = self.lay(device, handles, trace, &targets, &opened, &strengths, needs);
+        *torn = true;
+        let laid = (self.make_room(device, handles, &targets, next))
+            .and_then(|()| self.lay(device, handles, trace, &targets, &opened, &strengths));
         handles.truncate(minted);
-        let laid = laid?;
-        device.hold_resident(laid.values().map(|held| held.buffer.slab()), true)?;
-        for held in laid.values() {
-            handles.rebind(held.handle, &held.buffer)?;
+        if let Err(why) = laid {
+            // The checkpoint's own again, as the load laid them.
+            let next = match &self.mapped {
+                Some(windows) => Some(windows.recut(device, BTreeSet::new())?),
+                None => None,
+            };
+            self.make_room(device, handles, &[], next)?;
+            *torn = false;
+            return Err(why);
         }
-        self.overlay.weights = laid;
+        *torn = false;
         self.overlay.holds = holds;
         Ok(self.overlay.merged(true))
     }
 
-    /// Computes `targets` into buffers of their own, binding no weight.
-    #[allow(clippy::too_many_arguments)]
+    /// Lets go of the file's planes of the weights `targets` computes, and of
+    /// the buffers of those no longer among them, which are the checkpoint's
+    /// own again. The buffers left are computed in again; a target of the file
+    /// with none binds no memory until it is laid.
+    fn make_room(
+        &mut self,
+        device: &Context,
+        handles: &Handles,
+        targets: &[Target],
+        next: Option<Recut>,
+    ) -> Result<()> {
+        let kept = &mut self.overlay.weights;
+        let stay: BTreeSet<usize> = targets.iter().map(|target| target.param).collect();
+        let off: Vec<Overlaid> = (kept.extract_if(.., |param, _| !stay.contains(param)))
+            .map(|(_, held)| held)
+            .collect();
+        for held in &off {
+            if let Own::Held(own) = &held.own {
+                handles.point(held.handle, own.clone())?;
+            }
+        }
+        device.hold_resident(off.iter().map(|held| held.buffer.slab()), false)?;
+        if let (Some(windows), Some(next)) = (&mut self.mapped, next) {
+            let nowhere = Buffer::zeroed(device, 0)?;
+            for target in targets {
+                let filed = windows.home(target.plane.buf).is_some();
+                if filed && !kept.contains_key(&target.param) {
+                    handles.rebind(target.plane.buf, &nowhere)?;
+                }
+            }
+            windows.turn(device, handles, next, move || drop(off))?;
+        }
+        Ok(())
+    }
+
+    /// Computes `targets` into buffers of their own, those they have or new
+    /// ones, and points their handles there.
     fn lay(
-        &self,
+        &mut self,
         device: &Context,
         handles: &Handles,
         trace: &Trace,
         targets: &[Target],
         opened: &[(PathBuf, Opened)],
         strengths: &[f32],
-        needs: impl Fn(&Target) -> u64,
-    ) -> Result<BTreeMap<usize, Overlaid>> {
+    ) -> Result<()> {
+        let laid = &mut self.overlay.weights;
+        let windows = self.mapped.as_ref();
         let pipelines = Pipelines::new();
-        let mut laid = BTreeMap::new();
-        let mut rest = targets;
-        while !rest.is_empty() {
-            let mut staged = 0;
-            let batch = (rest.iter())
-                .take_while(|target| {
-                    staged += target.staged();
-                    staged <= STAGED
-                })
-                .count()
-                .max(1);
-            let (now, later) = rest.split_at(batch);
-            rest = later;
-
-            // The factors of a batch, staged by as many threads as there are
-            // performance cores, each a run of its weights.
-            let threads = (crate::chip::perf_cores() as usize).clamp(1, now.len());
-            let parts: Vec<Result<Vec<f32>>> = std::thread::scope(|scope| {
-                let working: Vec<_> = (now.chunks(now.len().div_ceil(threads)))
-                    .map(|run| {
-                        scope.spawn(move || {
-                            let mut into = Vec::new();
-                            for target in run {
-                                let layout = &trace.params[target.param].layout;
-                                stage(&mut into, target, layout, opened, strengths)?;
+        let batches = batches(targets);
+        let staged = |run: &&[Target]| run.iter().map(Target::staged).sum();
+        let most = batches.iter().map(staged).max().unwrap_or(0);
+        let mut factors = Buffer::unwritten(device, most)?;
+        for now in batches {
+            let mut reads = Vec::new();
+            for target in now {
+                let handle = target.plane.buf;
+                let held = match laid.entry(target.param) {
+                    Entry::Occupied(held) => held.into_mut(),
+                    Entry::Vacant(seat) => {
+                        let filed = windows.and_then(|windows| windows.home(handle));
+                        let own = match (filed, handles.get(handle)) {
+                            (Some(span), _) => Own::Filed(span),
+                            (None, Some(own)) => Own::Held(own.clone()),
+                            (None, None) => {
+                                let name = &trace.params[target.param].name;
+                                return Err(Fault::Unbound {
+                                    what: format!("the handle of `{name}`"),
+                                });
                             }
-                            Ok(into)
+                        };
+                        let buffer = Buffer::unwritten(device, target.bytes())?;
+                        seat.insert(Overlaid {
+                            handle,
+                            own,
+                            buffer,
                         })
-                    })
-                    .collect();
-                (working.into_iter())
-                    .map(|thread| {
-                        thread
-                            .join()
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                    })
-                    .collect()
-            });
-            let bytes: u64 = now.iter().map(Target::staged).sum();
-            let mut factors = Buffer::unwritten(device, bytes)?;
-            let mut at = 0;
-            for part in parts {
-                let part = part?;
-                factors.write_floats(at, &part)?;
-                at += part.len() as u64 * 4;
+                    }
+                };
+                if let Own::Filed((from, _)) = held.own {
+                    let job = (0, from, target.bytes());
+                    reads.push((held.buffer.file_writer(&[job])?, job));
+                }
             }
+            let file = windows.map(Windows::file);
+            let staged = factors.floats_mut(now.iter().map(Target::floats).sum())?;
+            read(staged, trace, now, opened, strengths, file, reads)?;
 
             let frame = device.frame()?;
             let sink = Sink::new(device, &frame, &pipelines, handles);
             let mut at = 0u64;
             for target in now {
+                let Some(held) = laid.get(&target.param) else {
+                    continue;
+                };
                 let plane = target.plane;
                 let (rank, runs) = (target.rank() as u32, target.runs() as u32);
                 let split = u64::from(rank) * u64::from(runs) * 16;
                 let end = at + target.staged();
-                let bytes = needs(target);
-                let buffer = Buffer::unwritten(device, bytes)?;
                 let a = Tensor::new(
                     handles.bind(&factors, at, split)?,
                     rank,
@@ -587,13 +728,22 @@ impl Weights {
                     rank,
                     Dtype::F32,
                 );
-                let out = handles.bind(&buffer, 0, bytes)?;
-                let out = Tensor::new(out, plane.rows, plane.width, plane.dtype);
+                let whole = |handle| Tensor::new(handle, plane.rows, plane.width, plane.dtype);
+                let out = whole(handles.bind(&held.buffer, 0, target.bytes())?);
+                // The file's was read into the buffer, and is summed there.
+                let base = match &held.own {
+                    Own::Filed(_) => out,
+                    Own::Held(own) => {
+                        let handle = handles.bind(&held.buffer, 0, 0)?;
+                        handles.point(handle, own.clone())?;
+                        whole(handle)
+                    }
+                };
                 let entry = arm(plane.dtype).map_or("", |(_, entry)| entry);
                 sink.fire(
                     Fire::at(FILE, entry).apply(Grid::of([runs, plane.rows, 1], [32, 8, 1])),
                     &[
-                        plane.arg(),
+                        base.arg(),
                         a.arg(),
                         b.arg(),
                         out.arg_mut(),
@@ -603,21 +753,14 @@ impl Weights {
                     ],
                 )?;
                 at = end;
-                let own = handles.get(plane.buf).ok_or_else(|| Fault::Unbound {
-                    what: format!("the handle of `{}`", trace.params[target.param].name),
-                })?;
-                laid.insert(
-                    target.param,
-                    Overlaid {
-                        handle: plane.buf,
-                        own: own.clone(),
-                        buffer,
-                    },
-                );
             }
             frame.commit()?;
         }
-        Ok(laid)
+        device.hold_resident(laid.values().map(|held| held.buffer.slab()), true)?;
+        for held in laid.values() {
+            handles.rebind(held.handle, &held.buffer)?;
+        }
+        Ok(())
     }
 
     /// Weight `param` where it lies whole as one plane every fire reads

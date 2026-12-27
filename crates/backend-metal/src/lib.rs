@@ -53,6 +53,7 @@ pub mod tune;
 pub(crate) mod voxels;
 pub mod weights;
 pub mod window;
+mod windowed;
 
 /// The fire a served Metal load is asked, `(lanes, tokens)`: the top of its
 /// rung lattice ([`rates::lattice_rows`]), the rows its load fires up to.

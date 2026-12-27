@@ -2982,6 +2982,14 @@ impl Shell {
         &self.measured_at_load
     }
 
+    /// Tests only (`test-limits`): the bytes of the serving file held
+    /// resident through its windows.
+    #[cfg(feature = "test-limits")]
+    #[must_use]
+    pub fn mapped_weight_bytes(&self) -> u64 {
+        self.weights.mapped_bytes()
+    }
+
     /// Tests only (`test-limits`): the bytes weight `name` holds as fires
     /// read it now, LoRAs merged and in the order it is stored; `None` for
     /// one no plane alone holds.
@@ -3742,7 +3750,7 @@ impl Shell {
         }
         // (a reload refused leaves the LoRAs on the weights it left)
         if self.weights.unreloadable().is_none() {
-            self.merge_loras(&engine::lora::Merge::default())?;
+            self.merge_loras(&engine::lora::Merge::default(), torn)?;
         }
         self.drain()?;
         self.weights.reload(&self.trace, contract, path, torn)
@@ -3750,7 +3758,11 @@ impl Shell {
 
     /// Adds `merge`'s LoRAs to the weights, once every fire in flight landed
     /// ([`Weights::merge`]).
-    pub fn merge_loras(&mut self, merge: &engine::lora::Merge) -> Result<engine::lora::Merged> {
+    pub fn merge_loras(
+        &mut self,
+        merge: &engine::lora::Merge,
+        torn: &mut bool,
+    ) -> Result<engine::lora::Merged> {
         if self.weights.ranks() > 1 && !merge.loras.is_empty() {
             return Err(Fault::Load(checkpoint::error::Error::Unsupported(
                 "each rank of this load holds a share of the weights: no LoRA is merged into them"
@@ -3768,7 +3780,7 @@ impl Shell {
         let began = std::time::Instant::now();
         let merged = self
             .weights
-            .merge(&self.device, &self.handles, &self.trace, merge)?;
+            .merge(&self.device, &self.handles, &self.trace, merge, torn)?;
         if merged.computed {
             tracing::info!(
                 loras = merge.loras.len(),

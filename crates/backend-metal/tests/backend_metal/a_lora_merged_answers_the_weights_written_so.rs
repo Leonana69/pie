@@ -27,12 +27,18 @@ const CHANNELS: usize = 6;
 const TAPS: usize = 9;
 
 /// The weights, `(name, rows, columns)`.
-const WEIGHTS: [(&str, usize, usize); 4] = [
+const WEIGHTS: [(&str, usize, usize); 8] = [
     ("mid", WIDTH, WIDTH),
     ("proj", OUT, WIDTH),
     ("conv", CHANNELS, CHANNELS * TAPS),
     ("embed", VOCAB, WIDTH),
+    ("wide.0", WIDE, WIDE),
+    ("wide.1", WIDE, WIDE),
+    ("wide.2", WIDE, WIDE),
+    ("wide.table", VOCAB, WIDE),
 ];
+/// (a weight of many pages)
+const WIDE: usize = 768;
 
 fn sym(at: usize) -> Weight {
     let (name, rows, columns) = WEIGHTS[at];
@@ -51,6 +57,24 @@ impl ForwardHybrid for Rows {
         let x = ops::gather::embed(&inputs.tokens(), &sym(3), VOCAB as u32);
         let x = ops::linear::matmul(&x, &sym(0));
         let x = ops::linear::matmul(&x, &sym(1));
+        let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
+        poem::output("logits", &x, None);
+    }
+}
+
+/// Three weights of many pages each, one after another in the file.
+struct Wide;
+
+impl ForwardHybrid for Wide {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let mut x = ops::gather::embed(&inputs.tokens(), &sym(7), VOCAB as u32);
+        for at in 4..7 {
+            x = ops::linear::matmul(&x, &sym(at));
+        }
         let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
         poem::output("logits", &x, None);
     }
@@ -379,6 +403,93 @@ fn a_lora_merged_answers_the_weights_written_so() {
     assert_eq!((merged.weights, merged.bytes), (0, 0));
     assert_eq!(answers(&mut engine, &trace), own);
 
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file's pages of the weights that differ are let go of, and read back:
+/// the model takes with LoRAs about what it takes without.
+#[test]
+fn a_weight_a_lora_changes_is_held_once() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-lora-once-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let trace = poem::trace_hybrid("lora-wide", &Wide, Platform::Metal);
+    let wide = [4, 5, 6];
+    let middle = [factors(5, 2, 700)];
+    let ends = [factors(4, 3, 710), factors(6, 1, 720)];
+    write_lora(&at("middle"), &middle);
+    write_lora(&at("ends"), &ends);
+    write(&at("own"), &sums(&[4, 5, 6, 7], &[]));
+    let want = |loras: &[(&[Factors], f32)]| -> Vec<Vec<u8>> {
+        (sums(&wide, loras).iter())
+            .map(|(_, _, values)| bf16_bytes(values))
+            .collect()
+    };
+
+    let mut engine = load(at("own"), &trace);
+    let mapped = |engine: &mut backend_metal::Metal| {
+        let shell = engine.shell_mut().expect("loaded");
+        shell.mapped_weight_bytes()
+    };
+    let whole = mapped(&mut engine);
+    // Two pages of each weight it shares with what lies beside it.
+    let (each, slack) = ((WIDE * WIDE * 2) as u64, 6 * 16384);
+    for (loras, sums, gone) in [
+        (&[("middle", 0.5)][..], &[(&middle[..], 0.5)][..], 1),
+        (&[("ends", 1.0)], &[(&ends[..], 1.0)], 2),
+        (
+            &[("ends", 1.0), ("middle", -2.0)],
+            &[(&ends[..], 1.0), (&middle[..], -2.0)],
+            3,
+        ),
+        (&[("middle", 1.0)], &[(&middle[..], 1.0)], 1),
+        (&[], &[], 0),
+        (&[("ends", 0.25)], &[(&ends[..], 0.25)], 2),
+    ] {
+        let weights = engine.weights().expect("a loaded engine's weights");
+        let merged = weights.merge(&merge(&dir, loras)).expect("it merges");
+        assert_eq!(merged.bytes, gone * each);
+        assert!(held(&mut engine, &wide) == want(sums), "{loras:?}");
+        let now = mapped(&mut engine);
+        assert!(
+            now.abs_diff(whole - gone * each) <= slack,
+            "{loras:?}: {now} of {whole} bytes held through windows"
+        );
+    }
+
+    // A merge the device fails leaves the checkpoint's own.
+    {
+        backend_metal::device::fail_next_frame();
+        let weights = engine.weights().expect("a loaded engine's weights");
+        weights
+            .merge(&merge(&dir, &[("middle", 1.0)]))
+            .expect_err("the device failed it");
+        assert!(held(&mut engine, &wide) == want(&[]));
+        assert_eq!(mapped(&mut engine), whole);
+        let weights = engine.weights().expect("a loaded engine's weights");
+        let again = weights.merge(&merge(&dir, &[("ends", 0.25)]));
+        again.expect("and the next merges");
+        assert!(held(&mut engine, &wide) == want(&[(&ends, 0.25)]));
+    }
+
+    // A file written over since the load no longer holds the model to read
+    // back: refused, whatever is asked, and the weights are as they were.
+    let file = std::fs::File::options().write(true).open(at("own"));
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    (file.expect("the artifact opens").set_modified(later)).expect("its time is set");
+    for loras in [&[][..], &[("middle", 1.0)]] {
+        let weights = engine.weights().expect("a loaded engine's weights");
+        let refused = weights
+            .merge(&merge(&dir, loras))
+            .expect_err("another file");
+        assert!(refused.to_string().contains("written over"), "{refused}");
+        assert!(held(&mut engine, &wide) == want(&[(&ends, 0.25)]));
+    }
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1540,6 +1540,13 @@ impl Frame {
                     });
                 }
             }
+            #[cfg(feature = "fault-injection")]
+            if FAIL_NEXT.with(|next| next.replace(false)) {
+                return Err(Fault::Device {
+                    call: "waitUntilCompleted",
+                    why: INJECTED.to_string(),
+                });
+            }
             Ok(())
         }
         #[cfg(not(target_vendor = "apple"))]

@@ -358,7 +358,8 @@ impl Drop for Mapping {
     }
 }
 
-fn prefault(map: &Mapping, planes: &[(&str, u64, u64)]) {
+/// Reads `planes`' pages of the mapping in, as wide as the cores read.
+pub(crate) fn prefault(map: &Mapping, planes: &[(&str, u64, u64)]) {
     let page = page() as u64;
     let base = map.base().as_ptr() as usize as u64;
     let len = map.len();

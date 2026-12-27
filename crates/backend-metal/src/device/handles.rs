@@ -26,6 +26,19 @@ impl Binding {
         }
     }
 
+    /// `len` bytes of `buffer` from `offset`, checked by the caller.
+    pub(crate) fn cut(buffer: &crate::device::alloc::Buffer, offset: u64, len: u64) -> Binding {
+        Binding {
+            slab: buffer.slab().clone(),
+            offset,
+            len,
+        }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(crate) fn slab(&self) -> &Slab {
         &self.slab

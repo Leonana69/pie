@@ -29,8 +29,9 @@ pub struct Merge {
 }
 
 /// What a merge left: the weights that differ from the checkpoint's, the
-/// bytes they take beside it, and whether any was computed (`false`: the
-/// weights held these very LoRAs already).
+/// bytes they take (in place of its own, where a backend reads those from the
+/// serving file), and whether any was computed (`false`: the weights held
+/// these very LoRAs already).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Merged {
     pub weights: u32,

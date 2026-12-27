@@ -22,6 +22,7 @@ use crate::experts::Plan;
 use crate::mapping::{self, Mapping};
 use crate::run::{WeightRow, WeightTable};
 use crate::weight_store::Store;
+use crate::windowed::Windows;
 
 pub(crate) const ALIGN: u64 = 256;
 
@@ -41,7 +42,9 @@ pub struct Weights {
     /// lands the same share.
     partition: (u32, u32),
     store: Store,
-    mapped: Vec<Buffer>,
+    /// The windows the serving file's planes are read through (the warm
+    /// road); none where the load wrote every plane to memory.
+    pub(crate) mapped: Option<Windows>,
     table: WeightTable,
     banks: BTreeMap<String, Bank>,
     /// The registered banks' region of the pool's tables run: the zero
@@ -256,7 +259,7 @@ impl Weights {
         Ok(Weights {
             partition: (rank, world),
             store,
-            mapped: Vec::new(),
+            mapped: None,
             table: WeightTable(weight_table, Vec::new(), vec![None; trace.banks.len()]),
             banks: banks(trace, &places),
             bank_region: None,
@@ -275,12 +278,12 @@ impl Weights {
 
     #[must_use]
     pub fn warm(&self) -> bool {
-        !self.mapped.is_empty()
+        self.mapped.is_some()
     }
 
     #[must_use]
     pub fn windows(&self) -> usize {
-        self.mapped.len()
+        self.mapped.as_ref().map_or(0, Windows::count)
     }
 
     /// The tables run's bytes the registered banks take: one zero plane
@@ -395,7 +398,7 @@ impl Weights {
     /// instead. `None` where every plane lies in the weight store.
     #[must_use]
     pub fn unreloadable(&self) -> Option<&'static str> {
-        if !self.mapped.is_empty() {
+        if self.warm() {
             Some(
                 "this load reads its planes in place from the imported artifact's file \
                  mapping, which a reload cannot write: restart the server on the new \
@@ -920,10 +923,15 @@ impl Weights {
         Ok(())
     }
 
+    /// The bytes of the serving file held resident through its windows.
+    pub(crate) fn mapped_bytes(&self) -> u64 {
+        self.mapped.as_ref().map_or(0, Windows::bytes)
+    }
+
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.store.bytes()
-            + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
+            + self.mapped_bytes()
             + self
                 .decoded
                 .iter()
@@ -942,7 +950,7 @@ impl Weights {
             ("weights: the store", self.store.bytes()),
             (
                 "weights: the serving file's mapped windows",
-                self.mapped.iter().map(Buffer::bytes).sum(),
+                self.mapped_bytes(),
             ),
         ];
         for kind in [
@@ -974,7 +982,7 @@ impl Weights {
             self.hosted_bytes(),
         ));
         lines.push((
-            "weights: with LoRAs merged, beside the checkpoint's",
+            "weights: with LoRAs merged, in the checkpoint's place",
             self.overlay.bytes(),
         ));
         lines
@@ -1973,7 +1981,7 @@ fn warm(
     Ok(Weights {
         partition,
         store,
-        mapped: files,
+        mapped: Some(Windows::of(map, cuts, files, kept_apart)),
         table: WeightTable(table, Vec::new(), vec![None; trace.banks.len()]),
         banks: banks(trace, places),
         bank_region: None,

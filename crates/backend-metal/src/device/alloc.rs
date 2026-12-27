@@ -359,14 +359,12 @@ impl FileWriter {
 }
 
 impl Buffer {
-    /// Writes `values` at `offset`, as the device reads them.
-    pub(crate) fn write_floats(&mut self, offset: u64, values: &[f32]) -> Result<()> {
-        // SAFETY: an `f32` is four initialized bytes of no stricter
-        // alignment, and the slice spans `values` alone.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-        };
-        self.write(offset, bytes)
+    /// Its first `len` floats, as the device reads them.
+    pub(crate) fn floats_mut(&mut self, len: usize) -> Result<&mut [f32]> {
+        let bytes = self.as_mut_slice(0, len.saturating_mul(4))?;
+        // SAFETY: a buffer starts on a page, so `bytes` is aligned for the
+        // `len` floats it spans, and any four bytes are an `f32`.
+        Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<f32>(), len) })
     }
 
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {

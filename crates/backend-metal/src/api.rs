@@ -87,7 +87,8 @@ pub struct Metal {
     /// next verb (`Engine::poison_queue`).
     #[cfg(feature = "test-slot-fill")]
     poison: Option<engine::chunk::PoisonQueue>,
-    /// A reload that failed part way: the weights are torn until one lands.
+    /// A reload, or a LoRA's merge, that failed part way: the weights are
+    /// torn until a reload lands.
     torn: bool,
     /// Optional host-bridged `comm` channel configured via `Engine::configure_shard`
     /// for cross-process / heterogeneous PP.
@@ -599,8 +600,8 @@ impl Metal {
     ) -> EngineResult<FrameTicket> {
         if self.torn {
             return Err(Error::Load(
-                "a weight reload failed partway, so this engine's weights are part old and \
-                 part new; reload them again before anything runs"
+                "a weight reload or a LoRA's merge failed partway, so this engine's weights are \
+                 part old and part new; reload them again before anything runs"
                     .into(),
             ));
         }
@@ -1902,7 +1903,11 @@ impl engine::WeightCache for Metal {
     }
 
     fn merge(&mut self, merge: &engine::lora::Merge) -> EngineResult<engine::lora::Merged> {
-        self.loaded_mut()?.merge_loras(merge).map_err(fault)
+        let shell = self
+            .shell
+            .as_mut()
+            .ok_or_else(|| Error::Load("the metal engine has no model loaded".into()))?;
+        shell.merge_loras(merge, &mut self.torn).map_err(fault)
     }
 
     fn reload(&mut self, reload: &engine::load::Reload) -> EngineResult<engine::load::Reloaded> {
