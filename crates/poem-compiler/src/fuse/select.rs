@@ -28,6 +28,7 @@ use crate::view_layout::ViewLayout;
 /// One compiled pattern alternative paired with its backend [`KernelSpec`].
 /// Its shape is shared with each sub-catalog that keeps the spec, which does
 /// not plan it again.
+#[derive(Clone)]
 struct CompiledAlt {
     spec_idx: usize,
     pat_idx: usize,
@@ -36,6 +37,7 @@ struct CompiledAlt {
 }
 
 /// Active pattern + backend spec catalog indexed by `(anchor_op, anchor_tag)`.
+#[derive(Clone)]
 pub struct CompiledCatalog {
     pub patterns: Vec<PatternSpec>,
     pub specs: Vec<KernelSpec>,
@@ -737,6 +739,17 @@ fn build_spec_realizations(spec: &KernelSpec, spec_idx: u32, cand: &Candidate) -
 mod tests {
     use super::*;
     use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+
+    #[test]
+    fn built_in_catalogs_share_compiled_shapes() {
+        let first = crate::kernels::builtin_catalog("metal");
+        let second = crate::kernels::builtin_catalog("metal");
+        assert!(!first.alts.is_empty());
+        assert_eq!(first.alts.len(), second.alts.len());
+        for (a, b) in first.alts.iter().zip(&second.alts) {
+            assert!(Arc::ptr_eq(&a.shape, &b.shape));
+        }
+    }
 
     struct ResidualNormModel;
 
