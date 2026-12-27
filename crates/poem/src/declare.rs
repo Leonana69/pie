@@ -117,7 +117,8 @@ impl Join {
     /// each one's past the words they all begin with, run together where
     /// each is one short word (`qkv`, `in_qkv` and `in_z` as `in_qkvz`),
     /// else joined by `_` (`gate_up`, `b_gate_0`), then the path they all
-    /// end in (`q.w`, `k.w` and `v.w` join as `qkv.w`).
+    /// end in (`q.w`, `k.w` and `v.w` join as `qkv.w`). One longer
+    /// than [`JOINED_NAME`] is cut to it.
     #[must_use]
     pub fn name_of(legs: &[&str]) -> String {
         let parts: Vec<Vec<&str>> = legs.iter().map(|leg| leg.split('.').collect()).collect();
@@ -173,9 +174,22 @@ impl Join {
             name.push('.');
             name.push_str(part);
         }
-        name
+        if name.len() <= JOINED_NAME {
+            return name;
+        }
+        let hash = blake3::hash(legs.join("\0").as_bytes()).to_hex();
+        let kept = (0..=JOINED_NAME - 17)
+            .rev()
+            .find(|&i| name.is_char_boundary(i));
+        name.truncate(kept.unwrap_or(0));
+        format!("{name}_{}", &hash[..16])
     }
 }
+
+/// The longest name a joined weight goes by, in bytes: an artifact takes none past 1024, and the
+/// planes of a quantized weight add to it. A longer one (a deep stack's text projections, every
+/// block's reading the same rows) is cut there and told by a hash of its legs.
+const JOINED_NAME: usize = 960;
 
 impl Weight {
     #[must_use]
@@ -1019,6 +1033,25 @@ pub fn compute_dtype(dtype: Dtype) -> Option<Dtype> {
 mod join_tests {
     use super::{Join, Weight};
     use poem_ir::{Dtype, Split};
+
+    #[test]
+    fn a_long_joined_name_is_cut_and_told_by_its_legs() {
+        let named = |blocks: usize| {
+            let legs: Vec<String> = (0..blocks)
+                .flat_map(|i| ["k", "v"].map(|leg| format!("dit.blocks.{i}.cross_attn.{leg}")))
+                .collect();
+            Join::name_of(&legs.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(named(1), "dit.blocks.0.cross_attn.kv");
+        let (deep, deeper) = (named(90), named(91));
+        assert_eq!(
+            (deep.len(), deeper.len()),
+            (super::JOINED_NAME, super::JOINED_NAME)
+        );
+        assert!(deep.starts_with("dit.blocks.0_cross_attn_k_0_cross_attn_v_1_"));
+        assert_ne!(deep, deeper, "each is told by its legs");
+        assert_eq!(deep, named(90));
+    }
 
     #[test]
     fn legs_join_into_one_cut_by_their_rows() {
