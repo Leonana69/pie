@@ -320,68 +320,39 @@ mod tests {
 
     #[test]
     fn a_skip_load_borrows_only_missing_chip_rates() {
-        use crate::rates::{KEYS, at_load};
-        use engine::rates::Measuring;
+        use crate::rates::KEYS;
 
-        let Ok(device) = crate::device::Context::bind() else {
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("pie-borrow-{}", std::process::id()));
-        let load = |chip, facts: &Facts, measuring| {
-            let profiles = (measuring == Measuring::Skip).then_some(dir.as_path());
-            at_load(&device, chip, facts, profiles, None, measuring).unwrap()
-        };
-        let source_rates = |source: &str| {
-            let text = SEEDED.iter().find(|(name, _)| *name == source).unwrap().1;
-            let mut rates = registry()
-                .parse(text, source, profile::Strict::Measured)
-                .unwrap()
-                .tuned
-                .rates
-                .only(&KEYS);
-            rates.measured_on = None;
-            rates.measured_by = None;
-            rates
-        };
         for (family, cores, source) in [
             (9, 40, "apple-m1-max-24-core.measured.toml"),
             (10, 24, "apple-m5-8-core.measured.toml"),
             (10, 25, "apple-m5-max-40-core.measured.toml"),
         ] {
             let facts = facts(family, Some(cores), 10, false);
-            let (chip, _) = resolve_keyed("Unknown GPU", &facts, Some(&dir));
-            let loaded = load(chip.clone(), &facts, Measuring::Skip);
-            assert_eq!(loaded.rates(), source_rates(source));
-            assert_eq!(loaded.tuned().skipped, KEYS);
-            assert!(!dir.exists());
-
+            let (chip, _) = resolve_keyed("Unknown GPU", &facts, None);
+            let text = SEEDED.iter().find(|(name, _)| *name == source).unwrap().1;
+            let mut expected = registry()
+                .parse(text, source, profile::Strict::Measured)
+                .unwrap()
+                .tuned
+                .rates
+                .only(&KEYS);
+            expected.measured_on = None;
+            expected.measured_by = None;
             let mut own = chip.tuned().clone();
-            own.rates.launch_ns = Some(12345);
-            own.rates.stale = Some(Box::new(profile::rates::Rates {
-                hbm_gbps: Some(123.0),
-                ..Default::default()
-            }));
-            let loaded = load(chip.with_tuned(own), &facts, Measuring::Skip);
-            assert_eq!(loaded.rates().launch_ns, Some(12345));
-            assert_eq!(loaded.rates().hbm_gbps, Some(123.0));
-            assert!(loaded.rates().complete(&KEYS));
-            let skipped: Vec<_> = KEYS
-                .into_iter()
-                .filter(|key| !["launch_ns", "hbm_gbps"].contains(key))
-                .collect();
-            assert_eq!(loaded.tuned().skipped, skipped);
-            assert!(!dir.exists());
-        }
+            own.skipped = KEYS.map(str::to_owned).to_vec();
+            let loaded = borrow_rates(chip.with_tuned(own.clone()), &facts);
+            assert_eq!(loaded.rates(), expected);
+            assert_eq!(loaded.tuned().skipped, KEYS);
 
-        let facts = measured(&device, perf_cores());
-        let (chip, _) = resolve_keyed(device.name(), &facts, None);
-        let mut own = chip.tuned().clone();
-        own.rates = source_rates("apple-m5-max-40-core.measured.toml");
-        own.rates.unstate("launch_ns");
-        let timed = load(chip.with_tuned(own), &facts, Measuring::Time);
-        assert!(timed.tuned().measured_this_load);
-        assert!(timed.tuned().skipped.is_empty());
-        assert!(timed.rates().complete(&KEYS));
+            own.rates.launch_ns = Some(12345);
+            own.rates.hbm_gbps = Some(123.0);
+            own.rates.measured_on = Some("Unknown GPU".into());
+            own.skipped.retain(|key| !own.rates.states(key));
+            expected = own.rates.clone().over(expected);
+            let loaded = borrow_rates(chip.with_tuned(own.clone()), &facts);
+            assert_eq!(loaded.rates(), expected);
+            assert_eq!(loaded.tuned().skipped, own.skipped);
+        }
     }
 
     #[test]

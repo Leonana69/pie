@@ -657,10 +657,10 @@ pub fn provenance(device: &str) -> (&'static str, String) {
     )
 }
 
-/// `chip` with every roofline constant stated
-/// (`engine::rates::rates_at_load`, every engine's rule): as its layers
-/// state them where they state them all; else `device`'s own, measured
-/// before the load is ready, saved to the user's profile under `profiles`.
+/// `chip` with its stated roofline rates. Time measures missing rates on
+/// `device` before ready and saves them under `profiles`.
+/// Skip borrows missing rates from a nearby measured device for this load.
+/// Both serve rates already stated by the chip's layers first.
 /// Metal states no bound on one submission yet, so its frames are capped by
 /// `engine::rates::MAX_FIRES` alone (`engine::rates::timed_frames`).
 pub fn at_load(
