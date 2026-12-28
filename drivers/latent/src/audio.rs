@@ -293,6 +293,7 @@ pub async fn generate(
                 ("seconds_total", req.seconds_start + seconds),
             ],
             start: None,
+            controls: &[],
             zeroed,
         },
     )

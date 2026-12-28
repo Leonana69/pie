@@ -1,8 +1,8 @@
 //! What an import lays over the checkpoint it reads, from a checkpoint of its
 //! own: a draft head (`--aux`), its tensors beside the release's, a VAE
 //! (`--vae`), its tensors in place of the release's, or beside them under a
-//! name a picture chooses it by, or an IP-Adapter and its image encoder
-//! (`--look`), beside them. Each is staged as a copy beside the artifact,
+//! name a picture chooses it by, an IP-Adapter and its image encoder
+//! (`--look`), or a ControlNet (`--control`), beside them. Each is staged as a copy beside the artifact,
 //! under the prefix the importers read it at: an import that consumes or
 //! deletes its source leaves the files named here as they are.
 
@@ -34,6 +34,9 @@ struct Part {
 /// Where a diffusers pipeline and the one file Stability's code writes keep
 /// their VAE.
 const VAE_KEPT_AT: &[&str] = &["vae.", "first_stage_model."];
+
+/// Where the file a ControlNet's makers' code writes keeps its weights.
+const CONTROL_KEPT_AT: &[&str] = &["control_model."];
 
 impl Part {
     fn prefix(&self) -> String {
@@ -164,6 +167,22 @@ impl Overlay {
         };
         let laid = Overlay::stage(part, &adapter.path, metadata, Vec::new(), None, out_file)?;
         Ok((laid, read_by.argument))
+    }
+
+    /// The ControlNet `control` holds, a file or a component folder, staged
+    /// beside `out_file` as the `at`-th of the model `of` holds.
+    pub fn control(control: &Source, at: usize, of: &Metadata, out_file: &Path) -> Result<Overlay> {
+        let weights = part_files(&control.path, "ControlNet")?.0;
+        let metadata = zt::parse_files(&weights)
+            .map_err(|err| anyhow!("cannot read {}: {err}", control.path.display()))?;
+        is_control(&metadata, &control.path)?;
+        made_for(&metadata, of, &control.path)?;
+        let part = Part {
+            path: format!("control.{at}"),
+            kept_at: CONTROL_KEPT_AT,
+            replaces: false,
+        };
+        Overlay::stage(part, &control.path, metadata, Vec::new(), None, out_file)
     }
 
     fn stage(
@@ -369,6 +388,75 @@ fn is_encoder(held: &Metadata, encoder: &LookEncoder, path: &Path) -> Result<()>
     )
 }
 
+/// What a file told a picture's lines by holds where it is another thing than a
+/// ControlNet, and what it is.
+const OTHER_CONTROLS: &[(&str, &str)] = &[
+    (
+        "task_embedding",
+        "a union ControlNet, one of many kinds of picture",
+    ),
+    (
+        "lora_controlnet",
+        "a Control-LoRA, what a ControlNet adds to the U-Net's own weights",
+    ),
+    ("lllite_", "a ControlNet-LLLite"),
+    ("body.0.resnets.0.block1.weight", "a T2I-Adapter"),
+    ("adapter.body.0.resnets.0.block1.weight", "a T2I-Adapter"),
+];
+
+/// Refuses what is no ControlNet that reads one picture of three channels.
+fn is_control(held: &Metadata, path: &Path) -> Result<()> {
+    let path = path.display();
+    let other = (held.weights()).find_map(|raw| {
+        (OTHER_CONTROLS.iter()).find(|(mark, _)| {
+            raw.name
+                .trim_start_matches("control_model.")
+                .starts_with(mark)
+        })
+    });
+    if let Some((_, what)) = other {
+        bail!("--control: {path} is {what}: a ControlNet of one kind of picture is served");
+    }
+    let first = [
+        "controlnet_cond_embedding.conv_in.weight",
+        "input_hint_block.0.weight",
+        "control_model.input_hint_block.0.weight",
+    ];
+    match first.iter().find_map(|name| shape_of(held, name)) {
+        Some([_, 3, ..]) => Ok(()),
+        Some([_, channels, ..]) => bail!(
+            "--control: {path} reads a picture of {channels} channels, and one of 3 is served"
+        ),
+        _ => bail!("--control: {path} holds none of a ControlNet's weights"),
+    }
+}
+
+/// Refuses a ControlNet of another family than the model `of` holds: one that
+/// reads a prompt in rows of another width.
+fn made_for(held: &Metadata, of: &Metadata, path: &Path) -> Result<()> {
+    let width = |held: &Metadata| {
+        (held
+            .weights()
+            .filter(|raw| raw.name.ends_with(".attn2.to_k.weight")))
+        .find_map(|raw| raw.shape.get(1).copied())
+    };
+    let family = |width| match width {
+        768 => "Stable Diffusion 1.5".to_string(),
+        1024 => "Stable Diffusion 2".to_string(),
+        2048 => "SDXL".to_string(),
+        other => format!("a model of {other}-wide prompts"),
+    };
+    match (width(held), width(of)) {
+        (Some(theirs), Some(own)) if theirs != own => bail!(
+            "--control: {} is made for {}, and this model is {}",
+            path.display(),
+            family(theirs),
+            family(own)
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// The weight files of the VAE at `path`, and the `config.json` beside them.
 fn vae_files(path: &Path) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
     if path.is_file() {
@@ -380,10 +468,19 @@ fn vae_files(path: &Path) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
             .map(|vae| (vae.weights, vae.config))
             .ok_or_else(|| anyhow!("{} is a pipeline that holds no VAE", path.display()));
     }
+    part_files(path, "VAE")
+}
+
+/// The weight files of the part `what` at `path`, a file or a component folder,
+/// and the `config.json` beside them.
+fn part_files(path: &Path, what: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    if path.is_file() {
+        return Ok((vec![path.to_path_buf()], None));
+    }
     let weights = diffusers::weight_files(path)?;
     if weights.is_empty() {
         bail!(
-            "{} holds no `diffusion_pytorch_model.safetensors`; name the VAE's own file",
+            "{} holds no `diffusion_pytorch_model.safetensors`; name the {what}'s own file",
             path.display()
         );
     }

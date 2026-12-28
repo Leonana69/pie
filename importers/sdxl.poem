@@ -10,7 +10,7 @@ load("./lib/codec.poem", "told")
 load("../models/sdxl.poem", "config")
 load("./lib/look.poem", "read_look")
 load("./lib/staged.poem", "reads", "via")
-load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
+load("./lib/unet2d.poem", "diffusers_names", "read_control", "read_unet", "stability_names")
 load("../models/lib/vae.poem", "vae_names")
 
 # Where Stability's single file keeps each part.
@@ -118,10 +118,12 @@ def checkpoints_of(c):
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
 
     # What is held beside the model's own parts (`ztensor import --vae
-    # NAME=PATH`, `--look PATH`).
+    # NAME=PATH`, `--look PATH`, `--control PATH`).
     def read_beside(reads, m):
         if m.look != None:
             read_look(reads, m.look, m.unet)
+        for n, net in enumerate(m.control):
+            read_control(reads, net, "control.{}.".format(n))
         for name in vae_names(c.vaes):
             read_vae(reads, getattr(m.vaes, name), "vaes.{}.".format(name))
 

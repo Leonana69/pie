@@ -32,6 +32,8 @@ pub struct ImportOptions {
     /// The IP-Adapter imported beside the release, and the image encoder it
     /// reads a picture by (`--look`, `--look-encoder`).
     pub look: Option<(String, String)>,
+    /// The ControlNets imported beside the release (`--control`).
+    pub controls: Vec<String>,
     /// The program imported to a target (`--arch`); none named, the entry
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
@@ -189,9 +191,9 @@ fn serve_spec_at(
 /// `spec` holding beside its own parts those an import lays there, each an
 /// argument of the program: the flag that asks for it, the argument, and its
 /// value.
-fn holding(mut spec: SpecTarget, beside: &[(&str, &str, String)]) -> Result<SpecTarget> {
+fn holding(mut spec: SpecTarget, beside: &[(&str, &str, poem::Arg)]) -> Result<SpecTarget> {
     for (flag, argument, value) in beside {
-        spec.arch.args.set(argument, poem::Arg::Str(value.clone()));
+        spec.arch.args.set(argument, value.clone());
         spec.arch
             .open_with_importer(spec.importer.as_deref())
             .map_err(|why| anyhow!("{flag}: `{}` does not hold one: {}", spec.arch.file, why.0))?;
@@ -240,7 +242,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         let opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
         return crate::lora::import(&args, as_stored.as_ref(), &source, &opened);
     }
-    let onto_artifact = (args.aux.is_some() || !args.vaes.is_empty() || args.look.is_some())
+    let onto_artifact = (args.aux.is_some()
+        || !args.vaes.is_empty()
+        || args.look.is_some()
+        || !args.controls.is_empty())
         && metadata
             .files
             .iter()
@@ -252,8 +257,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     if onto_artifact {
         bail!(
-            "{}: a head, a VAE or a look is laid over the checkpoint an artifact is imported from, \
-             not over the artifact: import that checkpoint again with `--aux`, `--vae` or `--look`",
+            "{}: a head, a VAE, a look or a control is laid over the checkpoint an artifact is \
+             imported from, not over the artifact: import that checkpoint again with `--aux`, \
+             `--vae`, `--look` or `--control`",
             crate::ui::short_path(&source.path)
         );
     }
@@ -290,6 +296,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         }
         None => None,
     };
+    let mut controls = Vec::new();
+    for (at, control) in args.controls.iter().enumerate() {
+        let control = resolve_source(control)?;
+        source.origin = format!("{} +control {}", source.origin, control.origin);
+        controls.push(Overlay::control(&control, at, &metadata, &out_file)?);
+    }
     let source = source;
 
     if metadata
@@ -308,7 +320,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
     let mut opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
     let look_parts = look.as_ref().map(|(overlay, _)| overlay);
-    for overlay in head.iter().chain(&vaes).chain(look_parts) {
+    for overlay in (head.iter().chain(&vaes))
+        .chain(look_parts)
+        .chain(&controls)
+    {
         opened = overlay.over(opened, &mut metadata)?;
     }
     let metadata = metadata;
@@ -317,10 +332,21 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let named_vaes: Vec<&str> = args.vaes.iter().filter_map(|v| v.name.as_deref()).collect();
     let mut beside = Vec::new();
     if !named_vaes.is_empty() {
-        beside.push(("--vae NAME=PATH", "vaes", named_vaes.join("+")));
+        beside.push((
+            "--vae NAME=PATH",
+            "vaes",
+            poem::Arg::Str(named_vaes.join("+")),
+        ));
     }
     if let Some((_, encoder)) = &look {
-        beside.push(("--look", "look", (*encoder).to_string()));
+        beside.push(("--look", "look", poem::Arg::Str((*encoder).to_string())));
+    }
+    if !controls.is_empty() {
+        beside.push((
+            "--control",
+            "controls",
+            poem::Arg::Int(controls.len() as i64),
+        ));
     }
     let as_stored = match (as_stored, beside.is_empty()) {
         (spec, true) => spec,
@@ -741,7 +767,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         Ok(bytes)
     })();
     drop(spool);
-    drop((head, vaes, look));
+    drop((head, vaes, look, controls));
     let written_bytes = match write_res {
         Ok(bytes) => bytes,
         Err(err) => {

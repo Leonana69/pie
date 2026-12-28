@@ -26,6 +26,7 @@ use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
+use crate::control::Control;
 use crate::start::Start;
 use crate::{Failed, encode, lane, on};
 
@@ -240,6 +241,8 @@ pub struct Denoise<'a> {
     /// The picture its clips start from, at the first sigma of `sched`, in
     /// place of noise alone.
     pub start: Option<Start>,
+    /// The pictures it is told what to draw by, each in its part of the steps.
+    pub controls: &'a [Control],
     /// Channels of `made` the loop's prologue fills with zeros (a negative
     /// a model reads as zeros where a prompt's inputs go).
     pub zeroed: Vec<Channel>,
@@ -455,7 +458,12 @@ enum Bound {
 /// group's prompt makes. `constant` names a constant's index; `lands`,
 /// whether the step's landing timestep is bound. Returns the lanes placed
 /// and the voxel clips bound: one each voxel input a lane is given, as the
-/// engine counts a pass's clips (`model.max-pass-clips()`).
+/// engine counts a pass's clips (`model.max-pass-clips()`). Every lane is drawn
+/// under the controls `under`, whose hints lie on its sample's own voxels.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one place binds a pass, real or weighed"
+)]
 fn bind_part(
     pass: &ForwardPass,
     reading: &str,
@@ -464,6 +472,7 @@ fn bind_part(
     constant: impl Fn(&str) -> Option<usize>,
     mut chan: impl FnMut(u32, usize, Bound) -> std::result::Result<Channel, Failed>,
     lands: bool,
+    under: &[&Control],
 ) -> std::result::Result<(Vec<Placed>, u32), Failed> {
     let (per, variants) = (d.streams.len() as u32, 1 + u32::from(d.cfg));
     let (mut placed, mut clips) = (Vec::new(), 0u32);
@@ -475,6 +484,12 @@ fn bind_part(
             let at = pos * per + s as u32;
             on(pass, at, reading, &stream.name)?;
             pass.group(at, pos)?;
+            for control in under {
+                control.on(pass, at)?;
+                if stream.sample.is_some() {
+                    control.bind(pass, at)?;
+                }
+            }
             // A stream holding no sample and given nothing conditions its
             // group: the context rows the prompt made. A given latent's rows
             // are its cells.
@@ -625,6 +640,7 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
                 })
             },
             lands,
+            &d.controls.iter().collect::<Vec<_>>(),
         )?;
         let rows = pass.rows()?;
         Ok(((), (rows.total, rows.widest_lane.unwrap_or(0)), clips))
@@ -1047,7 +1063,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                    first: bool,
                    part: &[u32],
                    last: bool,
-                   guided: Option<f32>|
+                   guided: Option<f32>,
+                   under: &[&Control]|
      -> std::result::Result<(Built, (u32, u32), u32), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
@@ -1074,6 +1091,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 })
             },
             lands.is_some(),
+            under,
         )?;
         if causal_context {
             let (bits, cols) = causal_context_mask(&mut placed);
@@ -1102,7 +1120,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     // at 1 runs none).
     let parts_of = |reading: &str,
                     first: bool,
-                    guided: Option<f32>|
+                    guided: Option<f32>,
+                    under: &[&Control]|
      -> std::result::Result<Vec<Built>, Failed> {
         let groups = if guided.is_some() {
             &groups
@@ -1110,30 +1129,42 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             &conditional
         };
         Ok(split(groups, &fits, |part, at| match at {
-            None => pass_of(reading, first, part, true, guided),
+            None => pass_of(reading, first, part, true, guided, under),
             Some(i) => pass_of(
                 reading,
                 first && i == 0,
                 part,
                 i + 1 == groups.len(),
                 guided,
+                under,
             ),
         })??)
     };
-    // (a step's passes, by its reading, whether it is the first, and the
-    // scale it is guided at)
-    type Key = (String, bool, Option<u32>);
+    // (a step's passes, by its reading, whether it is the first, the scale it
+    // is guided at, and which controls it is drawn under)
+    type Key = (String, bool, Option<u32>, Vec<bool>);
     let mut passes: Vec<(Key, Vec<Built>)> = Vec::new();
     let mut flying = VecDeque::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
     for step in 0..num_steps {
         let guided = guided(cfg, guidance[step as usize]);
-        let key = (sched.reading(step), step == 0, guided.map(f32::to_bits));
+        let counts: Vec<bool> = (d.controls.iter())
+            .map(|control| control.counts(step, num_steps))
+            .collect();
+        let under: Vec<&Control> = (d.controls.iter().zip(&counts))
+            .filter_map(|(control, counts)| counts.then_some(control))
+            .collect();
+        let key = (
+            sched.reading(step),
+            step == 0,
+            guided.map(f32::to_bits),
+            counts,
+        );
         if stateful {
             // A lane that keeps a state (a recurrence over its rows) reads
             // each evaluation's rows from none: a pass and sets of its own,
             // held till it lands, two in flight.
-            let parts = parts_of(&key.0, key.1, guided)?;
+            let parts = parts_of(&key.0, key.1, guided, &under)?;
             let run = if guided.is_some() {
                 &groups
             } else {
@@ -1157,7 +1188,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         let i = match passes.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
-                passes.push((key.clone(), parts_of(&key.0, key.1, guided)?));
+                passes.push((key.clone(), parts_of(&key.0, key.1, guided, &under)?));
                 passes.len() - 1
             }
         };

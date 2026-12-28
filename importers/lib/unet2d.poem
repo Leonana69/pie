@@ -49,7 +49,8 @@ def stability_names(p, u):
             down_conv[i] = n
             n += 1
     up, n = {}, 0
-    for i, stage in enumerate(u.up_res):
+    # (a ControlNet has no way up)
+    for i, stage in enumerate(getattr(u, "up_res", [])):
         for r in range(len(stage)):
             up[(i, r)] = n
             n += 1
@@ -131,8 +132,9 @@ def _transformer(reads, st, stem):
         _biased(reads, b.ff_out, bp + "ff.net.2")
     _pointwise(reads, st.proj_out, stem + ".proj_out")
 
-def read_unet(reads, u, names):
-    """The U-Net `u`'s weights, each by the name `names` spells it."""
+def _read_way_down(reads, u, names):
+    """What a U-Net and a ControlNet of it both hold: the embedders, the way
+    down and the middle."""
     _biased(reads, u.time_embed.linear_1, names.time(1))
     _biased(reads, u.time_embed.linear_2, names.time(2))
     if hasattr(u, "add_embed"):
@@ -152,6 +154,9 @@ def read_unet(reads, u, names):
     _transformer(reads, u.mid_attn, names.mid_attn)
     _resnet(reads, u.mid_res1, names.mid_res(1), names.resnet)
 
+def read_unet(reads, u, names):
+    """The U-Net `u`'s weights, each by the name `names` spells it."""
+    _read_way_down(reads, u, names)
     for i, (stage_r, stage_a, conv) in enumerate(zip(u.up_res, u.up_attn, u.up_conv)):
         for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
             _resnet(reads, res, names.up_res(i, r), names.resnet)
@@ -162,3 +167,31 @@ def read_unet(reads, u, names):
 
     _biased(reads, u.conv_norm_out, names.norm_out)
     _conv(reads, u.conv_out, names.conv_out)
+
+def read_control(reads, net, p):
+    """The ControlNet `net`'s weights under the prefix `p`: by diffusers' names,
+    or by those of its makers' code (whose file keeps them under
+    `control_model.`, which an import has taken off)."""
+    diffusers = has(p + "controlnet_cond_embedding.conv_in.weight")
+    _read_way_down(reads, net, diffusers_names(p) if diffusers else stability_names(p, net))
+    if diffusers:
+        at = p + "controlnet_cond_embedding."
+        first, last = at + "conv_in", at + "conv_out"
+        between = lambda i: "{}blocks.{}".format(at, i)
+        down = lambda i: "{}controlnet_down_blocks.{}".format(p, i)
+        mid = p + "controlnet_mid_block"
+    else:
+        # (its convolutions stand among their SiLUs, two places each)
+        at = lambda i: "{}input_hint_block.{}".format(p, 2 * i)
+        first, last = at(0), at(1 + 2 * len(net.hint_keep))
+        between = lambda i: at(1 + i)
+        down = lambda i: "{}zero_convs.{}.0".format(p, i)
+        mid = p + "middle_block_out.0"
+    _conv(reads, net.hint_in, first)
+    for i, (keep, halve) in enumerate(zip(net.hint_keep, net.hint_halve)):
+        _conv(reads, keep, between(2 * i))
+        _conv(reads, halve, between(2 * i + 1))
+    _conv(reads, net.hint_out, last)
+    for i, zero in enumerate(net.zero_down):
+        _pointwise(reads, zero, down(i))
+    _pointwise(reads, net.zero_mid, mid)

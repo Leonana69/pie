@@ -164,6 +164,29 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
     Ok(rows.map(|(rows, _)| rows))
 }
 
+/// The clips a lane's voxel inputs carry, one an input at most: a lane's
+/// voxels lie in one grid, so two inputs of it (a picture's latent and what it
+/// is told to draw by) are two readings of the same voxels, and one of
+/// another size is refused by name.
+pub(crate) fn input_clips(inputs: &[InputBinding]) -> Result<Vec<[u32; 3]>, String> {
+    let mut held: Option<([u32; 3], &str)> = None;
+    for input in inputs {
+        let Some(clip) = input.clip else { continue };
+        match held {
+            None => held = Some((clip, &input.name)),
+            Some((agreed, name)) if agreed != clip => {
+                return Err(format!(
+                    "input `{}` binds a clip of {clip:?} but input `{name}` binds one of \
+                     {agreed:?}; a lane's voxel inputs carry the same voxels",
+                    input.name
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(held.map(|(clip, _)| clip).into_iter().collect())
+}
+
 /// How many lanes a pass fires: its working sets, where it binds a `state`
 /// (`stated`); without one, what the bounds of its `embed` split its tokens
 /// into (`bounds`, one more than the lanes); with neither, the lanes that
@@ -282,11 +305,7 @@ fn counted_lane_rows(
     lane: &crate::pipeline::instance::LaneBinding,
     decl: &crate::model::Lane,
 ) -> Result<(u32, Vec<[u32; 3]>), String> {
-    let clips: Vec<[u32; 3]> = lane
-        .inputs
-        .iter()
-        .filter_map(|binding| binding.clip)
-        .collect();
+    let clips = input_clips(&lane.inputs).map_err(|error| format!("lane {at}: {error}"))?;
     // One row per patch of each clip.
     let tokens = |[pt, ph, pw]: [u32; 3]| {
         clips
@@ -1355,10 +1374,10 @@ impl ProcessCtx {
                 let mut counted_lanes = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
                     if decls[at].embeds {
-                        counted_lanes.push(CountedLane {
-                            rows: 0,
-                            clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
-                        });
+                        match input_clips(&lane.inputs) {
+                            Ok(clips) => counted_lanes.push(CountedLane { rows: 0, clips }),
+                            Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
+                        }
                         continue;
                     }
                     match counted_lane_rows(&model, at, lane, &decls[at]) {
@@ -1390,17 +1409,20 @@ impl ProcessCtx {
                     embed: false,
                 })
             };
-            let facts: Vec<LaneFacts> = lanes
-                .iter()
-                .zip(&decls)
-                .map(|(lane, decl)| LaneFacts {
+            let mut facts: Vec<LaneFacts> = Vec::with_capacity(count);
+            for (at, (lane, decl)) in lanes.iter().zip(&decls).enumerate() {
+                let clips = match input_clips(&lane.inputs) {
+                    Ok(clips) => clips,
+                    Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
+                };
+                facts.push(LaneFacts {
                     switches: decl.switches.clone(),
                     group: lane.group,
                     inputs: lane.inputs.iter().map(InputBinding::feed).collect(),
-                    clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
+                    clips,
                     patch: decl.patch,
-                })
-                .collect();
+                });
+            }
             let readouts: Vec<Vec<eta_ir::registry::OutputDecl>> = decls
                 .iter()
                 .map(|decl| decl.outputs.iter().map(eta_output).collect())
@@ -2218,6 +2240,32 @@ pub(crate) fn eta_output(output: &poem_ir::OutputDecl) -> eta_ir::registry::Outp
 mod tests {
     use super::{clip_rows, validate_input_channel};
     use eta_ir::types::Dtype;
+
+    /// A lane's voxel inputs are read over one grid: two of a size carry its
+    /// clip once, and one of another size is refused by both names.
+    #[test]
+    fn a_lane_s_voxel_inputs_carry_one_clip() {
+        use super::{InputBinding, input_clips};
+        let bound = |name: &str, clip| InputBinding {
+            name: name.to_string(),
+            id: 0,
+            channel_rep: 0,
+            channel_id: ::engine::ChannelId(0),
+            rows: None,
+            clip,
+        };
+        let latents = bound("latents", Some([1, 96, 64]));
+        let strength = bound("strength", None);
+        assert_eq!(input_clips(&[strength.clone()]), Ok(Vec::new()));
+        let hint = bound("hint", Some([1, 96, 64]));
+        let two = [latents.clone(), strength, hint];
+        assert_eq!(input_clips(&two), Ok(vec![[1, 96, 64]]));
+        let other = input_clips(&[latents, bound("hint", Some([1, 48, 32]))]).unwrap_err();
+        assert!(
+            other.contains("`latents`") && other.contains("`hint`"),
+            "{other}"
+        );
+    }
 
     fn input(
         name: &'static str,

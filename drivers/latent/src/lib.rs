@@ -23,7 +23,9 @@
 //! request that names a picture to start from (`init_image`) is denoised
 //! from that picture's latent, over the last of its steps, all of it or where
 //! its `mask` paints ([`start`]). One that names pictures to be drawn in the
-//! look of (`look`) reads each beside its prompt ([`look`]). A
+//! look of (`look`) reads each beside its prompt ([`look`]); one that names
+//! pictures to be told what to draw by (`control`), beside its latent
+//! ([`control`]). A
 //! denoiser whose latent space states `guidance = "cfg"` is guided free of
 //! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
 //! itself; a request naming no `steps` or `guidance` samples at its
@@ -47,6 +49,7 @@ use compat::formats::latent as template;
 
 mod audio;
 mod compose;
+mod control;
 mod look;
 mod reference;
 mod restore;
@@ -1081,6 +1084,10 @@ async fn serve_restore(
         let why = "this model draws its `images` larger, in the look of no other";
         return Err(ApiError::openai(why, Some("look")).into());
     }
+    if !req.controls.is_empty() {
+        let why = "this model draws its `images` larger, and is told nothing by another";
+        return Err(ApiError::openai(why, Some("control")).into());
+    }
     let (png, size) = restore::draw(&req, &form, restorer)
         .await
         .map_err(Failed::into_error)?;
@@ -1102,10 +1109,17 @@ async fn serve_image(
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
     // A picture to start from gives a request naming no size its own.
+    // (and so does one to be told what to draw by)
     let start = start::open(&req, &form).await.map_err(Failed::into_error)?;
-    if let Some(start) = start.as_ref().filter(|_| !req.sized) {
+    let controls = (control::open(&req, &form).await).map_err(Failed::into_error)?;
+    if !req.sized && (start.is_some() || controls.is_some()) {
         let most = u64::from(req.width) * u64::from(req.height);
-        (req.width, req.height) = start.size(most, picture_step()?);
+        let multiple = picture_step()?;
+        let size = match (&start, &controls) {
+            (Some(start), _) => Some(start.size(most, multiple)),
+            (None, controls) => controls.as_ref().map(|c| c.size(most, multiple)),
+        };
+        (req.width, req.height) = size.unwrap_or((req.width, req.height));
         req.sized = true;
     }
     let looks = look::open(&req, &form).await.map_err(Failed::into_error)?;
@@ -1126,9 +1140,15 @@ async fn serve_image(
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
-    let drawn = generate(&req, (&pictures, start, looks), template, steps, guidance)
-        .await
-        .map_err(Failed::into_error)?;
+    let drawn = generate(
+        &req,
+        (&pictures, start, looks, controls),
+        template,
+        steps,
+        guidance,
+    )
+    .await
+    .map_err(Failed::into_error)?;
     let trace = (drawn.trace)
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
@@ -1265,10 +1285,11 @@ fn picture_step() -> std::result::Result<u32, String> {
 
 async fn generate(
     req: &images::ImageRequest,
-    (pictures, start, looks): (
+    (pictures, start, looks, controls): (
         &reference::Pictures,
         Option<start::Opened>,
         Option<look::Opened>,
+        Option<control::Opened>,
     ),
     template: &PromptTemplate,
     steps: u32,
@@ -1471,6 +1492,18 @@ async fn generate(
         }
     }
 
+    // What each picture it is told what to draw by says, at the size its
+    // request holds by now.
+    let told = match controls {
+        None => Vec::new(),
+        Some(controls) => {
+            if let Some(trace) = &mut trace {
+                (trace.passes).extend((0..controls.pictures()).map(|_| "control".into()));
+            }
+            controls.read(&pipe, (width, height))?
+        }
+    };
+
     // Each reference picture's latent and its place, read in its own lane of
     // the `reference` stream: a picture a lane in every picture's group.
     if !pictures.is_empty() {
@@ -1533,6 +1566,7 @@ async fn generate(
             return Ok(Some(refused));
         }
         shape(streams, [1, h, w, c]);
+        let told: Vec<_> = told.iter().map(|control| control.sized(h, w)).collect();
         let d = sampler::Denoise {
             streams,
             made: &made,
@@ -1546,6 +1580,7 @@ async fn generate(
             cfg,
             constants: Vec::new(),
             start: None,
+            controls: &told,
             zeroed: Vec::new(),
         };
         for reading in &readings {
@@ -1655,6 +1690,7 @@ async fn generate(
             cfg,
             constants: Vec::new(),
             start: begun,
+            controls: &told,
             zeroed,
         },
     )

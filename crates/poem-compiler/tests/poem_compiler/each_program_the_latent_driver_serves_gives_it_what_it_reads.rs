@@ -969,6 +969,35 @@ fn reads_a_look(size: &str, encoder: &str, width: u32, style: &[f64], attentions
     assert_eq!(keys.count(), attentions, "{why}");
 }
 
+/// A program of ControlNets states how many and what each reads a picture into,
+/// and turns each on by a switch that is off where a lane names none; a program
+/// of none holds none of it.
+#[test]
+fn a_program_of_controls_is_told_what_to_draw_by_a_picture() {
+    for size in ["sdxl(size=base_1p0", "sd15(size=base"] {
+        let (alone, two) = (format!("{size})"), format!("{size}, controls=2)"));
+        let traced = |entry: &str| {
+            (opened(entry).trace(entry, Platform::Metal, &Knobs::default()))
+                .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+        };
+        let (plain, controlled) = (traced(&alone).facts, traced(&two).facts);
+        for (switch, case) in [
+            ("reading", "control"),
+            ("control_1", "on"),
+            ("control_2", "off"),
+        ] {
+            assert!(plain.check(switch, case).is_err(), "{alone}: {switch}");
+            (controlled.check(switch, case)).unwrap_or_else(|e| panic!("{two}: {e}"));
+        }
+        assert!(controlled.check("control_3", "on").is_err(), "{two}");
+        assert_eq!(meta(&opened(&alone)).get("control"), None);
+        let control = &meta(&opened(&two))["control"];
+        assert_eq!(control["most"], 2);
+        assert_eq!(control["hint"]["channels"], 320);
+        assert_eq!(control["hint"]["compression"], 8);
+    }
+}
+
 /// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
 /// model states it (`text.pad`), never left unstated.
 #[test]

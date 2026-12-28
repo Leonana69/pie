@@ -14,13 +14,17 @@
 # beside its UNet, and the image encoder that names: its reading `look` makes
 # rows of a picture, and a `denoise` lane of the stream `look` binds them
 # beside the prompt.
+#
+# Of `controls` (`-a controls=1`) it holds that many ControlNets: its reading
+# `control` makes a `hint` of a control picture, and a `denoise` lane under one
+# reads it.
 
 load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
-load("./lib/unet.poem", "look_blocks", "unet", "unet_grid")
+load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_switch", "look_blocks", "unet", "unet_grid")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sd15(c, kv = None):
@@ -56,10 +60,12 @@ def sd15(c, kv = None):
     sampling = dict({"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}, **epsilon_solvers(betas))
     at_default = default_voxels(sampling, 8)
     seen = look_of(c.look)
+    head_dims = [ch // heads for ch, heads in zip(c.channels, c.unet_heads)]
     autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default)
     s = struct(
-        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default, look = seen.rows * MOST_LOOKS if seen else None),
+        unet = unet(c, head_dims, c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default, look = seen.rows * MOST_LOOKS if seen else None),
         look = look_encoder(seen, c.context_dim) if seen else None,
+        control = [control_net(c, head_dims, c.mid_transformer_depth) for _ in range(c.controls)],
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
         vae = autoencoder(),
         vaes = named_vaes(c.vaes, autoencoder),
@@ -71,14 +77,18 @@ def sd15(c, kv = None):
         # context K/V projection and its lanes' embeddings) run contiguously
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
         looks = ["look"] if seen else []
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks)
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []))
         switch("stream", ["context", "latents"] + looks)
+        for n in range(c.controls):
+            switch(control_switch(n), ["off", "on"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
-        s.unet(reading("denoise"))
+        s.unet(reading("denoise"), s.control)
         if seen:
             s.look(reading("look"))
+        if c.controls:
+            control_hints(s.control, reading("control"), made_for(c.largest * c.largest))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     # (all but the blocks that carry a picture's layout, the deepest down
@@ -86,7 +96,9 @@ def sd15(c, kv = None):
     # `infer_style_sd15.py` names them: no one block carries SD 1.5's style as
     # SDXL's does)
     styled = [block for block in look_blocks(c) if not block.startswith(("down_blocks.2.", "mid_block."))]
-    looked = {"look": look_meta(seen, c.context_dim, look_blocks(c), styled)} if seen else {}
+    beside = {"look": look_meta(seen, c.context_dim, look_blocks(c), styled)} if seen else {}
+    if c.controls:
+        beside["control"] = control_meta(c, c.controls)
     return program(
         s,
         forward,
@@ -113,7 +125,7 @@ def sd15(c, kv = None):
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
             ],
-        }, **looked)),
+        }, **beside)),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -157,6 +169,9 @@ SIZES = {
         # The image encoder of the IP-Adapter it holds (`lib/look.poem`'s
         # `LOOKS`), where it holds one.
         look = "",
+        # The ControlNets it holds, the most a picture is drawn under
+        # (`-a controls=1`).
+        controls = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

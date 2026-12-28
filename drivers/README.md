@@ -60,6 +60,11 @@ async fn serve(
   (`[{"image_url": ..., "strength": 0.6, "reads": "all"}]`, or `"style"` for
   little of what they show) where the model is served with an IP-Adapter
   (`ztensor import --look`, `-a look=bigg` or `look=vit_h`, its image encoder),
+  and told what to draw by the pictures its `control` names, their lines, a pose
+  or a depth (`[{"image_url": ..., "strength": 1, "start": 0, "end": 1}]`, the
+  last two the part of the steps each counts in) where the model is served with
+  as many ControlNets (`ztensor import --control`, `-a controls=1`), the first
+  picture read by the first of them,
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip

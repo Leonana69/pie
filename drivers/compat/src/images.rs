@@ -21,6 +21,9 @@
 //! `look` names the pictures it is drawn in the look of, each
 //! `{"image_url": ..., "strength": ..., "reads": ...}` ([`Look`]); a form
 //! states it as the same JSON.
+//! `control` names pictures it is told what to draw by, a list of
+//! `{"image_url": ..., "strength": ..., "start": ..., "end": ...}`
+//! ([`Control`]), the same way.
 //! `vae` names the VAE that decodes its pictures, of those the model holds.
 //! `loras` names the LoRAs added to the model's weights while they are drawn,
 //! each `{"name": ..., "weight": ...}` ([`Lora`]); a form states it as the
@@ -76,6 +79,20 @@ pub const DEFAULT_LOOK: f32 = 0.6;
 /// The most a look's strength is.
 pub const MOST_LOOK: f32 = 2.0;
 
+/// A picture a request is told what to draw by, its lines, a pose or a depth: how
+/// strongly, 1 where it does not say, and in which part of the drawing's
+/// steps, from 0 to 1, all of them where it does not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    pub picture: Reference,
+    pub strength: f32,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// The most a control's strength is.
+pub const MOST_CONTROL: f32 = 2.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
@@ -108,6 +125,8 @@ pub struct ImageRequest {
     pub mask: Option<Reference>,
     /// The pictures it is drawn in the look of.
     pub looks: Vec<Look>,
+    /// The pictures it is told what to draw by.
+    pub controls: Vec<Control>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
@@ -115,7 +134,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 30] = [
+const KEYS: [&str; 31] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -130,6 +149,7 @@ const KEYS: [&str; 30] = [
     "strength",
     "images",
     "look",
+    "control",
     "response_format",
     "output_format",
     "guidance",
@@ -392,6 +412,7 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         strength: strength.unwrap_or(crate::start::DEFAULT_STRENGTH),
         mask,
         looks: looks(body)?,
+        controls: controls(body)?,
         unread,
     };
     Ok((req, strength.is_some()))
@@ -481,6 +502,58 @@ fn looks(body: &Map<String, Value>) -> Result<Vec<Look>, ApiError> {
                 picture: pictured(look, "each of `look`", "look")?,
                 strength,
                 reads,
+            })
+        })
+        .collect()
+}
+
+/// The pictures a request names to be told what to draw by, in order.
+fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
+    let wrong = |why: &str| invalid(format!("`control` {why}"), "control");
+    let listed = match body.get("control") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(listed)) => listed,
+        Some(_) => {
+            return Err(wrong(
+                "must be a list of `{\"image_url\", \"strength\", \"start\", \"end\"}`",
+            ));
+        }
+    };
+    (listed.iter())
+        .map(|control| {
+            let held = (control.as_object()).ok_or_else(|| wrong("must hold objects"))?;
+            // (a misspelt key would draw another picture, unsaid)
+            if let Some(key) = (held.keys())
+                .find(|key| !["image_url", "strength", "start", "end"].contains(&key.as_str()))
+            {
+                return Err(wrong(&format!(
+                    "holds a picture with a `{key}`, which is not read"
+                )));
+            }
+            let number = |key: &str, unsaid: f32| match held.get(key) {
+                None | Some(Value::Null) => Some(unsaid),
+                Some(said) => said.as_f64().map(|v| v as f32),
+            };
+            let strength = number("strength", 1.0)
+                .filter(|v| *v > 0.0 && *v <= MOST_CONTROL)
+                .ok_or_else(|| {
+                    wrong(&format!(
+                        "must give each `strength` as a number past 0, {MOST_CONTROL} at most"
+                    ))
+                })?;
+            let (Some(start), Some(end)) = (number("start", 0.0), number("end", 1.0)) else {
+                return Err(wrong("must give each `start` and `end` as a number"));
+            };
+            if !(0.0 <= start && start < end && end <= 1.0) {
+                return Err(wrong(
+                    "must give each `start` before its `end`, both from 0 to 1",
+                ));
+            }
+            Ok(Control {
+                picture: pictured(control, "each of `control`", "control")?,
+                strength,
+                start,
+                end,
             })
         })
         .collect()
@@ -585,7 +658,7 @@ pub fn parse_form<S: Source + ?Sized>(
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
                     },
-                    "loras" | "look" => serde_json::from_str(text)
+                    "loras" | "look" | "control" => serde_json::from_str(text)
                         .map_err(|_| invalid(format!("`{name}` must be JSON"), name))?,
                     _ => Value::String(text.into()),
                 };
@@ -978,6 +1051,47 @@ mod tests {
         ] {
             let refused = parse(&json!({"prompt": "x", "look": wrong})).unwrap_err();
             assert_eq!(refused.body["error"]["param"], "look", "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_control_is_read_with_its_strength_and_the_steps_it_counts_in() {
+        const URL: &str = "data:image/png;base64,AAEC";
+        let control = |strength, start, end| Control {
+            picture: Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
+            strength,
+            start,
+            end,
+        };
+        let asked = json!([
+            {"image_url": URL},
+            {"image_url": URL, "strength": 0.5, "start": 0.25, "end": 0.75},
+        ]);
+        let want = [control(1.0, 0.0, 1.0), control(0.5, 0.25, 0.75)];
+        let req = parse(&json!({"prompt": "x", "control": asked})).unwrap();
+        assert!(req.unread.is_empty() && req.references.is_empty());
+        assert_eq!(req.controls, want);
+        assert_eq!(parse(&json!({"prompt": "x"})).unwrap().controls, []);
+
+        let form = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n\
+             --b\r\nContent-Disposition: form-data; name=\"control\"\r\n\r\n{asked}\r\n--b--\r\n"
+        );
+        let form = parse_form("multipart/form-data; boundary=b", form.as_bytes());
+        assert_eq!(form.unwrap().controls, want);
+
+        for wrong in [
+            json!({"image_url": URL}),
+            json!([{"strength": 1}]),
+            json!([{"image_url": URL, "strength": 0}]),
+            json!([{"image_url": URL, "strength": 2.5}]),
+            json!([{"image_url": URL, "start": 0.5, "end": 0.5}]),
+            json!([{"image_url": URL, "end": 1.5}]),
+            json!([{"image_url": URL, "start": "0"}]),
+            json!([{"image_url": URL, "weight": 0.5}]),
+        ] {
+            let refused = parse(&json!({"prompt": "x", "control": wrong})).unwrap_err();
+            assert_eq!(refused.body["error"]["param"], "control", "{wrong}");
         }
     }
 

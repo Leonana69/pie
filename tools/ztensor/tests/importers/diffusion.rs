@@ -818,6 +818,120 @@ fn sd15_with_a_look() {
     }
 }
 
+/// ControlNets of SDXL and of SD 1.5, each by the names its makers' code and
+/// diffusers write, beside releases of either kind.
+#[test]
+fn controls_beside_sdxl_and_sd15() {
+    for single_file in [true, false] {
+        let two = ["controls=2"];
+        let mut held = sdxl_spelled(&params_of("sdxl.poem", &[]), !single_file);
+        held.0
+            .extend(control_spelled("sdxl.poem", 0, single_file).0);
+        held.0
+            .extend(control_spelled("sdxl.poem", 1, !single_file).0);
+        reads_whole("sdxl.poem", &two, &held.written());
+        let mut held = sd15_as(&params_of("sd15.poem", &[]), !single_file, "text_model.");
+        held.0
+            .extend(control_spelled("sd15.poem", 0, single_file).0);
+        held.0
+            .extend(control_spelled("sd15.poem", 1, !single_file).0);
+        reads_whole("sd15.poem", &two, &held.written());
+    }
+}
+
+/// The `n`-th ControlNet of the program `entry`, as it is stored under `control.{n}.`: by its
+/// makers' names (`makers`) or by diffusers'.
+fn control_spelled(entry: &str, n: usize, makers: bool) -> Tensors {
+    let (sdxl, at) = (entry == "sdxl.poem", format!("control.{n}."));
+    let stems = if sdxl {
+        sdxl_unet_stems(makers)
+    } else {
+        sd15_unet_stems(makers)
+    };
+    let mut stems: Vec<(String, String)> = (stems.into_iter())
+        .map(|(field, name)| {
+            let bare = name.trim_start_matches("model.diffusion_model.");
+            (
+                field.replacen("unet.", &at, 1),
+                format!("{at}{}", bare.trim_start_matches("unet.")),
+            )
+        })
+        .collect();
+    let mut put = |field: String, theirs: String, diffusers: String| {
+        let name = if makers { theirs } else { diffusers };
+        stems.push((format!("{at}{field}"), format!("{at}{name}")));
+    };
+    let hint = "controlnet_cond_embedding";
+    // (the convolutions of its picture, and the places its makers' code keeps them in)
+    put(
+        "hint_in".into(),
+        "input_hint_block.0".into(),
+        format!("{hint}.conv_in"),
+    );
+    for i in 0..3 {
+        let block = |of: usize| format!("{hint}.blocks.{of}");
+        put(
+            format!("hint_keep.{i}"),
+            format!("input_hint_block.{}", 4 * i + 2),
+            block(2 * i),
+        );
+        put(
+            format!("hint_halve.{i}"),
+            format!("input_hint_block.{}", 4 * i + 4),
+            block(2 * i + 1),
+        );
+    }
+    put(
+        "hint_out".into(),
+        "input_hint_block.14".into(),
+        format!("{hint}.conv_out"),
+    );
+    for i in 0..if sdxl { 9 } else { 12 } {
+        put(
+            format!("zero_down.{i}"),
+            format!("zero_convs.{i}.0"),
+            format!("controlnet_down_blocks.{i}"),
+        );
+    }
+    put(
+        "zero_mid".into(),
+        "middle_block_out.0".into(),
+        "controlnet_mid_block".into(),
+    );
+
+    let stems = borrowed(&stems);
+    let plain = by_names(&[], &stems);
+    let own: Params = (params_of(entry, &[&format!("controls={}", n + 1)]).into_iter())
+        .filter(|(path, _)| path.starts_with(&at))
+        .collect();
+    release(&own, |p, path, shape| {
+        (plain(p, path, shape).into_iter())
+            .map(|(name, shape)| {
+                let one_wide = [
+                    "zero_convs",
+                    "middle_block_out",
+                    "controlnet_down_blocks",
+                    "controlnet_mid_block",
+                ];
+                let kernel = name.ends_with(".weight") && shape.len() == 2;
+                let shape = if kernel && path.contains(".hint_") {
+                    vec![shape[0], shape[1] / 9, 3, 3]
+                } else if kernel
+                    && (one_wide.iter().any(|zero| name.contains(zero))
+                        || !sdxl
+                            && (name.ends_with(".proj_in.weight")
+                                || name.ends_with(".proj_out.weight")))
+                {
+                    vec![shape[0], shape[1], 1, 1]
+                } else {
+                    sdxl_stored(&name, &shape)
+                };
+                (name, shape)
+            })
+            .collect()
+    })
+}
+
 /// What the program `entry` of the look `argument` holds of it, as it is stored under `look.`:
 /// `blocks` its attention blocks and how many layers each has, in the order diffusers lists them.
 fn look_spelled(entry: &str, argument: &str, blocks: &[(&str, u32)]) -> Tensors {

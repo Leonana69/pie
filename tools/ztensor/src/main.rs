@@ -111,6 +111,13 @@ pub struct ImportArgs {
     #[arg(long, value_name = "PATH", requires = "look")]
     pub look_encoder: Option<String>,
 
+    /// A ControlNet imported beside the release, by which a picture is told
+    /// its lines, pose or depth (serve it with `-a controls=1`, or as many as
+    /// are named). Its file or its folder, as diffusers or as its makers' code
+    /// names its tensors, made for this model's family. Repeatable.
+    #[arg(long = "control", value_name = "PATH")]
+    pub controls: Vec<String>,
+
     /// The architecture the checkpoint is imported for: a model file
     /// (`qwen35.poem`, one of `share/pie/models`) or a path to one. None
     /// named, the entry that reads the checkpoint as it is stored.
@@ -490,6 +497,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 aux: args.aux,
                 vaes: args.vaes,
                 look: args.look.zip(args.look_encoder),
+                controls: args.controls,
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 precision: args.precision,
                 out: args.out,

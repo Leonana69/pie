@@ -5,6 +5,10 @@
 # 0, conditioned on a sinusoidal timestep embedding and, where it has one,
 # an added micro-conditioning embedding.
 #
+# It may be told what to draw by ControlNets (`control_net`): each a copy of
+# its way down and middle that reads a control picture beside the latents, and
+# whose values are added to what the way down hands to the way up.
+#
 # Its projections and transformer weights are the group `proj`; its
 # convolutions hold bf16 taps beside an f32 bias. Each field is named as the
 # importers read it.
@@ -135,6 +139,193 @@ def look_blocks(c):
     up = ["up_blocks.{}.attentions.{}".format(i, r) for i in range(n) if c.transformer_depths[n - 1 - i] > 0 for r in range(c.layers_per_block + 1)]
     return down + ["mid_block.attentions.0"] + up
 
+def _skips(c):
+    """The channels of each of the values the way down of the dimensions `c`
+    hands to the way up, in the order it makes them."""
+    chs = c.channels
+    widths = [chs[0]]
+    for i, ch in enumerate(chs):
+        widths += [ch] * c.layers_per_block
+        if i + 1 < len(chs):
+            widths.append(ch)
+    return widths
+
+def _way_down(c, head_dims, mid_depth, look = False):
+    """The fields of a U-Net's way down and its middle."""
+    res, attn, down = [], [], []
+    c_prev = c.channels[0]
+    for i, ch in enumerate(c.channels):
+        stage_r, stage_a = [], []
+        for _ in range(c.layers_per_block):
+            stage_r.append(unet_resnet(c_prev, ch, c.time_dim, c.unet_groups, c.unet_eps))
+            stage_a.append(
+                spatial_transformer(ch, c.transformer_depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps, look)
+                if c.transformer_depths[i] > 0 else None,
+            )
+            c_prev = ch
+        res.append(stage_r)
+        attn.append(stage_a)
+        down.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.channels) else None)
+    top = c.channels[-1]
+    return dict(
+        down_res = res,
+        down_attn = attn,
+        down_conv = down,
+        mid_res0 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps),
+        mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps, look),
+        mid_res1 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps),
+    )
+
+def _walk_down(s, x, g, emb, arm, down_kvs, mid_kvs, cg_csr, lg_csr):
+    """`x`, what `conv_in` made on the grid `g`, through the way down and the
+    middle of `s` (`_way_down`). Returns the middle's value and its grid, what
+    the way up reads beside it, and each stage's embedding and latent rows'
+    bounds (`arm`'s groups') at its grid."""
+    # (diffusers pads 1 on each side; on the even extents a UNet takes, the
+    # far pad is never read, and padding the near side alone keeps the
+    # out rows a quarter of the in)
+    shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
+    skips, embs, csrs = [x], [emb], []
+    for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
+        csr = arm.group_indptr_at(g)
+        csrs.append(csr)
+        for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
+            x = res(x, g, emb)
+            if attn != None:
+                x = attn(x, g, kvs, csr, cg_csr, lg_csr)
+            skips.append(x)
+        if dnc != None:
+            emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
+            x, g = dnc(x, g, shape_down)
+            skips.append(x)
+            embs.append(emb)
+    x = s.mid_res0(x, g, emb)
+    x = s.mid_attn(x, g, mid_kvs, csrs[-1], cg_csr, lg_csr)
+    return s.mid_res1(x, g, emb), g, skips, embs, csrs
+
+def _embedded(s, img_in, t, channels, add_embed_in, given = None):
+    """Each lane's embedding of its timestep `t` and, where `add_embed_in` is
+    given, of its size and pooled text; and those two inputs. `given`, the
+    inputs, where another embedder of the same lanes read them."""
+    temb = s.time_embed(sinusoid(t, channels, 10000.0, True, 1.0).cast(dtype.bf16))
+    if add_embed_in == None:
+        return temb, None
+    ids = 256
+    size, pooled = given or (
+        img_in.input("image_size", dtype.f32, "lane", 2),
+        img_in.input("pooled", dtype.bf16, "lane", add_embed_in - 6 * ids),
+    )
+    h, w = ops.gather.split_cols(size, 1)
+    crop = h * 0.0
+    # (original size, crop's top-left, target size)
+    times = [sinusoid(x, ids, 10000.0, True, 1.0).cast(dtype.bf16) for x in [h, w, crop, crop, h, w]]
+    return ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times))), (size, pooled)
+
+# The channels of the convolutions that read a control picture, from its pixels
+# to its latents' grid, each side halved where the channels change.
+_HINT = [16, 32, 96, 256]
+
+def control_net(c, head_dims, mid_depth, add_embed_in = None):
+    """A ControlNet of the U-Net of the dimensions `c` (Zhang et al., arXiv
+    2302.05543; diffusers' `ControlNetModel`): that U-Net's way down and middle
+    with weights of its own, the convolutions that read a control picture
+    (`hint_*`), and a projection of each value it hands over (`zero_*`)."""
+    one = lambda ch: linear(ch, ch, group = "proj", bias = True)
+    cv = lambda a, b: conv3d(a, b, 9, dtype.bf16, bias = dtype.f32)
+    fields = dict(time_embed = embedder(c.channels[0], c.time_dim))
+    if add_embed_in != None:
+        fields["add_embed"] = embedder(add_embed_in, c.time_dim)
+    fields.update(
+        conv_in = cv(c.latent_ch, c.channels[0]),
+        hint_in = cv(3, _HINT[0]),
+        hint_keep = [cv(ch, ch) for ch in _HINT[:-1]],
+        hint_halve = [cv(a, b) for a, b in zip(_HINT[:-1], _HINT[1:])],
+        hint_out = cv(_HINT[-1], c.channels[0]),
+        zero_down = [one(ch) for ch in _skips(c)],
+        zero_mid = one(c.channels[-1]),
+        **_way_down(c, head_dims, mid_depth)
+    )
+    return struct(**fields)
+
+def control_switch(n):
+    """The switch that says whether a lane is drawn under the control `n`."""
+    return "control_{}".format(n + 1)
+
+def control_meta(c, count):
+    """What a program of `count` ControlNets publishes of them
+    (`meta["control"]`): the most of one drawing, and what each makes of a
+    picture's pixels (`hint`): how many channels, and the pixels a side of one
+    of its cells."""
+    return {"most": count, "hint": {"channels": c.channels[0], "compression": 1 << (len(_HINT) - 1)}}
+
+def control_hints(controls, arm, pixels = None):
+    """The reading `control`: what each control reads of its picture, the
+    `control_N_hint` a `denoise` lane under it is given at every step. A lane
+    names the control by its switch."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    # (the far pad is never read on an even side)
+    halve = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
+    silu = ops.elemwise.silu
+    for n, net in enumerate(controls):
+        at = arm.on(fact.switch(control_switch(n), "on"))
+        g = at.grid()
+        # (a picture comes in [-1, 1], and a control reads one in [0, 1])
+        x = at.input("pixels", dtype.bf16, "voxel", 3, rows = pixels)
+        x = (x.cast(dtype.f32) * 0.5 + 0.5).cast(x.dtype)
+        x = silu(net.hint_in(x, g, shape3)[0])
+        for keep, down in zip(net.hint_keep, net.hint_halve):
+            x = silu(keep(x, g, shape3)[0])
+            x, g = down(x, g, halve)
+            x = silu(x)
+        output(control_switch(n) + "_hint", net.hint_out(x, g, shape3)[0], grid = g)
+
+def _on_voxels(img_in, grid, columns):
+    """Each lane's row of `columns` (bf16) on each of its voxels, through its
+    unpatched token rows."""
+    lanes = img_in.request_of_token()
+    rows = ops.gather.concat_cols([ops.gather.rows(x, lanes).cast(dtype.bf16) for x in columns])
+    return ops.conv.unpatchify(rows, img_in.token_grid([1, 1, 1]), [1, 1, 1], grid)
+
+def _controlled(net, n, ctx_in, img_in, ctx, t, sized, c, add_embed_in):
+    """The control `n` of the lanes its switch turns on, all of it that is
+    read once a pass; a function of the latents they denoise, adding to a list
+    of the values their way down made, the middle's last."""
+    on = fact.switch(control_switch(n), "on")
+    ctx_in, img_in, ctx = ctx_in.on(on), img_in.on(on), ctx.on(on)
+    perm, cg_csr = ctx_in.row_permutation(), ctx_in.group_indptr()
+
+    def kvs(st):
+        return [
+            [ops.gather.pack_rows(b.attn2_k(copy(ctx)), perm), ops.gather.pack_rows(b.attn2_v(copy(ctx)), perm)]
+            for b in st.blocks
+        ] if st != None else None
+
+    down_kvs = [[kvs(st) for st in stage] for stage in net.down_attn]
+    mid_kvs = kvs(net.mid_attn)
+    grid = img_in.grid()
+    temb, _ = _embedded(net, img_in, t.on(on), c.channels[0], add_embed_in, given = [x.on(on) for x in sized] if sized else None)
+    strength = img_in.input(control_switch(n) + "_strength", dtype.f32, "lane", 1)
+    cells = _on_voxels(img_in, grid, [ops.elemwise.silu(temb), strength])
+
+    def add(lat, values):
+        emb, by = ops.gather.split_cols(cells, c.time_dim)
+        hint = img_in.input(control_switch(n) + "_hint", dtype.bf16, "voxel", c.channels[0])
+        x = net.conv_in(lat.on(on).cast(dtype.bf16), grid, conv([3, 3], [1, 1], [1, 1]))[0]
+        mid, _, skips, embs, _ = _walk_down(net, ops.elemwise.add(x, hint), grid, emb, img_in, down_kvs, mid_kvs, cg_csr, None)
+        # (how strongly, on the voxels of each stage's grid)
+        bys, g = [by], grid
+        for _ in embs[1:]:
+            by, g = ops.conv.avg_down(by, g, [1, 2, 2], 4)
+            bys.append(by)
+        stages = [i for i, _ in enumerate(c.channels) for _ in range(c.layers_per_block + 1)] + [len(c.channels) - 1]
+        out = []
+        for value, own, zero, stage in zip(values, skips + [mid], net.zero_down + [net.zero_mid], stages):
+            more = zero(own).cast(dtype.f32) * bys[stage].cast(dtype.f32)
+            out.append(merge([(value.on(on).cast(dtype.f32) + more).cast(value.dtype), value.on(~on)]))
+        return out
+
+    return add
+
 def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False, latents_default = None, look = None):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
@@ -157,43 +348,18 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
     `look`: at most that many rows of what a picture looks like, as wide as
     the text context, which every cross-attention reads beside the text, each
     as strongly as its `look_strength` states for that block
-    (`look_blocks`)."""
+    (`look_blocks`). It is called with the ControlNets it may be told what to
+    draw by (`control_net`): a lane whose `control_1` is `on` is drawn under
+    the first, by the `control_1_hint` that made of its picture
+    (`control_hints`) and as strongly as `control_1_strength`."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
-    # (diffusers pads 1 on each side; on the even extents a UNet takes, the
-    # far pad is never read, and padding the near side alone keeps the
-    # out rows a quarter of the in)
-    shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
     chs = c.channels
     depths = c.transformer_depths
     n_stages = len(chs)
 
-    # Track skip-connection channel widths identically to Diffusers UNet2DConditionModel.
-    skip_chs = [chs[0]]
-    down_res, down_attn, down_conv = [], [], []
-    c_prev = chs[0]
-    for i, ch in enumerate(chs):
-        stage_r, stage_a = [], []
-        for _ in range(c.layers_per_block):
-            stage_r.append(unet_resnet(c_prev, ch, c.time_dim, c.unet_groups, c.unet_eps))
-            stage_a.append(
-                spatial_transformer(ch, depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps, look != None)
-                if depths[i] > 0 else None,
-            )
-            c_prev = ch
-            skip_chs.append(ch)
-        down_res.append(stage_r)
-        down_attn.append(stage_a)
-        if i + 1 < n_stages:
-            down_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32))
-            skip_chs.append(ch)
-        else:
-            down_conv.append(None)
-
+    down = _way_down(c, head_dims, mid_depth, look != None)
+    skip_chs = _skips(c)
     top = chs[-1]
-    mid_res0 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps)
-    mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps, look != None)
-    mid_res1 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps)
-
     up_res, up_attn, up_conv = [], [], []
     c_prev = top
     for i in range(n_stages):
@@ -217,12 +383,9 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         fields["add_embed"] = embedder(add_embed_in, c.time_dim)
     fields.update(
         conv_in = conv3d(c.latent_ch, chs[0], 9, dtype.bf16, bias = dtype.f32),
-        down_res = down_res,
-        down_attn = down_attn,
-        down_conv = down_conv,
-        mid_res0 = mid_res0,
-        mid_attn = mid_attn,
-        mid_res1 = mid_res1,
+        **down,
+    )
+    fields.update(
         up_res = up_res,
         up_attn = up_attn,
         up_conv = up_conv,
@@ -231,7 +394,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
     )
     s = struct(**fields)
 
-    def forward(s, arm):
+    def forward(s, arm, controls = []):
         ctx_in = arm.on(fact.switch("stream", "context"))
         img_in = arm.on(~fact.switch("stream", "context"))
         if look != None:
@@ -280,16 +443,9 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         grid = img_in.grid()
         lanes = img_in.request_of_token()
         t = img_in.input("timestep", dtype.f32, "lane", 1)
-        temb = s.time_embed(sinusoid(t, chs[0], 10000.0, True, 1.0).cast(dtype.bf16))
-        if add_embed_in != None:
-            ids = 256
-            size = img_in.input("image_size", dtype.f32, "lane", 2)
-            pooled = img_in.input("pooled", dtype.bf16, "lane", add_embed_in - 6 * ids)
-            h, w = ops.gather.split_cols(size, 1)
-            crop = h * 0.0
-            # (original size, crop's top-left, target size)
-            times = [sinusoid(x, ids, 10000.0, True, 1.0).cast(dtype.bf16) for x in [h, w, crop, crop, h, w]]
-            temb = ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times)))
+        temb, sized = _embedded(s, img_in, t, chs[0], add_embed_in)
+        under = [_controlled(net, n, ctx_in, img_in, ctx, t, sized, c, add_embed_in) for n, net in enumerate(controls)]
+
         # (each lane's embedding and timestep on each of its voxels, through
         # its unpatched token rows: the timestep as two bf16 columns, its
         # bf16 and what that leaves, so a whole step's count lands exact)
@@ -303,31 +459,11 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
         t = hi.cast(dtype.f32) + lo.cast(dtype.f32)
 
         def predict(lat):
-            g, emb = grid, emb_rows
-            x = s.conv_in(lat.cast(dtype.bf16), g, shape3)[0]
-            skips = [x]
-            stage_embs = [emb]
-            # (each group's latent rows at each stage's grid, the up path's
-            # stage reading its down path twin's)
-            stage_csrs = []
-
-            for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
-                csr = img_in.group_indptr_at(g)
-                stage_csrs.append(csr)
-                for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
-                    x = res(x, g, emb)
-                    if attn != None:
-                        x = attn(x, g, kvs, csr, cg_csr, lg_csr)
-                    skips.append(x)
-                if dnc != None:
-                    emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
-                    x, g = dnc(x, g, shape_down)
-                    skips.append(x)
-                    stage_embs.append(emb)
-
-            x = s.mid_res0(x, g, emb)
-            x = s.mid_attn(x, g, mid_kvs, stage_csrs[-1], cg_csr, lg_csr)
-            x = s.mid_res1(x, g, emb)
+            x = s.conv_in(lat.cast(dtype.bf16), grid, shape3)[0]
+            x, g, skips, stage_embs, stage_csrs = _walk_down(s, x, grid, emb_rows, img_in, down_kvs, mid_kvs, cg_csr, lg_csr)
+            for add in under:
+                told = add(lat, skips + [x])
+                skips, x = told[:-1], told[-1]
 
             for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
                 u_emb = stage_embs[n_stages - 1 - i]

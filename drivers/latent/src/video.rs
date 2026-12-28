@@ -1104,6 +1104,7 @@ pub async fn generate(
             cfg,
             constants: vec![("fps", fps)],
             start: None,
+            controls: &[],
             zeroed: Vec::new(),
         };
         for reading in &readings {
@@ -1226,6 +1227,7 @@ pub async fn generate(
             cfg,
             constants: vec![("fps", fps)],
             start: None,
+            controls: &[],
             zeroed: Vec::new(),
         },
     )

@@ -84,7 +84,7 @@ pub async fn open(
     Ok(Some(Opened { picture, mask }))
 }
 
-async fn decoded(
+pub async fn decoded(
     of: &Reference,
     param: &str,
     body: &inferlet::serve::Blob,
@@ -127,7 +127,7 @@ impl Opened {
     }
 }
 
-fn covering(
+pub fn covering(
     picture: Frames,
     (width, height): (u32, u32),
     filter: Filter,
