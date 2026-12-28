@@ -20,18 +20,29 @@ pub struct Lora {
     pub strength: f32,
 }
 
+/// One slot of the model (`program(..., slots = ...)`) laid from `artifact`,
+/// which holds its weights each by its name within the slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fill {
+    pub slot: String,
+    pub artifact: PathBuf,
+}
+
 /// The LoRAs the weights hold from the next fire on, all of them each time:
 /// each weight is the checkpoint's own plus what every one adds to it. None:
-/// the checkpoint's own weights.
+/// the checkpoint's own weights. And the slots laid from then on, all of them
+/// too: one not named is empty, and no fire may read it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Merge {
     pub loras: Vec<Lora>,
+    #[serde(default)]
+    pub fills: Vec<Fill>,
 }
 
 /// What a merge left: the weights that differ from the checkpoint's, the
 /// bytes they take (in place of its own, where a backend reads those from the
-/// serving file), and whether any was computed (`false`: the weights held
-/// these very LoRAs already).
+/// serving file), and whether any was computed or any slot laid (`false`: the
+/// weights held these very LoRAs and slots already).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Merged {
     pub weights: u32,

@@ -2256,7 +2256,7 @@ mod tests {
         };
         let latents = bound("latents", Some([1, 96, 64]));
         let strength = bound("strength", None);
-        assert_eq!(input_clips(&[strength.clone()]), Ok(Vec::new()));
+        assert_eq!(input_clips(std::slice::from_ref(&strength)), Ok(Vec::new()));
         let hint = bound("hint", Some([1, 96, 64]));
         let two = [latents.clone(), strength, hint];
         assert_eq!(input_clips(&two), Ok(vec![[1, 96, 64]]));

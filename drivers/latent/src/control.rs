@@ -1,9 +1,10 @@
 //! The pictures a request is told its lines, its pose or its depth by
 //! (`control`): a ControlNet's.
 //!
-//! A model that holds some states it (its meta's `control`): the `most` of one
-//! drawing, and the `hint` each makes of a picture, so many `channels` a cell
-//! of `compression` pixels a side. Its `control` reading turns a picture's
+//! A model drawn under some states it (its meta's `control`): the `slots` each
+//! picture's ControlNet is laid in, one of the files the deployment reads its
+//! LoRAs from, and the `hint` each makes of a picture, so many `channels` a
+//! cell of `compression` pixels a side. Its `control` reading turns a picture's
 //! pixels into that hint, once; a `denoise` lane under the control is given it
 //! at every step, by its switch (`control_1`), beside how strongly it counts.
 //! A step outside the part of the drawing a control is asked for turns the
@@ -29,10 +30,10 @@ fn switch(at: usize) -> String {
     format!("control_{}", at + 1)
 }
 
-/// What a model states of the controls it holds.
+/// What a model states of the controls it is drawn under.
 #[derive(Debug, PartialEq)]
 struct Stated {
-    most: usize,
+    slots: Vec<String>,
     channels: u32,
     compression: u32,
 }
@@ -50,8 +51,14 @@ impl Stated {
                 .ok_or_else(|| format!("the model's `control` states no `{key}`"))
         };
         let hint = &control["hint"];
+        let slots: Vec<String> = (control["slots"].as_array().into_iter().flatten())
+            .filter_map(|slot| slot.as_str().map(str::to_string))
+            .collect();
+        if slots.is_empty() {
+            return Err("the model's `control` states no `slots`".into());
+        }
         Ok(Some(Stated {
-            most: count(control, "most")? as usize,
+            slots,
             channels: count(hint, "channels")?,
             compression: count(hint, "compression")?,
         }))
@@ -60,6 +67,7 @@ impl Stated {
 
 /// A picture a request is told what to draw by, as sent.
 struct Asked {
+    name: String,
     picture: Frames,
     strength: f32,
     /// The part of the drawing's steps it counts in, from 0 to 1.
@@ -83,18 +91,19 @@ pub async fn open(
     }
     let stated = Stated::of(&inferlet::meta::meta_value()?)?.ok_or_else(|| {
         refused(
-            "this model is told nothing by a picture: it holds no ControlNet (`ztensor import \
-             --control` lays one beside it)",
+            "this model is told nothing by a picture: it is served for no ControlNet (`-a \
+             controls=1` for one)",
         )
     })?;
-    if req.controls.len() > stated.most {
-        let (asked, most) = (req.controls.len(), stated.most);
-        let why = format!("`control` names {asked} pictures, and this model holds {most}");
+    let (asked, most) = (req.controls.len(), stated.slots.len());
+    if asked > most {
+        let why = format!("`control` names {asked} pictures, and this model is served for {most}");
         return Err(refused(why).into());
     }
     let mut asked = Vec::new();
     for control in &req.controls {
         asked.push(Asked {
+            name: control.name.clone(),
             picture: start::decoded(&control.picture, CONTROL, body).await?,
             strength: control.strength,
             over: (control.start, control.end),
@@ -106,6 +115,16 @@ pub async fn open(
 impl Opened {
     pub fn pictures(&self) -> usize {
         self.asked.len()
+    }
+
+    /// The ControlNet of each, and the slot it is laid in.
+    pub fn fills(&self) -> Vec<inferlet::loras::Fill> {
+        (self.asked.iter().zip(&self.stated.slots))
+            .map(|(asked, slot)| inferlet::loras::Fill {
+                slot: slot.clone(),
+                name: asked.name.clone(),
+            })
+            .collect()
     }
 
     /// The size drawn under the first of them where the request names none
@@ -230,11 +249,14 @@ mod tests {
     }
 
     #[test]
-    fn a_model_states_the_controls_it_holds() {
+    fn a_model_states_the_controls_it_is_drawn_under() {
         assert_eq!(Stated::of(&json!({})), Ok(None));
-        let mut meta = json!({"control": {"most": 2, "hint": {"channels": 320, "compression": 8}}});
+        let mut meta = json!({"control": {
+            "slots": ["control.0", "control.1"],
+            "hint": {"channels": 320, "compression": 8},
+        }});
         let want = Stated {
-            most: 2,
+            slots: vec!["control.0".into(), "control.1".into()],
             channels: 320,
             compression: 8,
         };

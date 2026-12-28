@@ -969,7 +969,7 @@ fn reads_a_look(size: &str, encoder: &str, width: u32, style: &[f64], attentions
     assert_eq!(keys.count(), attentions, "{why}");
 }
 
-/// A program of ControlNets states how many and what each reads a picture into,
+/// A program of ControlNets states the slot of each and what it reads a picture into,
 /// and turns each on by a switch that is off where a lane names none; a program
 /// of none holds none of it.
 #[test]
@@ -992,7 +992,9 @@ fn a_program_of_controls_is_told_what_to_draw_by_a_picture() {
         assert!(controlled.check("control_3", "on").is_err(), "{two}");
         assert_eq!(meta(&opened(&alone)).get("control"), None);
         let control = &meta(&opened(&two))["control"];
-        assert_eq!(control["most"], 2);
+        let slots = ["control.0", "control.1"];
+        assert_eq!(control["slots"], serde_json::json!(slots));
+        assert_eq!(opened(&two).slots(), slots);
         assert_eq!(control["hint"]["channels"], 320);
         assert_eq!(control["hint"]["compression"], 8);
     }

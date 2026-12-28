@@ -180,12 +180,15 @@ pub fn gate_up_row(row: u64, rows: u64, block: u64) -> u64 {
 /// hashed table), so a card whose profile asks serves it from pinned,
 /// device-mapped host memory; otherwise it lives in device memory. Inferred
 /// from the ops that read the plane ([`crate::residency::placement`]), never
-/// declared.
+/// declared. `Slot`: held by no artifact of the model, and laid while it is
+/// served from a file of its own (`program(..., slots = ...)`); a lane that
+/// reads it is refused until one is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ParamPlacement {
     #[default]
     Device,
     Host,
+    Slot,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

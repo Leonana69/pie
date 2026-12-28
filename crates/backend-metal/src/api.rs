@@ -293,7 +293,9 @@ fn fault(fault: Fault) -> Error {
         | Fault::Maskless { .. }
         | Fault::MaskUnread { .. }
         | Fault::Positions { .. }
-        | Fault::Lora { .. } => Error::Invalid(fault.to_string()),
+        | Fault::Lora { .. }
+        | Fault::Slot { .. }
+        | Fault::Vacant { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapterless { .. }
         | Fault::AdapterWord { .. }
         | Fault::GeometryLanes { .. }

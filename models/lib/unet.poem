@@ -251,12 +251,17 @@ def control_switch(n):
     """The switch that says whether a lane is drawn under the control `n`."""
     return "control_{}".format(n + 1)
 
+def control_slots(count):
+    """Where a program of `count` ControlNets keeps each (`s.control`), what
+    lays one there while the model is served."""
+    return ["control.{}".format(n) for n in range(count)]
+
 def control_meta(c, count):
     """What a program of `count` ControlNets publishes of them
-    (`meta["control"]`): the most of one drawing, and what each makes of a
-    picture's pixels (`hint`): how many channels, and the pixels a side of one
-    of its cells."""
-    return {"most": count, "hint": {"channels": c.channels[0], "compression": 1 << (len(_HINT) - 1)}}
+    (`meta["control"]`): the slot each is laid in, one a picture of a drawing,
+    and what each makes of a picture's pixels (`hint`): how many channels, and
+    the pixels a side of one of its cells."""
+    return {"slots": control_slots(count), "hint": {"channels": c.channels[0], "compression": 1 << (len(_HINT) - 1)}}
 
 def control_hints(controls, arm, pixels = None):
     """The reading `control`: what each control reads of its picture, the

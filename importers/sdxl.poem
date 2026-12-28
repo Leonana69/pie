@@ -118,12 +118,10 @@ def checkpoints_of(c):
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
 
     # What is held beside the model's own parts (`ztensor import --vae
-    # NAME=PATH`, `--look PATH`, `--control PATH`).
+    # NAME=PATH`, `--look PATH`).
     def read_beside(reads, m):
         if m.look != None:
             read_look(reads, m.look, m.unet)
-        for n, net in enumerate(m.control):
-            read_control(reads, net, "control.{}.".format(n))
         for name in vae_names(c.vaes):
             read_vae(reads, getattr(m.vaes, name), "vaes.{}.".format(name))
 
@@ -201,6 +199,11 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     return checkpoints_of(c)
+
+def controls(b, s, m):
+    """A ControlNet of the family in a file of its own, as what the model `m`
+    holds in its first slot."""
+    read_control(reads(b), s.control[0])
 
 def loras(b, s, m):
     """The names a LoRA of the family gives the weights it adds to: each

@@ -333,6 +333,47 @@ pub fn reads_cut(arch: &str, args: &[&str], release: &Release) {
     reads(arch, args, release, &[]);
 }
 
+/// The weights of the slots the program `models/<arch>` makes of `args` states.
+pub fn slotted(arch: &str, args: &[&str]) -> Vec<poem_ir::Param> {
+    let trace = (program(arch, args))
+        .trace(arch, poem::Platform::Metal, &Knobs::default())
+        .unwrap_or_else(|why| panic!("{arch} {args:?}: {why:#}"));
+    (trace.params.into_iter())
+        .filter(|param| param.placement == poem_ir::ParamPlacement::Slot)
+        .collect()
+}
+
+/// Reads `release`, a file of what the first slot of the program `models/<arch>` makes of `args`
+/// holds, and asserts each of its weights is read, once, onto all those of `slot` and no other.
+pub fn reads_slot(arch: &str, args: &[&str], release: &Release, slot: &str) {
+    let program = program(arch, args);
+    assert_eq!(program.slots().first().map(String::as_str), Some(slot));
+    let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
+    let contract = (program.import_slot(&source, &Knobs::default()))
+        .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"))
+        .expect("the importer reads a slot");
+    let landed: BTreeSet<&str> = contract.tensors.iter().map(|t| t.name.as_str()).collect();
+    let slots = slotted(arch, args);
+    let first = slots
+        .iter()
+        .map(|param| param.name.as_str())
+        .filter(|name| {
+            name.strip_prefix(slot)
+                .is_some_and(|name| name.starts_with('.'))
+        });
+    assert_eq!(landed, first.collect(), "{arch} {args:?}");
+    let mut read = BTreeSet::new();
+    for tensor in &contract.tensors {
+        tensor.expr.visit(&mut |node| {
+            if let checkpoint::contract::Expr::Src(name) = node {
+                read.insert(name.clone());
+            }
+        });
+    }
+    let held: BTreeSet<String> = release.names.iter().cloned().collect();
+    assert_eq!(read, held, "{arch} {args:?} leaves tensors unread");
+}
+
 /// The program `models/<arch>` makes of `args`, what its weights are held at, `release` opened,
 /// and the contract by which its importer reads the one of the other, but for the parts
 /// `without`.

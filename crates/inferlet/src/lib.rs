@@ -157,7 +157,7 @@ pub mod runtime {
 }
 
 pub mod loras {
-    pub use crate::pie::inferlet::loras::{Lora, merge};
+    pub use crate::pie::inferlet::loras::{Fill, Lora, hold, merge};
 }
 
 pub async fn sleep(duration: std::time::Duration) {

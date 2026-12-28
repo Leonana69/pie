@@ -408,7 +408,7 @@ pub async fn draw(
     let (width, height) = (sw * f, sh * f);
     let mut out = vec![0u8; (width * height * 3) as usize];
     let mut band = Band::new(tile, pw * f);
-    crate::with_loras(&req.loras)?;
+    crate::with_loras(&req.loras, &[])?;
     let pipe = Pipeline::new();
     // (the denoiser's timestep, by its index among those it was baked at)
     let baked = Channel::from([index as i32]);

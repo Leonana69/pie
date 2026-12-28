@@ -139,14 +139,18 @@ struct Leg {
 
 /// A file as it was when read: one written over since is another.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Stamp {
+pub(crate) struct Stamp {
     path: PathBuf,
     bytes: u64,
     modified: Option<SystemTime>,
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Result<Stamp> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn of(path: &Path) -> Result<Stamp> {
         let stated = std::fs::metadata(path)
             .map_err(|why| refused(path, format!("cannot be read ({why})")))?;
         Ok(Stamp {

@@ -4,7 +4,9 @@
 //! bit, what the same model written with those sums does: linear weights and
 //! a convolution, one LoRA and two of other ranks over the same weights, and
 //! one of a weight stored joined with another. Taken off, the model is the checkpoint's own again. A LoRA
-//! made for another model is refused, and leaves the weights as they were.
+//! made for another model is refused, and leaves the weights as they were. So
+//! does one with a slot of it laid from a file of its own; a lane that reads a
+//! slot nothing is laid in is refused, and another is not.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +14,7 @@ use backend_metal::serve::Seated;
 use checkpoint::file::serve::JOINED_KEY;
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use engine::lora::{Lora, Merge};
+use engine::lora::{Fill, Lora, Merge};
 use poem::ops::conv::{self, ConvShape};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops};
 use poem_ir::InputAxis;
@@ -56,6 +58,28 @@ impl ForwardHybrid for Rows {
     fn forward(&self, inputs: Input) {
         let x = ops::gather::embed(&inputs.tokens(), &sym(3), VOCAB as u32);
         let x = ops::linear::matmul(&x, &sym(0));
+        let x = ops::linear::matmul(&x, &sym(1));
+        let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
+        poem::output("logits", &x, None);
+    }
+}
+
+/// [`Rows`], its first weight read by the lanes that turn `net` on alone.
+struct Under;
+
+impl ForwardHybrid for Under {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        inputs.recorder().declare_switch("net", &["off", "on"]);
+        let x = ops::gather::embed(&inputs.tokens(), &sym(3), VOCAB as u32);
+        let x = poem::switch(&x)
+            .case(poem::fact::switch_is("net", "on"), |x| {
+                ops::linear::matmul(x, &sym(0))
+            })
+            .otherwise(poem::Value::clone);
         let x = ops::linear::matmul(&x, &sym(1));
         let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
         poem::output("logits", &x, None);
@@ -247,6 +271,17 @@ fn held(engine: &mut backend_metal::Metal, of: &[usize]) -> Vec<Vec<u8>> {
 /// out.
 fn answers(engine: &mut backend_metal::Metal, trace: &Trace) -> (Vec<Vec<u8>>, Vec<Vec<f32>>) {
     let weights = held(engine, &[0, 1]);
+    let request = Request::new(1, false);
+    let rows = rows(engine, trace, &request).expect("the lanes fire");
+    (weights, rows)
+}
+
+/// The rows three lanes of `request` read out.
+fn rows(
+    engine: &mut backend_metal::Metal,
+    trace: &Trace,
+    request: &Request,
+) -> backend_metal::Result<Vec<Vec<f32>>> {
     let shell = engine.shell_mut().expect("loaded");
     let tokens = [vec![5u32], vec![39u32], vec![0u32]];
     let lanes: Vec<Seated<'_>> = (tokens.iter().enumerate())
@@ -256,13 +291,12 @@ fn answers(engine: &mut backend_metal::Metal, trace: &Trace) -> (Vec<Vec<u8>>, V
             refs: true,
             ..Seated::of(backend_metal::Lane {
                 slot: slot as u32,
-                word: trace.facts.word(&Request::new(1, false)),
+                word: trace.facts.word(request),
                 tokens,
             })
         })
         .collect();
-    let rows = shell.fire_seated(&lanes).expect("the lanes fire");
-    (weights, rows)
+    shell.fire_seated(&lanes)
 }
 
 fn merge(dir: &Path, loras: &[(&str, f32)]) -> Merge {
@@ -273,6 +307,7 @@ fn merge(dir: &Path, loras: &[(&str, f32)]) -> Merge {
                 strength,
             })
             .collect(),
+        fills: Vec::new(),
     }
 }
 
@@ -406,6 +441,106 @@ fn a_lora_merged_answers_the_weights_written_so() {
     let merged = hold(&mut engine, &[]).expect("the LoRAs come off");
     assert_eq!((merged.weights, merged.bytes), (0, 0));
     assert_eq!(answers(&mut engine, &trace), own);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `trace`, its weight `name` that of the slot `net.0`.
+fn slotted(mut trace: Trace, name: &str) -> Trace {
+    let param = (trace.params.iter_mut())
+        .find(|param| param.name == name)
+        .expect("it is read");
+    param.name = format!("net.0.{name}");
+    param.placement = poem_ir::ParamPlacement::Slot;
+    trace
+}
+
+#[test]
+fn a_slot_laid_from_a_file_answers_the_weights_written_so() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-slot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let trace = poem::trace_hybrid("slot-rows", &Under, Platform::Metal);
+    let on = Request::new(1, false).switched("net", "on");
+    let off = Request::new(1, false);
+    let mid = |seed| ("mid".to_string(), [WIDTH, WIDTH], vals(WIDTH * WIDTH, seed));
+    let whole = |seed: u64| {
+        let name = format!("whole-{seed}");
+        let mut planes = sums(&[1, 3], &[]);
+        planes.push(mid(seed));
+        write(&at(&name), &planes);
+        write(&at(&format!("net-{seed}")), &[mid(seed)]);
+        rows(&mut load(at(&name), &trace), &trace, &on).expect("the lanes fire")
+    };
+    let (one, two) = (whole(700), whole(800));
+    let plain = rows(&mut load(at("whole-700"), &trace), &trace, &off).expect("the lanes fire");
+    assert_ne!(one, two);
+
+    let trace = slotted(trace, "mid");
+    write(&at("apart"), &sums(&[1, 3], &[]));
+    let mut engine = load(at("apart"), &trace);
+    let vacant = |engine: &mut backend_metal::Metal| {
+        let refused = rows(engine, &trace, &on).expect_err("nothing is laid there");
+        let said = refused.to_string();
+        assert!(said.contains("nothing is laid in"), "{said}");
+        // (one that does not read it is served)
+        assert_eq!(rows(engine, &trace, &off).expect("the lanes fire"), plain);
+    };
+    let hold = |engine: &mut backend_metal::Metal, fills: &[(&str, &str)]| {
+        let fills = (fills.iter())
+            .map(|(slot, name)| Fill {
+                slot: (*slot).to_string(),
+                artifact: at(name),
+            })
+            .collect();
+        let weights = engine.weights().expect("a loaded engine's weights");
+        weights.merge(&Merge {
+            loras: Vec::new(),
+            fills,
+        })
+    };
+    vacant(&mut engine);
+    let laid = hold(&mut engine, &[("net.0", "net-700")]).expect("a file is laid");
+    assert!(laid.computed);
+    assert_eq!(rows(&mut engine, &trace, &on).expect("the lanes fire"), one);
+    let again = hold(&mut engine, &[("net.0", "net-700")]).expect("nothing to do");
+    assert!(!again.computed, "the slot held this already");
+    hold(&mut engine, &[("net.0", "net-800")]).expect("another is laid");
+    assert_eq!(rows(&mut engine, &trace, &on).expect("the lanes fire"), two);
+
+    // What is none of the slot's is refused, the slot as it was.
+    let narrow = (
+        "mid".to_string(),
+        [WIDTH, WIDTH - 1],
+        vals(WIDTH * (WIDTH - 1), 1),
+    );
+    write(&at("other-shape"), &[narrow]);
+    write(
+        &at("more"),
+        &[mid(1), ("more".to_string(), [1, 4], vals(4, 1))],
+    );
+    for (fills, why) in [
+        (&[("net.0", "other-shape")][..], "made for another model"),
+        (&[("net.0", "more")], "holds 2 weights"),
+        (&[("net.0", "apart")], "holds no `mid`"),
+        (&[("net.0", "absent")], "cannot be read"),
+        (&[("net.1", "net-700")], "no slot of"),
+        (
+            &[("net.0", "net-700"), ("net.0", "net-800")],
+            "not the only one",
+        ),
+    ] {
+        let said = hold(&mut engine, fills).expect_err(why).to_string();
+        assert!(said.contains(why), "{fills:?}: {said}");
+        assert_eq!(rows(&mut engine, &trace, &on).expect("the lanes fire"), two);
+    }
+    hold(&mut engine, &[]).expect("the slot is let go of");
+    vacant(&mut engine);
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);

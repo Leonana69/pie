@@ -168,10 +168,11 @@ def read_unet(reads, u, names):
     _biased(reads, u.conv_norm_out, names.norm_out)
     _conv(reads, u.conv_out, names.conv_out)
 
-def read_control(reads, net, p):
-    """The ControlNet `net`'s weights under the prefix `p`: by diffusers' names,
-    or by those of its makers' code (whose file keeps them under
-    `control_model.`, which an import has taken off)."""
+def read_control(reads, net):
+    """The ControlNet `net`'s weights: by diffusers' names, or by those of its
+    makers' code, whose file keeps them under `control_model.` or under
+    nothing."""
+    p = "control_model." if has_prefix("control_model.") else ""
     diffusers = has(p + "controlnet_cond_embedding.conv_in.weight")
     _read_way_down(reads, net, diffusers_names(p) if diffusers else stability_names(p, net))
     if diffusers:

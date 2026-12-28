@@ -1,5 +1,6 @@
 /// The LoRAs a deployment reads from its folder of them (`[runtime]
-/// loras_dir`), merged into the model's own weights.
+/// loras_dir`), merged into the model's own weights, and the ControlNets it
+/// reads from the same folder, laid in the slots the model states.
 interface loras {
 
     use types.{error};
@@ -14,4 +15,12 @@ interface loras {
     /// or pass; refused after it. Every process reads the one copy of the
     /// weights, so this waits while others read it with other LoRAs.
     merge: func(loras: list<lora>) -> result<_, error>;
+
+    /// `slot` is a slot of the model's (`control.0`, as its meta names them),
+    /// laid from the file `name` of the folder.
+    record fill { slot: string, name: string }
+
+    /// `merge`, and each slot of `fills` laid from its file as long: a pass
+    /// that reads one not laid is refused.
+    hold: func(loras: list<lora>, fills: list<fill>) -> result<_, error>;
 }

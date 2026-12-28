@@ -66,6 +66,9 @@ pub(crate) struct ModelGen<V> {
     /// The fields of its state its drafting heads are (`["mtp"]`): what
     /// they hold alone no trunk layer reads.
     pub(crate) drafting: V,
+    /// The fields of its state no artifact of the model holds, each laid
+    /// while it is served from a file of its own (`["control.0"]`).
+    pub(crate) slots: V,
     /// `precisions(target)`: the dtype each group of weights is imported
     /// to where a deployment imports them to `target`, or `None`.
     pub(crate) precisions: V,
@@ -101,6 +104,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
             drafting: self.drafting.freeze(freezer)?,
+            slots: self.slots.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
             meta: self.meta.freeze(freezer)?,
@@ -127,6 +131,7 @@ where
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
             "drafting" => Some(self.drafting.to_value()),
+            "slots" => Some(self.slots.to_value()),
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
             "meta" => Some(self.meta.to_value()),
@@ -149,6 +154,7 @@ where
             "meta".into(),
             "parts".into(),
             "precisions".into(),
+            "slots".into(),
             "state".into(),
         ]
     }
@@ -166,7 +172,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// each part's media by the part's name (`{"vision":
     /// media.image(...)}`); `drafting`, the fields of its state (a path to
     /// one below a field, as a part's) its drafting heads are (`["mtp"]`),
-    /// whose weights and states no trunk layer reads; `acts`,
+    /// whose weights and states no trunk layer reads; `slots`, the fields of
+    /// its state no artifact of the model holds (`["control.0"]`), each laid
+    /// while it is served from a file of its own; `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
     /// blocks), which a checkpoint served as stored takes; `meta`, what it
@@ -184,6 +192,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] drafting: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] slots: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
@@ -201,6 +210,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         drafting_of(drafting)?;
+        let slots = slots
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
+        slots_of(slots)?;
         let media = media
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
@@ -289,6 +302,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             media,
             exclusive,
             drafting,
+            slots,
             precisions,
             acts,
             meta,
@@ -1479,6 +1493,12 @@ impl Program {
                 )
             });
             unstretched(&self.entry, knobs.yarn)?;
+            let slots = slots_of(model_in(model).slots.to_value())?;
+            for param in &mut traced.params {
+                if in_slot(&slots, &param.name) {
+                    param.placement = poem_ir::ParamPlacement::Slot;
+                }
+            }
             Ok(traced)
         })
     }
@@ -1594,6 +1614,39 @@ impl Program {
             None => self.importer.clone(),
         };
         self.import_reading(src, None, knobs, lowering, importer, None)
+    }
+
+    /// The slots the program states (`program(..., slots = ...)`), in order:
+    /// what the names of each one's weights start with.
+    #[must_use]
+    pub fn slots(&self) -> Vec<String> {
+        slots_of(self.frozen_model().slots.to_value()).unwrap_or_default()
+    }
+
+    /// The file `src` of what the program's first slot holds, read onto it by
+    /// its importer's `controls(b, s, m)`, each weight as
+    /// [`Program::import_canonical`] names it. None where the importer defines
+    /// no such reader.
+    pub fn import_slot(
+        &self,
+        src: &ztensor::Source,
+        knobs: &Knobs,
+    ) -> Result<Option<ModelContract>, crate::import::Error> {
+        let Some(file) = &self.importer_file else {
+            return Ok(None);
+        };
+        let reader = defined_by(file, &self.source, "controls").map_err(|e| {
+            crate::import::Error::Illegible {
+                name: self.entry.clone(),
+                detail: format!("{e:#}"),
+            }
+        })?;
+        reader
+            .map(|reader| {
+                let as_stored = crate::Lowering::default();
+                self.import_reading(src, None, knobs, &as_stored, Some(reader), None)
+            })
+            .transpose()
     }
 
     /// Whether anything reads a release onto this program: an importer, or its
@@ -1754,6 +1807,12 @@ impl Program {
             if let Some((tp, stored)) = own {
                 let mut reads = Vec::new();
                 formats::own_reads(named, &mut reads);
+                // (the artifact holds none of a slot's)
+                let slots = slots_of(model_in(model).slots.to_value()).map_err(failed)?;
+                reads.retain(|read| match read {
+                    formats::Read::Own(w, _) => !in_slot(&slots, &w.name),
+                    _ => true,
+                });
                 let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
                 let joins = if declaring { stored } else { &lowering.joins };
                 let mut reads =
@@ -3958,6 +4017,7 @@ fn with_args<'v>(model: Value<'v>, args: &Args, heap: Heap<'v>) -> Value<'v> {
         media: m.media.to_value(),
         exclusive: m.exclusive.to_value(),
         drafting: m.drafting.to_value(),
+        slots: m.slots.to_value(),
         precisions: m.precisions.to_value(),
         acts: m.acts.to_value(),
         meta: m.meta.to_value(),
@@ -4082,6 +4142,37 @@ fn drafting_of(v: Value<'_>) -> anyhow::Result<Vec<Vec<String>>> {
             Ok(path.split('.').map(str::to_string).collect())
         })
         .collect()
+}
+
+/// A model's `slots` (`program(..., slots = ...)`): each a path of its state's
+/// fields (`"control.0"`), what the names of its weights start with.
+fn slots_of(v: Value<'_>) -> anyhow::Result<Vec<String>> {
+    let not_paths = || {
+        anyhow::anyhow!(
+            "`program(..., slots = ...)` lists the fields of the state no artifact of the model \
+             holds (`[\"control.0\"]`), not {v}"
+        )
+    };
+    let list = ListRef::from_value(v).ok_or_else(not_paths)?;
+    list.iter()
+        .map(|item| {
+            let path = item.unpack_str().ok_or_else(not_paths)?;
+            if path.split('.').any(str::is_empty) {
+                anyhow::bail!(
+                    "`program(..., slots = ...)`: {path:?} is no path of the state's fields"
+                );
+            }
+            Ok(path.to_string())
+        })
+        .collect()
+}
+
+/// Whether the weight `name` is one of a slot of `slots`.
+fn in_slot(slots: &[String], name: &str) -> bool {
+    (slots.iter()).any(|slot| {
+        name.strip_prefix(slot.as_str())
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 /// The names of the weights and states the drafting heads at `paths` of the

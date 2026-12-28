@@ -49,6 +49,17 @@ pub enum Fault {
         why: String,
     },
 
+    /// A file asked for in a slot of the model that is none of it.
+    Slot {
+        artifact: String,
+        why: String,
+    },
+
+    /// A lane reads a slot of the model no file is laid in.
+    Vacant {
+        lane: u32,
+    },
+
     Fire(poem_exec::Error),
 
     Param {
@@ -334,6 +345,11 @@ impl fmt::Display for Fault {
             ),
             Self::Bake(refusal) => write!(f, "the plan does not bake: {refusal}"),
             Self::Lora { artifact, why } => write!(f, "the LoRA {artifact} {why}"),
+            Self::Slot { artifact, why } => write!(f, "the ControlNet {artifact} {why}"),
+            Self::Vacant { lane } => write!(
+                f,
+                "lane {lane} reads a slot of the model that nothing is laid in (`loras.hold`)"
+            ),
             Self::Load(error) => write!(f, "the checkpoint does not land: {error}"),
             Self::Fire(error) => write!(f, "the fire is refused: {error}"),
             Self::Param { name, why } => write!(f, "param `{name}`: {why}"),

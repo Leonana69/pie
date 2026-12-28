@@ -5,7 +5,7 @@
 
 use poem::star::Knobs;
 
-use crate::common::{Dtype, Release, lands, reads_whole, reads_whole_but};
+use crate::common::{Dtype, Release, lands, reads_slot, reads_whole, reads_whole_but};
 
 /// A program's weights, by their canonical names: each one's shape and
 /// dtype as the program declares them.
@@ -818,31 +818,24 @@ fn sd15_with_a_look() {
     }
 }
 
-/// ControlNets of SDXL and of SD 1.5, each by the names its makers' code and
-/// diffusers write, beside releases of either kind.
+/// A ControlNet of SDXL and of SD 1.5 by itself, by the names diffusers writes
+/// and by its makers' code's, under `control_model.` or under nothing: all of
+/// it is read, onto every weight of the program's first slot. The release of
+/// the model the slot is in holds none of it.
 #[test]
-fn controls_beside_sdxl_and_sd15() {
-    for single_file in [true, false] {
-        let two = ["controls=2"];
-        let mut held = sdxl_spelled(&params_of("sdxl.poem", &[]), !single_file);
-        held.0
-            .extend(control_spelled("sdxl.poem", 0, single_file).0);
-        held.0
-            .extend(control_spelled("sdxl.poem", 1, !single_file).0);
-        reads_whole("sdxl.poem", &two, &held.written());
-        let mut held = sd15_as(&params_of("sd15.poem", &[]), !single_file, "text_model.");
-        held.0
-            .extend(control_spelled("sd15.poem", 0, single_file).0);
-        held.0
-            .extend(control_spelled("sd15.poem", 1, !single_file).0);
-        reads_whole("sd15.poem", &two, &held.written());
+fn a_control_by_itself_is_what_a_slot_holds() {
+    for entry in ["sdxl.poem", "sd15.poem"] {
+        for (makers, kept_at) in [(false, ""), (true, "control_model."), (true, "")] {
+            let held = control_spelled(entry, makers, kept_at).written();
+            reads_slot(entry, &["controls=2"], &held, "control.0");
+        }
     }
 }
 
-/// The `n`-th ControlNet of the program `entry`, as it is stored under `control.{n}.`: by its
-/// makers' names (`makers`) or by diffusers'.
-fn control_spelled(entry: &str, n: usize, makers: bool) -> Tensors {
-    let (sdxl, at) = (entry == "sdxl.poem", format!("control.{n}."));
+/// A ControlNet of the program `entry`: by its makers' names (`makers`) under
+/// `kept_at`, or by diffusers'.
+fn control_spelled(entry: &str, makers: bool, kept_at: &str) -> Tensors {
+    let (sdxl, at) = (entry == "sdxl.poem", "control.0.");
     let stems = if sdxl {
         sdxl_unet_stems(makers)
     } else {
@@ -852,14 +845,14 @@ fn control_spelled(entry: &str, n: usize, makers: bool) -> Tensors {
         .map(|(field, name)| {
             let bare = name.trim_start_matches("model.diffusion_model.");
             (
-                field.replacen("unet.", &at, 1),
-                format!("{at}{}", bare.trim_start_matches("unet.")),
+                field.replacen("unet.", at, 1),
+                format!("{kept_at}{}", bare.trim_start_matches("unet.")),
             )
         })
         .collect();
     let mut put = |field: String, theirs: String, diffusers: String| {
         let name = if makers { theirs } else { diffusers };
-        stems.push((format!("{at}{field}"), format!("{at}{name}")));
+        stems.push((format!("{at}{field}"), format!("{kept_at}{name}")));
     };
     let hint = "controlnet_cond_embedding";
     // (the convolutions of its picture, and the places its makers' code keeps them in)
@@ -901,8 +894,8 @@ fn control_spelled(entry: &str, n: usize, makers: bool) -> Tensors {
 
     let stems = borrowed(&stems);
     let plain = by_names(&[], &stems);
-    let own: Params = (params_of(entry, &[&format!("controls={}", n + 1)]).into_iter())
-        .filter(|(path, _)| path.starts_with(&at))
+    let own: Params = (crate::common::slotted(entry, &["controls=1"]).into_iter())
+        .map(|param| (param.name, (param.shape, param.dtype)))
         .collect();
     release(&own, |p, path, shape| {
         (plain(p, path, shape).into_iter())

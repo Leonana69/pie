@@ -772,7 +772,9 @@ pub fn own_contract(
         .collect();
     let mut b = Builder::new(src, tp, platform);
     for param in params {
-        if companions.contains(&param.name) {
+        // (no artifact of the model holds a slot's)
+        let slot = param.placement == poem_ir::ParamPlacement::Slot;
+        if slot || companions.contains(&param.name) {
             continue;
         }
         let before = b.tensors.len();

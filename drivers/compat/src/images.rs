@@ -22,7 +22,7 @@
 //! `{"image_url": ..., "strength": ..., "reads": ...}` ([`Look`]); a form
 //! states it as the same JSON.
 //! `control` names pictures it is told what to draw by, a list of
-//! `{"image_url": ..., "strength": ..., "start": ..., "end": ...}`
+//! `{"name": ..., "image_url": ..., "strength": ..., "start": ..., "end": ...}`
 //! ([`Control`]), the same way.
 //! `vae` names the VAE that decodes its pictures, of those the model holds.
 //! `loras` names the LoRAs added to the model's weights while they are drawn,
@@ -79,11 +79,13 @@ pub const DEFAULT_LOOK: f32 = 0.6;
 /// The most a look's strength is.
 pub const MOST_LOOK: f32 = 2.0;
 
-/// A picture a request is told what to draw by, its lines, a pose or a depth: how
-/// strongly, 1 where it does not say, and in which part of the drawing's
+/// A picture a request is told what to draw by, its lines, a pose or a depth: the
+/// ControlNet that reads it, how strongly, 1 where it does not say, and in which part of the drawing's
 /// steps, from 0 to 1, all of them where it does not.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Control {
+    /// Its ControlNet's file in the folder the deployment reads them from.
+    pub name: String,
     pub picture: Reference,
     pub strength: f32,
     pub start: f32,
@@ -515,7 +517,7 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
         Some(Value::Array(listed)) => listed,
         Some(_) => {
             return Err(wrong(
-                "must be a list of `{\"image_url\", \"strength\", \"start\", \"end\"}`",
+                "must be a list of `{\"name\", \"image_url\", \"strength\", \"start\", \"end\"}`",
             ));
         }
     };
@@ -523,13 +525,16 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
         .map(|control| {
             let held = (control.as_object()).ok_or_else(|| wrong("must hold objects"))?;
             // (a misspelt key would draw another picture, unsaid)
-            if let Some(key) = (held.keys())
-                .find(|key| !["image_url", "strength", "start", "end"].contains(&key.as_str()))
-            {
+            if let Some(key) = (held.keys()).find(|key| {
+                !["name", "image_url", "strength", "start", "end"].contains(&key.as_str())
+            }) {
                 return Err(wrong(&format!(
                     "holds a picture with a `{key}`, which is not read"
                 )));
             }
+            let name = (held.get("name").and_then(Value::as_str))
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| wrong("must give each `name`, the ControlNet that reads it"))?;
             let number = |key: &str, unsaid: f32| match held.get(key) {
                 None | Some(Value::Null) => Some(unsaid),
                 Some(said) => said.as_f64().map(|v| v as f32),
@@ -550,6 +555,7 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
                 ));
             }
             Ok(Control {
+                name: name.to_string(),
                 picture: pictured(control, "each of `control`", "control")?,
                 strength,
                 start,
@@ -1058,14 +1064,15 @@ mod tests {
     fn a_control_is_read_with_its_strength_and_the_steps_it_counts_in() {
         const URL: &str = "data:image/png;base64,AAEC";
         let control = |strength, start, end| Control {
+            name: "pose".into(),
             picture: Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
             strength,
             start,
             end,
         };
         let asked = json!([
-            {"image_url": URL},
-            {"image_url": URL, "strength": 0.5, "start": 0.25, "end": 0.75},
+            {"name": "pose", "image_url": URL},
+            {"name": "pose", "image_url": URL, "strength": 0.5, "start": 0.25, "end": 0.75},
         ]);
         let want = [control(1.0, 0.0, 1.0), control(0.5, 0.25, 0.75)];
         let req = parse(&json!({"prompt": "x", "control": asked})).unwrap();
@@ -1081,14 +1088,15 @@ mod tests {
         assert_eq!(form.unwrap().controls, want);
 
         for wrong in [
-            json!({"image_url": URL}),
-            json!([{"strength": 1}]),
-            json!([{"image_url": URL, "strength": 0}]),
-            json!([{"image_url": URL, "strength": 2.5}]),
-            json!([{"image_url": URL, "start": 0.5, "end": 0.5}]),
-            json!([{"image_url": URL, "end": 1.5}]),
-            json!([{"image_url": URL, "start": "0"}]),
-            json!([{"image_url": URL, "weight": 0.5}]),
+            json!({"name": "a", "image_url": URL}),
+            json!([{"image_url": URL}]),
+            json!([{"name": "a", "strength": 1}]),
+            json!([{"name": "a", "image_url": URL, "strength": 0}]),
+            json!([{"name": "a", "image_url": URL, "strength": 2.5}]),
+            json!([{"name": "a", "image_url": URL, "start": 0.5, "end": 0.5}]),
+            json!([{"name": "a", "image_url": URL, "end": 1.5}]),
+            json!([{"name": "a", "image_url": URL, "start": "0"}]),
+            json!([{"name": "a", "image_url": URL, "weight": 0.5}]),
         ] {
             let refused = parse(&json!({"prompt": "x", "control": wrong})).unwrap_err();
             assert_eq!(refused.body["error"]["param"], "control", "{wrong}");

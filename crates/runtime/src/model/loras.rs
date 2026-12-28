@@ -1,10 +1,11 @@
-//! The LoRAs merged into the model's weights, chosen a process at a time
-//! (`loras.merge`). An engine's weights hold one set at once and every lane
-//! reads them, so a process takes a [`Lease`] of the set it reads before it is
-//! seated, and gives it back once torn down: those that read one set run
-//! together, and one that reads another waits until they are all done. Under
-//! `[runtime] loras_dir` alone; without, the weights are the checkpoint's
-//! throughout and nothing here is asked.
+//! The LoRAs merged into the model's weights, and the ControlNets laid in its
+//! slots, chosen a process at a time (`loras.merge`, `loras.hold`). An
+//! engine's weights hold one set at once and every lane reads them, so a
+//! process takes a [`Lease`] of the set it reads before it is seated, and
+//! gives it back once torn down: those that read one set run together, and one
+//! that reads another waits until they are all done. Under `[runtime]
+//! loras_dir` alone; without, the weights are the checkpoint's throughout and
+//! nothing here is asked.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,35 @@ pub(crate) fn reset() {
     *WEIGHTS.held.lock().unwrap() = Held::new();
 }
 
-/// One LoRA of a set: its name, the file it was when asked for, and how
-/// strongly it is added.
+/// What a file of the folder is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Lora,
+    Control,
+}
+
+impl Kind {
+    fn said(self) -> &'static str {
+        match self {
+            Kind::Lora => "LoRA",
+            Kind::Control => "ControlNet",
+        }
+    }
+
+    /// Whether the artifact `file` is one, as `ztensor import` marks it.
+    fn holds(self, file: &Path) -> bool {
+        use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY, is_artifact};
+        let mark = match self {
+            Kind::Lora => LORA_KEY,
+            Kind::Control => CONTROL_KEY,
+        };
+        is_artifact(file)
+            && checkpoint::file::zt::read_attributes(file).is_ok_and(|held| held.contains_key(mark))
+    }
+}
+
+/// One file of a set: its name, the file it was when asked for, and how
+/// strongly a LoRA is added.
 #[derive(Debug, Clone, PartialEq)]
 struct One {
     name: String,
@@ -52,31 +80,89 @@ struct One {
     strength: f32,
 }
 
-/// The LoRAs a process reads the weights with, by name, so that one set asked
-/// for in two orders is one; none, the checkpoint's own.
+impl One {
+    /// The file `name` of `files` that is of `kind`.
+    fn among(
+        files: &[(String, PathBuf)],
+        kind: Kind,
+        name: &str,
+        strength: f32,
+    ) -> Result<One, String> {
+        // (looked up among the names there are, never as a path)
+        let file = (files.iter().find(|(held, _)| held == name))
+            .map(|(_, file)| file)
+            .filter(|file| kind.holds(file))
+            .ok_or_else(|| no_such(kind, name, files))?;
+        let stat = std::fs::metadata(file)
+            .map_err(|why| format!("the {} `{name}` cannot be read: {why}", kind.said()))?;
+        Ok(One {
+            name: name.to_string(),
+            file: file.clone(),
+            bytes: stat.len(),
+            modified: stat.modified().ok(),
+            strength,
+        })
+    }
+
+    /// Adds what tells it from another to `seed`.
+    fn seed(&self, seed: &mut Vec<u8>) {
+        let file = self.file.as_os_str().as_encoded_bytes();
+        let since = (self.modified)
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos());
+        seed.extend_from_slice(&(file.len() as u64).to_le_bytes());
+        seed.extend_from_slice(file);
+        seed.extend_from_slice(&self.bytes.to_le_bytes());
+        seed.extend_from_slice(&since.to_le_bytes());
+        seed.extend_from_slice(&self.strength.to_bits().to_le_bytes());
+    }
+}
+
+/// What a process reads the weights with, by name, so that one set asked for
+/// in two orders is one; none, the checkpoint's own.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct Set(Vec<One>);
+pub(crate) struct Set {
+    loras: Vec<One>,
+    /// Each slot laid, by its name, and the ControlNet in it.
+    fills: Vec<(String, One)>,
+}
 
 impl Set {
-    /// The set `asked` names, `(name, strength)` each, as the folder holds
-    /// them now: a file laid there since the boot is found.
+    /// The set `asked` names, `(name, strength)` each, and `fills`, `(slot,
+    /// name)` each, as the folder holds them now: a file laid there since the
+    /// boot is found.
     ///
     /// # Errors
     ///
     /// What the request is to change, in words for its client.
-    pub(crate) fn asked(asked: &[(String, f32)]) -> Result<Set, String> {
-        if asked.is_empty() {
+    pub(crate) fn asked(
+        asked: &[(String, f32)],
+        fills: &[(String, String)],
+    ) -> Result<Set, String> {
+        if asked.is_empty() && fills.is_empty() {
             return Ok(Set::default());
         }
         let dir = DIR.get().ok_or(
-            "this server reads no LoRAs: its config names no folder of them (`[runtime] \
-             loras_dir`)",
+            "this server reads no LoRAs or ControlNets: its config names no folder of them \
+             (`[runtime] loras_dir`)",
         )?;
-        Set::among(&dir, asked)
+        Set::among(&dir, asked, fills)
     }
 
-    fn among(dir: &Path, asked: &[(String, f32)]) -> Result<Set, String> {
+    fn among(
+        dir: &Path,
+        asked: &[(String, f32)],
+        fills: &[(String, String)],
+    ) -> Result<Set, String> {
         let files = files(dir);
+        let mut laid: Vec<(String, One)> = Vec::with_capacity(fills.len());
+        for (slot, name) in fills {
+            if laid.iter().any(|(other, _)| other == slot) {
+                return Err(format!("`{slot}` is asked to hold two ControlNets"));
+            }
+            laid.push((slot.clone(), One::among(&files, Kind::Control, name, 1.0)?));
+        }
+        laid.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut set: Vec<One> = Vec::with_capacity(asked.len());
         for (name, strength) in asked {
             if !strength.is_finite() {
@@ -87,62 +173,57 @@ impl Set {
             if set.iter().any(|one| one.name == *name) {
                 return Err(format!("the LoRA `{name}` is named twice"));
             }
-            // (looked up among the names there are, never as a path)
-            let file = (files.iter().find(|(held, _)| held == name))
-                .map(|(_, file)| file)
-                .filter(|file| is_lora(file))
-                .ok_or_else(|| no_such(name, &files))?;
-            let stat = std::fs::metadata(file)
-                .map_err(|why| format!("the LoRA `{name}` cannot be read: {why}"))?;
-            set.push(One {
-                name: name.clone(),
-                file: file.clone(),
-                bytes: stat.len(),
-                modified: stat.modified().ok(),
-                strength: *strength,
-            });
+            set.push(One::among(&files, Kind::Lora, name, *strength)?);
         }
         // (one at no strength adds nothing: the set is that of the others)
         set.retain(|one| one.strength != 0.0);
         set.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Set(set))
+        Ok(Set {
+            loras: set,
+            fills: laid,
+        })
     }
 
     fn merge(&self) -> ::engine::lora::Merge {
-        let loras = (self.0.iter())
+        let loras = (self.loras.iter())
             .map(|one| ::engine::lora::Lora {
                 artifact: one.file.clone(),
                 strength: one.strength,
             })
             .collect();
-        ::engine::lora::Merge { loras }
+        let fills = (self.fills.iter())
+            .map(|(slot, one)| ::engine::lora::Fill {
+                slot: slot.clone(),
+                artifact: one.file.clone(),
+            })
+            .collect();
+        ::engine::lora::Merge { loras, fills }
     }
 
     /// What tells the state these weights compute from another set's; `None`
     /// for the checkpoint's own.
     fn key(&self) -> Option<Hash256> {
-        if self.0.is_empty() {
+        if *self == Set::default() {
             return None;
         }
         let mut seed = Vec::new();
-        for one in &self.0 {
-            let file = one.file.as_os_str().as_encoded_bytes();
-            let since = (one.modified)
-                .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |since| since.as_nanos());
-            seed.extend_from_slice(&(file.len() as u64).to_le_bytes());
-            seed.extend_from_slice(file);
-            seed.extend_from_slice(&one.bytes.to_le_bytes());
-            seed.extend_from_slice(&since.to_le_bytes());
-            seed.extend_from_slice(&one.strength.to_bits().to_le_bytes());
+        for one in &self.loras {
+            one.seed(&mut seed);
+        }
+        for (slot, one) in &self.fills {
+            seed.extend_from_slice(b"slot");
+            seed.extend_from_slice(&(slot.len() as u64).to_le_bytes());
+            seed.extend_from_slice(slot.as_bytes());
+            one.seed(&mut seed);
         }
         Some(crate::store::kv::hash::cache_domain(&seed))
     }
 
-    /// `why` an engine refused this set, each LoRA by the name its request
+    /// `why` an engine refused this set, each file by the name its request
     /// knows it by.
     fn named(&self, why: &str) -> String {
-        (self.0.iter()).fold(why.to_string(), |why, one| {
+        let files = (self.loras.iter()).chain(self.fills.iter().map(|(_, one)| one));
+        files.fold(why.to_string(), |why, one| {
             why.replace(&one.file.display().to_string(), &format!("`{}`", one.name))
         })
     }
@@ -163,23 +244,17 @@ fn files(dir: &Path) -> Vec<(String, PathBuf)> {
     files
 }
 
-/// Whether the artifact `file` is a LoRA, as `ztensor import` marks one.
-fn is_lora(file: &Path) -> bool {
-    checkpoint::file::serve::is_artifact(file)
-        && checkpoint::file::zt::read_attributes(file)
-            .is_ok_and(|held| held.contains_key(checkpoint::file::serve::LORA_KEY))
-}
-
-fn no_such(name: &str, files: &[(String, PathBuf)]) -> String {
+fn no_such(kind: Kind, name: &str, files: &[(String, PathBuf)]) -> String {
+    let said = kind.said();
     let held: Vec<String> = (files.iter())
-        .filter(|(_, file)| is_lora(file))
+        .filter(|(_, file)| kind.holds(file))
         .map(|(name, _)| format!("`{name}`"))
         .collect();
     if held.is_empty() {
-        return format!("there is no LoRA `{name}`: the server's folder of them holds none");
+        return format!("there is no {said} `{name}`: the server's folder of them holds none");
     }
     format!(
-        "there is no LoRA `{name}`: the server's folder holds {}",
+        "there is no {said} `{name}`: the server's folder holds {}",
         held.join(", ")
     )
 }
@@ -194,7 +269,10 @@ struct Held {
 impl Held {
     const fn new() -> Held {
         Held {
-            set: Some(Set(Vec::new())),
+            set: Some(Set {
+                loras: Vec::new(),
+                fills: Vec::new(),
+            }),
             leases: 0,
         }
     }
@@ -275,7 +353,10 @@ async fn lay(set: Set) -> Result<()> {
             // It merges none, so its weights are the checkpoint's already.
             Some(::engine::Error::Unsupported { .. }) if key.is_none() => {}
             Some(::engine::Error::Unsupported { engine, .. }) => {
-                anyhow::bail!("[invalid_request] the {engine} engine merges no LoRA into a model")
+                anyhow::bail!(
+                    "[invalid_request] the {engine} engine merges no LoRA into a model and lays \
+                     no ControlNet in one"
+                )
             }
             Some(::engine::Error::Invalid(why)) if key.is_some() => {
                 anyhow::bail!("[invalid_request] {}", set.named(why))
@@ -283,7 +364,8 @@ async fn lay(set: Set) -> Result<()> {
             Some(&::engine::Error::DoesNotFit { needed, room, .. }) if key.is_some() => {
                 let gb = |bytes: u64| bytes as f64 / 1e9;
                 anyhow::bail!(
-                    "[never_fits] the weights these LoRAs change take {:.1} GB, and the device \
+                    "[never_fits] what these LoRAs change and these ControlNets hold takes {:.1} \
+                     GB, and the device \
                      has room for {:.1} GB",
                     gb(needed),
                     gb(room)
@@ -321,7 +403,10 @@ mod tests {
             modified: None,
             strength: 1.0,
         };
-        Set(names.iter().map(one).collect())
+        Set {
+            loras: names.iter().map(one).collect(),
+            fills: Vec::new(),
+        }
     }
 
     fn weights() -> &'static Weights {
@@ -415,11 +500,10 @@ mod tests {
     fn a_set_is_what_the_folder_holds_when_asked() {
         let dir = std::env::temp_dir().join(format!("pie-loras-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let lora = |name: &str, marked: bool| {
+        let laid = |name: &str, mark: Option<&str>| {
             let mut says = std::collections::BTreeMap::new();
-            if marked {
-                let key = checkpoint::file::serve::LORA_KEY;
-                says.insert(key.to_string(), "sdxl".to_string());
+            if let Some(mark) = mark {
+                says.insert(mark.to_string(), "sdxl".to_string());
             }
             let file = dir.join(format!("{name}.zt"));
             let writer = checkpoint::file::write::Writer::create(&file, &says).unwrap();
@@ -427,13 +511,15 @@ mod tests {
         };
         let of = |asked: &[(&str, f32)]| {
             let asked: Vec<_> = asked.iter().map(|(n, s)| (n.to_string(), *s)).collect();
-            Set::among(&dir, &asked)
+            Set::among(&dir, &asked, &[])
         };
+        use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY};
         assert!(of(&[("ink", 1.0)]).unwrap_err().contains("holds none"));
-        lora("model", false);
-        lora("ink", true);
-        lora("pixel", true);
-        assert_eq!(of(&[("ink", 1.0)]).unwrap().0.len(), 1);
+        laid("model", None);
+        laid("ink", Some(LORA_KEY));
+        laid("pixel", Some(LORA_KEY));
+        laid("pose", Some(CONTROL_KEY));
+        assert_eq!(of(&[("ink", 1.0)]).unwrap().loras.len(), 1);
         // In either order one set, and what is at no strength is not in it.
         let both = of(&[("ink", 1.0), ("pixel", 0.5)]).unwrap();
         assert_eq!(both, of(&[("pixel", 0.5), ("ink", 1.0)]).unwrap());
@@ -444,13 +530,30 @@ mod tests {
         assert_eq!(of(&[("ink", 0.0)]).unwrap(), Set::default());
         assert_eq!(Set::default().key(), None);
         // A model, a path and a name there is none of are refused alike.
-        for name in ["model", "../ink", "ink.zt", "", "gone"] {
+        for name in ["model", "pose", "../ink", "ink.zt", "", "gone"] {
             let why = of(&[(name, 1.0)]).unwrap_err();
             assert!(
-                why.contains("`ink`, `pixel`") && !why.contains("`model`,"),
+                why.contains("holds `ink`, `pixel`") && !why.contains("`model`,"),
                 "{why}"
             );
         }
+        // A slot is laid from a ControlNet alone, and from one.
+        let filled = |fills: &[(&str, &str)]| {
+            let fills: Vec<_> = (fills.iter())
+                .map(|(slot, name)| (slot.to_string(), name.to_string()))
+                .collect();
+            Set::among(&dir, &[], &fills)
+        };
+        let (first, second) = (
+            filled(&[("control.0", "pose")]).unwrap(),
+            filled(&[("control.1", "pose")]).unwrap(),
+        );
+        assert_ne!(first.key(), None);
+        assert_ne!(first.key(), second.key());
+        let why = filled(&[("control.0", "ink")]).unwrap_err();
+        assert!(why.contains("no ControlNet `ink`") && why.contains("holds `pose`"));
+        let twice = filled(&[("control.0", "pose"), ("control.0", "pose")]);
+        assert!(twice.unwrap_err().contains("two ControlNets"));
         assert!(
             of(&[("ink", 1.0), ("ink", 0.5)])
                 .unwrap_err()

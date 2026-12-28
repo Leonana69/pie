@@ -78,11 +78,14 @@ fn asked_vae(name: Option<&str>) -> std::result::Result<Option<&str>, ApiError> 
     }
 }
 
-/// Adds the LoRAs a request names to the weights its passes read, once those
-/// before it that read others are done. Before its first pass, and once all
-/// that can be refused without one is.
-fn with_loras(loras: &[images::Lora]) -> std::result::Result<(), ApiError> {
-    if loras.is_empty() {
+/// Adds the LoRAs a request names to the weights its passes read, and lays the
+/// ControlNets of `fills`, once those before it that read others are done.
+/// Before its first pass, and once all that can be refused without one is.
+fn with_loras(
+    loras: &[images::Lora],
+    fills: &[inferlet::loras::Fill],
+) -> std::result::Result<(), ApiError> {
+    if loras.is_empty() && fills.is_empty() {
         return Ok(());
     }
     let named: Vec<_> = (loras.iter())
@@ -91,7 +94,7 @@ fn with_loras(loras: &[images::Lora]) -> std::result::Result<(), ApiError> {
             strength: lora.weight,
         })
         .collect();
-    inferlet::loras::merge(&named).map_err(ApiError::openai_server)
+    inferlet::loras::hold(&named, fills).map_err(ApiError::openai_server)
 }
 
 /// What a picture is decoded by beside its latent.
@@ -1399,7 +1402,8 @@ async fn generate(
     };
     let mut lat = [1, lh, lw, c];
     let mut n = lh * lw;
-    with_loras(&req.loras)?;
+    let fills = controls.as_ref().map(control::Opened::fills);
+    with_loras(&req.loras, &fills.unwrap_or_default())?;
     let mut sched = schedule_of(asked_sampler, steps, n).await?;
     if start.is_some() {
         let run = compat::start::steps_run(sched.steps(), req.strength);

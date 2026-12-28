@@ -31,6 +31,11 @@ pub const RULES_KEY: &str = "pie_import_rules";
 /// weight.
 pub const LORA_KEY: &str = "pie_lora";
 
+/// The artifact attribute of a ControlNet, naming the program it was imported
+/// for (`sdxl`): it holds the weights of one of that model's slots, each by
+/// its name within it, and no more of the model.
+pub const CONTROL_KEY: &str = "pie_control";
+
 /// The attribute of a stored weight an import joined from several of its
 /// program's: their names (`legs`), in the order their rows lie, and the
 /// `axis` those rows run along.

@@ -15,16 +15,17 @@
 # rows of a picture, and a `denoise` lane of the stream `look` binds them
 # beside the prompt.
 #
-# Of `controls` (`-a controls=1`) it holds that many ControlNets: its reading
-# `control` makes a `hint` of a control picture, and a `denoise` lane under one
-# reads it.
+# Of `controls` (`-a controls=1`) it is drawn under that many ControlNets, each
+# laid while it is served from a file of its own (`ztensor import` of one): its
+# reading `control` makes a hint of a control picture, and a `denoise` lane
+# under one reads it.
 
 load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
-load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_switch", "look_blocks", "unet", "unet_grid")
+load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "look_blocks", "unet", "unet_grid")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sd15(c, kv = None):
@@ -102,6 +103,7 @@ def sd15(c, kv = None):
     return program(
         s,
         forward,
+        slots = control_slots(c.controls),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -169,8 +171,7 @@ SIZES = {
         # The image encoder of the IP-Adapter it holds (`lib/look.poem`'s
         # `LOOKS`), where it holds one.
         look = "",
-        # The ControlNets it holds, the most a picture is drawn under
-        # (`-a controls=1`).
+        # The most ControlNets a picture is drawn under (`-a controls=1`).
         controls = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.

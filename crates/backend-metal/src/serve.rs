@@ -459,6 +459,8 @@ pub struct Shell {
     masked: poem_ir::ClassSet,
     wide: poem_ir::ClassSet,
     corrected: poem_ir::ClassSet,
+    /// The classes that read a slot nothing is laid in.
+    vacant: poem_ir::ClassSet,
     adapter_fact: Option<u32>,
     /// The adapters instances landed in `Adapter` slots, keyed by monotonic id
     /// so freed reloadable slots can never alias another adapter.
@@ -1055,6 +1057,14 @@ impl Classes {
     }
 }
 
+/// The classes that read a slot of `trace` nothing is laid in.
+fn vacant(trace: &Trace, compiled: &CompiledModel, weights: &Weights) -> poem_ir::ClassSet {
+    poem_exec::feeds::classes_reading(trace, compiled, |def| {
+        matches!(def, poem_ir::Def::Weight(at)
+            if weights.slots.vacant(&trace.params[*at as usize]))
+    })
+}
+
 /// The classes of every compiled region one of whose nodes `runs`.
 fn classes_running(
     trace: &Trace,
@@ -1483,6 +1493,7 @@ impl PreparedLoad<'_> {
             Some(placed) => placed,
             None => place_weights(&device, &chip, &boot, &budgets, ane_cache.as_deref())?,
         };
+        let vacant = vacant(&boot.trace, &compiled, &weights);
         // Narrowed to the ruled top, the weights stay where they were placed,
         // but a cache's floor is the rows one fire reads: the fire the load
         // now serves, not the one it asked before the top was ruled. A token
@@ -2744,6 +2755,7 @@ impl PreparedLoad<'_> {
             copies: false,
             masked,
             wide,
+            vacant,
             adapter_fact,
             landings: BTreeMap::new(),
             active_landings: BTreeMap::new(),
@@ -3770,8 +3782,8 @@ impl Shell {
         self.weights.reload(&self.trace, contract, path, torn)
     }
 
-    /// Adds `merge`'s LoRAs to the weights, once every fire in flight landed
-    /// ([`Weights::merge`]).
+    /// Adds `merge`'s LoRAs to the weights and lays its slots, once every fire
+    /// in flight landed ([`Weights::merge`], [`Weights::fill`]).
     pub fn merge_loras(
         &mut self,
         merge: &engine::lora::Merge,
@@ -3792,9 +3804,21 @@ impl Shell {
         }
         self.drain()?;
         let began = std::time::Instant::now();
-        let merged = self
-            .weights
-            .merge(&self.device, &self.handles, &self.trace, merge, torn)?;
+        let filled = (self.weights).fill(&self.device, &self.handles, &self.trace, &merge.fills);
+        self.vacant = vacant(&self.trace, &self.compiled, &self.weights);
+        let filled = filled?;
+        if filled {
+            tracing::info!(
+                slots = merge.fills.len(),
+                bytes = self.weights.slots.bytes(),
+                seconds = began.elapsed().as_secs_f64(),
+                "backend-metal: ControlNets laid"
+            );
+        }
+        let began = std::time::Instant::now();
+        let mut merged =
+            self.weights
+                .merge(&self.device, &self.handles, &self.trace, merge, torn)?;
         if merged.computed {
             tracing::info!(
                 loras = merge.loras.len(),
@@ -3804,6 +3828,7 @@ impl Shell {
                 "backend-metal: LoRAs merged into the weights"
             );
         }
+        merged.computed |= filled;
         Ok(merged)
     }
 

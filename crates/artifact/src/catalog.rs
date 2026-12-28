@@ -329,6 +329,19 @@ pub fn entries() -> Vec<String> {
 /// ([`poem::star::Program::lora_names`]).
 #[must_use]
 pub fn lora_entries() -> Vec<String> {
+    importing("loras")
+}
+
+/// The entries whose importer reads a ControlNet made for them, in a file of
+/// its own ([`poem::star::Program::import_slot`]).
+#[must_use]
+pub fn control_entries() -> Vec<String> {
+    importing("controls")
+}
+
+/// The entries whose importer defines `reader`.
+fn importing(reader: &str) -> Vec<String> {
+    let defines = format!("def {reader}(");
     let dirs = importers();
     let mut stems = entries();
     stems.retain(|stem| {
@@ -336,7 +349,7 @@ pub fn lora_entries() -> Vec<String> {
             .map(|dir| dir.join(format!("{stem}.poem")))
             .find(|file| file.is_file());
         let text = file.and_then(|file| std::fs::read_to_string(file).ok());
-        text.is_some_and(|text| text.lines().any(|line| line.starts_with("def loras(")))
+        text.is_some_and(|text| text.lines().any(|line| line.starts_with(&defines)))
     });
     stems
 }
