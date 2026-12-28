@@ -69,7 +69,7 @@ enum Command {
         args: Vec<String>,
     },
 
-    /// Check whether a local checkpoint or adapter directory is supported by the catalog.
+    /// Tell what a local file or folder is (a model, a LoRA, a ControlNet, a VAE, an IP-Adapter) and whether an import takes it.
     Check(CheckArgs),
 
     /// List every model architecture family supported by the catalog.
@@ -177,7 +177,7 @@ pub struct ImportArgs {
 
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// Local checkpoint/adapter directory or `.zt` serving artifact.
+    /// Local file of weights, checkpoint/adapter directory or `.zt` serving artifact.
     #[arg(required_unless_present = "many")]
     pub source: Option<String>,
 
@@ -185,7 +185,7 @@ pub struct CheckArgs {
     #[arg(long, short = 'p', value_name = "PLATFORM")]
     pub platform: Option<String>,
 
-    /// Read directory paths from stdin (one per line) and emit JSONL results.
+    /// Read paths from stdin (one per line) and emit JSONL results.
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
 
@@ -264,7 +264,15 @@ impl ui::Report for CheckedReport {
             Verdict::Unsupported => "unsupported",
         };
         println!("{}: {verdict}", self.0.source);
+        let word = serde_json::to_value(self.0.kind).ok();
+        let fits = (!self.0.fits.is_empty()).then(|| self.0.fits.join(", "));
         for (label, value) in [
+            (
+                "kind",
+                word.and_then(|word| word.as_str().map(str::to_string)),
+            ),
+            ("fits", fits),
+            ("look", self.0.look.clone()),
             ("deployment", self.0.deployment.clone()),
             ("backend", self.0.backend.clone()),
             ("reads", self.0.reads.clone()),

@@ -1,15 +1,20 @@
 //! Local checkpoint, `.zt` artifact, or adapter compatibility checking (`ztensor families`, `ztensor check`).
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY};
 use runtime::engine::load::Platform;
 use serde::{Deserialize, Serialize};
+
+use crate::overlay::Told;
 
 /// The checks `--many` runs at once.
 const AT_ONCE: usize = 8;
 
-/// What a local source folder is.
+/// What a local source is.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
@@ -17,6 +22,16 @@ pub enum Kind {
     Model,
     /// Weights that ride on a base model.
     Adapter,
+    /// A diffusion model's LoRA.
+    Lora,
+    /// A ControlNet.
+    ControlNet,
+    /// A VAE by itself.
+    Vae,
+    /// An IP-Adapter, which draws in the look of a picture.
+    Look,
+    /// The image encoder an IP-Adapter reads a picture by.
+    LookEncoder,
 }
 
 /// What this build does with a source.
@@ -71,10 +86,16 @@ pub struct Checked {
     pub backend: Option<String>,
     /// The deployment's weight dtype, as its name spells it.
     pub quant: Option<String>,
-    /// The model an adapter rides on.
+    /// The model an adapter rides on, or that a file says it was made for.
     pub base: Option<String>,
-    /// An adapter's facts.
+    /// An adapter's facts, or a LoRA's.
     pub adapter: Option<Adapter>,
+    /// The entries an import takes it for, where it is no model of its own.
+    pub fits: Vec<String>,
+    /// The channels of the latents a VAE decodes.
+    pub channels: Option<u64>,
+    /// The image encoder of a look, as the argument `look` names it.
+    pub look: Option<String>,
 }
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
@@ -181,8 +202,8 @@ fn configured_platform(doc: &str) -> Result<Option<Platform>> {
     crate::import::parse_platform(kind).map(Some)
 }
 
-/// Checks a local checkpoint/adapter directory or packed `.zt` artifact at
-/// `source`: a `.zt` as the architecture `arch` serves it.
+/// Checks what is at `source`: a folder or a file of weights, whatever its
+/// name says, or a packed `.zt` artifact, as the architecture `arch` serves it.
 pub fn check(
     source: &str,
     platform: Platform,
@@ -197,10 +218,104 @@ pub fn check(
     {
         return Ok(of_zt_file(source, path, platform, arch));
     }
-    if !path.is_dir() {
-        bail!("{source}: expected a local checkpoint/adapter directory or `.zt` artifact");
+    if path.is_dir() {
+        return Ok(of_folder(source, path, platform, arch));
     }
-    Ok(of_folder(source, path, platform, arch))
+    if !path.is_file() {
+        bail!("{source}: there is no such file or folder");
+    }
+    Ok(beside_a_model(source, path).unwrap_or_else(|| model(source, path, platform)))
+}
+
+/// What is at `path`, where it is no model but what goes with one: told as an
+/// import tells it, by its weights.
+fn beside_a_model(source: &str, path: &Path) -> Option<Checked> {
+    if checkpoint::file::diffusers::is_pipeline(path) {
+        return None;
+    }
+    let metadata = crate::import::checkpoint_metadata(path).ok()?;
+    let opened = || runtime::engine::load::open_source(path, None).ok();
+    let taken = |checked: Checked, fits: Result<Vec<String>>| match fits {
+        Ok(fits) => Checked {
+            verdict: Verdict::Ready,
+            fits,
+            ..checked
+        },
+        Err(why) => unsupported(checked, &format!("{why:#}")),
+    };
+    if crate::lora::is_lora(&metadata) {
+        let told = crate::lora::told(path, &opened()?);
+        let checked = Checked {
+            base: told.made_for,
+            adapter: Some(Adapter {
+                kind: told.kind.to_string(),
+                targets: Vec::new(),
+                rank: told.rank,
+            }),
+            ..blank(source, Kind::Lora)
+        };
+        return Some(taken(checked, told.fits));
+    }
+    if crate::control::is_control(&metadata) {
+        let (base, fits) = crate::control::told(&opened()?, &metadata);
+        let checked = Checked {
+            base,
+            ..blank(source, Kind::ControlNet)
+        };
+        return Some(taken(checked, fits.map(|entry| vec![entry])));
+    }
+    let some = |fits: Vec<String>, what: &str| match fits.is_empty() {
+        true => Err(anyhow::anyhow!(
+            "no model here takes {what} of another file"
+        )),
+        false => Ok(fits),
+    };
+    Some(match crate::overlay::told(&metadata)? {
+        Told::Vae { channels, fits } => {
+            let checked = Checked {
+                channels: Some(channels),
+                unchecked: Some(
+                    "whether it is made for the model it is given to: SD 1.5's and SDXL's differ \
+                     in their numbers alone"
+                        .to_string(),
+                ),
+                ..blank(source, Kind::Vae)
+            };
+            let what = format!("a VAE of {channels} channels");
+            taken(checked, some(fits, &what))
+        }
+        Told::Look(Ok((look, entry))) => {
+            let checked = Checked {
+                look: Some(look.to_string()),
+                ..blank(source, Kind::Look)
+            };
+            taken(checked, Ok(vec![entry]))
+        }
+        Told::Look(Err(why)) => taken(blank(source, Kind::Look), Err(why)),
+        Told::LookEncoder { name, fits } => {
+            let checked = Checked {
+                look: Some(name.to_string()),
+                ..blank(source, Kind::LookEncoder)
+            };
+            taken(checked, some(fits, "an image encoder"))
+        }
+    })
+}
+
+/// What an import of a LoRA or a ControlNet wrote at `path`, by what it says
+/// of itself; `None` for a model.
+fn imported(source: &str, path: &Path) -> Option<Checked> {
+    let held = checkpoint::file::zt::read_attributes(path).ok()?;
+    let (kind, made_for) = [(Kind::Lora, LORA_KEY), (Kind::ControlNet, CONTROL_KEY)]
+        .into_iter()
+        .find_map(|(kind, key)| Some((kind, held.get(key)?)))?;
+    // (a LoRA says its model with its arguments, `anima(size=2b)`)
+    let stem = made_for.split('(').next().unwrap_or(made_for);
+    Some(Checked {
+        verdict: Verdict::Ready,
+        fits: vec![format!("{stem}.poem")],
+        ..blank(source, kind)
+    })
 }
 
 pub(crate) fn of_zt_file(
@@ -209,6 +324,9 @@ pub(crate) fn of_zt_file(
     platform: Platform,
     arch: Option<&runtime::arch::Arch>,
 ) -> Checked {
+    if let Some(checked) = imported(source, path) {
+        return checked;
+    }
     let checked = blank(source, Kind::Model);
     // A `.zt` is served by the architecture that binds its tensors.
     let Some(arch) = arch else {
@@ -327,8 +445,14 @@ fn of_folder(
     if dir.join("stanza.json").is_file() {
         return stanza(source, dir, platform);
     }
+    // A diffusion model's LoRA is written so too, and an import takes it.
+    let beside = beside_a_model(source, dir);
     if dir.join("adapter_config.json").is_file() {
-        return peft(source, dir);
+        return (beside.filter(|checked| checked.verdict == Verdict::Ready))
+            .unwrap_or_else(|| peft(source, dir));
+    }
+    if let Some(checked) = beside {
+        return checked;
     }
     if !dir.join("config.json").is_file() {
         let zts = checkpoint::file::read::discover_zt_files(dir);
@@ -354,6 +478,9 @@ fn blank(source: &str, kind: Kind) -> Checked {
         quant: None,
         base: None,
         adapter: None,
+        fits: Vec::new(),
+        channels: None,
+        look: None,
     }
 }
 
@@ -417,16 +544,19 @@ fn admitted(
     }
 }
 
+/// The model in the folder `dir`, or in the one file there.
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     let checked = blank(source_name, Kind::Model);
-    let config: serde_json::Value = match std::fs::read_to_string(dir.join("config.json"))
+    let config: Option<serde_json::Value> = std::fs::read_to_string(dir.join("config.json"))
         .ok()
         .and_then(|text| {
             serde_json::from_str(&checkpoint::file::snapshot::python_literals(&text)).ok()
-        }) {
-        Some(config) => config,
-        None => return unsupported(checked, "it states no `config.json`"),
-    };
+        });
+    // (a diffusers pipeline states what its folders hold, and one file nothing)
+    let states = dir.is_file() || checkpoint::file::diffusers::is_pipeline(dir);
+    if config.is_none() && !states {
+        return unsupported(checked, "it states no `config.json`");
+    }
     let opened = runtime::engine::load::open_source(dir, None)
         .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?)));
     // A model entry reads it as it is stored, or several alike: one is then
@@ -453,13 +583,16 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
             Err(none @ Unidentified::NoImporters) => {
                 return unsupported(checked, &none.to_string());
             }
+            Err(none @ Unidentified::None { .. }) if config.is_none() => {
+                return unsupported(checked, &none.to_string());
+            }
             Err(Unidentified::None { .. }) => {}
         }
     }
     if let Err(why) = opened {
         return unsupported(checked, &format!("{why:#}"));
     }
-    unsupported(checked, &no_deployment(&config))
+    unsupported(checked, &no_deployment(&config.unwrap_or_default()))
 }
 
 fn no_deployment(config: &serde_json::Value) -> String {
@@ -630,6 +763,218 @@ fn peft(source: &str, dir: &Path) -> Checked {
              as attachment points"
         ),
     )
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    /// A tensor of a file: its name and shape.
+    type Tensor<'a> = (&'a str, &'a [u64]);
+
+    /// A safetensors file at `dir` of `tensors`, every value of them zero, its
+    /// header stating `says`.
+    fn file(dir: &Path, name: &str, says: serde_json::Value, tensors: &[Tensor<'_>]) -> String {
+        use std::io::Write;
+        let (mut header, mut end) = (serde_json::Map::new(), 0);
+        header.insert("__metadata__".to_string(), says);
+        for (name, shape) in tensors {
+            let from = end;
+            end += 2 * shape.iter().product::<u64>();
+            let entry = serde_json::json!({
+                "dtype": "F16", "shape": shape, "data_offsets": [from, end],
+            });
+            header.insert((*name).to_string(), entry);
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let path = dir.join(name);
+        let mut out = std::fs::File::create(&path).unwrap();
+        out.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        out.write_all(&header).unwrap();
+        out.set_len(8 + header.len() as u64 + end).unwrap();
+        path.display().to_string()
+    }
+
+    /// What `check` says of a file of `tensors` whose header states `says`.
+    fn told(says: serde_json::Value, tensors: &[Tensor<'_>]) -> Checked {
+        let dir = tempfile::tempdir().unwrap();
+        let at = file(dir.path(), "a.safetensors", says, tensors);
+        check(&at, Platform::Metal, None).unwrap()
+    }
+
+    fn none() -> serde_json::Value {
+        serde_json::json!({})
+    }
+
+    /// Each kind of file is told by its weights, with the entries that take it.
+    #[test]
+    fn a_file_is_told_by_what_it_holds() {
+        let first: Tensor<'_> = ("decoder.conv_in.weight", &[512, 4, 3, 3]);
+        let vae = told(none(), &[first]);
+        assert_eq!((vae.kind, vae.verdict), (Kind::Vae, Verdict::Ready));
+        assert_eq!(vae.channels, Some(4));
+        assert_eq!(vae.fits, ["sd15.poem", "sdxl.poem"]);
+        let kept = told(
+            none(),
+            &[("first_stage_model.decoder.conv_in.weight", first.1)],
+        );
+        assert_eq!((kept.kind, kept.fits), (Kind::Vae, vae.fits));
+
+        let adapter = |rows: u64, embeds: u64| {
+            let look: [Tensor<'_>; 2] = [
+                ("image_proj.proj.weight", &[rows, embeds]),
+                ("ip_adapter.1.to_k_ip.weight", &[1, 1]),
+            ];
+            told(none(), &look)
+        };
+        for (rows, embeds, look, entry) in [
+            (8192, 1280, "bigg", "sdxl.poem"),
+            (8192, 1024, "vit_h", "sdxl.poem"),
+            (3072, 1024, "vit_h", "sd15.poem"),
+        ] {
+            let said = adapter(rows, embeds);
+            assert_eq!((said.kind, said.verdict), (Kind::Look, Verdict::Ready));
+            assert_eq!(
+                (said.look.as_deref(), &*said.fits),
+                (Some(look), &[entry.to_string()][..])
+            );
+        }
+
+        let encoder: Tensor<'_> = ("visual_projection.weight", &[1024, 1280]);
+        let said = told(none(), &[encoder]);
+        assert_eq!(
+            (said.kind, said.verdict),
+            (Kind::LookEncoder, Verdict::Ready)
+        );
+        assert_eq!(said.look.as_deref(), Some("vit_h"));
+
+        let q = "lora_unet_middle_block_1_transformer_blocks_0_attn2_to_k";
+        let (down, up) = (
+            format!("{q}.lora_down.weight"),
+            format!("{q}.lora_up.weight"),
+        );
+        let says = serde_json::json!({"ss_base_model_version": "sd_v1"});
+        let said = told(says, &[(&down, &[4, 768]), (&up, &[1280, 4])]);
+        assert_eq!(
+            (said.kind, said.verdict),
+            (Kind::Lora, Verdict::Ready),
+            "{:?}",
+            said.reason
+        );
+        assert_eq!(
+            (&*said.fits, said.base.as_deref()),
+            (&["sd15.poem".to_string()][..], Some("sd_v1"))
+        );
+        assert_eq!(said.adapter.unwrap().rank, Some(4));
+    }
+
+    /// One that no import takes still says what it is, and why not.
+    #[test]
+    fn a_file_no_import_takes_says_what_it_is() {
+        let q = "lora_unet_middle_block_1_transformer_blocks_0_attn2_to_k";
+        let (down, up) = (
+            format!("{q}.lora_down.weight"),
+            format!("{q}.lora_up.weight"),
+        );
+        let scale = format!("{q}.dora_scale");
+        let cases: &[(&[Tensor<'_>], Kind, &str)] = &[
+            (
+                &[(&down, &[4, 768]), (&up, &[1280, 4]), (&scale, &[1, 768])],
+                Kind::Lora,
+                "DoRA",
+            ),
+            (
+                &[
+                    ("lora_unet_nowhere.lora_down.weight", &[4, 8]),
+                    ("lora_unet_nowhere.lora_up.weight", &[8, 4]),
+                ],
+                Kind::Lora,
+                "layers it adds to",
+            ),
+            (
+                &[
+                    ("controlnet_cond_embedding.conv_in.weight", &[16, 3, 3, 3]),
+                    ("task_embedding", &[6, 320]),
+                ],
+                Kind::ControlNet,
+                "union",
+            ),
+            (
+                &[
+                    ("image_proj.latents", &[1, 16, 1280]),
+                    ("ip_adapter.1.to_k_ip.weight", &[1, 1]),
+                ],
+                Kind::Look,
+                "Plus or FaceID",
+            ),
+            (
+                &[
+                    ("image_proj.proj.weight", &[4096, 1024]),
+                    ("ip_adapter.1.to_k_ip.weight", &[1, 1]),
+                ],
+                Kind::Look,
+                "another model's prompts",
+            ),
+            (
+                &[("decoder.conv1.weight", &[384, 16, 3, 3, 3])],
+                Kind::Vae,
+                "16 channels",
+            ),
+            (&[("a.weight", &[2, 2])], Kind::Model, "no model entry"),
+            // (a model beside its VAE is no VAE)
+            (
+                &[
+                    ("decoder.conv_in.weight", &[512, 4, 3, 3]),
+                    ("blocks.0.weight", &[2, 2]),
+                    ("blocks.1.weight", &[2, 2]),
+                ],
+                Kind::Model,
+                "no model entry",
+            ),
+        ];
+        for (tensors, kind, why) in cases {
+            let said = told(none(), tensors);
+            assert_eq!(
+                (said.kind, said.verdict),
+                (*kind, Verdict::Unsupported),
+                "{tensors:?}"
+            );
+            assert!(
+                said.reason
+                    .as_deref()
+                    .is_some_and(|said| said.contains(why)),
+                "{said:?}"
+            );
+            assert!(said.fits.is_empty());
+        }
+        let said = told(none(), cases[0].0);
+        assert_eq!(said.adapter.unwrap().kind, "DoRA");
+    }
+
+    /// What an import of a LoRA wrote says so, a file of no weights is no
+    /// model, and one that is not there is an error.
+    #[test]
+    fn an_imported_lora_is_told_and_other_files_are_not_taken_for_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.zt");
+        let says = BTreeMap::from([(LORA_KEY.to_string(), "sdxl".to_string())]);
+        checkpoint::file::write::Writer::create(&out, &says)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let said = check(&out.display().to_string(), Platform::Metal, None).unwrap();
+        assert_eq!((said.kind, said.verdict), (Kind::Lora, Verdict::Ready));
+        assert_eq!(said.fits, ["sdxl.poem"]);
+
+        let text = dir.path().join("a.safetensors");
+        std::fs::write(&text, "no weights").unwrap();
+        let said = check(&text.display().to_string(), Platform::Metal, None).unwrap();
+        assert_eq!(
+            (said.kind, said.verdict),
+            (Kind::Model, Verdict::Unsupported)
+        );
+        assert!(check("/nowhere/a.safetensors", Platform::Metal, None).is_err());
+    }
 }
 
 #[cfg(test)]

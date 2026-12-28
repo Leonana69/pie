@@ -53,23 +53,26 @@ const ENDINGS: &[(&str, Plane)] = &[
 ];
 
 /// What a name holds where its file is of another kind than a LoRA that adds
-/// `up x down`, and that kind.
-const OTHER_KINDS: &[(&str, &str)] = &[
+/// `up x down`, that kind's name, and what it is.
+const OTHER_KINDS: &[(&str, &str, &str)] = &[
     (
         ".dora_scale",
+        "DoRA",
         "a DoRA, which rescales the weight it adds to",
     ),
     (
         ".lora_magnitude_vector",
+        "DoRA",
         "a DoRA, which rescales the weight it adds to",
     ),
-    (".hada_", "a LoHa, a product of two LoRAs"),
-    (".lokr_", "a LoKr, a Kronecker product"),
+    (".hada_", "LoHa", "a LoHa, a product of two LoRAs"),
+    (".lokr_", "LoKr", "a LoKr, a Kronecker product"),
     (
         ".lora_mid.",
+        "LoCon",
         "a LoCon in Tucker form, whose kernel is a third factor",
     ),
-    (".oft_", "an OFT, which rotates the weight"),
+    (".oft_", "OFT", "an OFT, which rotates the weight"),
 ];
 
 /// The layer the tensor `name` is of, and which plane of its LoRA.
@@ -77,8 +80,9 @@ fn plane_of(name: &str) -> Option<(&str, Plane)> {
     (ENDINGS.iter()).find_map(|&(ending, plane)| Some((name.strip_suffix(ending)?, plane)))
 }
 
-fn other_kind(name: &str) -> Option<&'static str> {
-    (OTHER_KINDS.iter()).find_map(|&(held, kind)| name.contains(held).then_some(kind))
+/// The other kind of LoRA the tensor `name` is of: its name, and what it is.
+fn other_kind(name: &str) -> Option<(&'static str, &'static str)> {
+    (OTHER_KINDS.iter()).find_map(|&(held, kind, what)| name.contains(held).then_some((kind, what)))
 }
 
 /// Whether what `metadata` describes is a LoRA by itself: it holds factors, and no weight
@@ -136,8 +140,8 @@ struct Layer<'a> {
 fn layers(source: &ztensor::Source) -> Result<BTreeMap<&str, Layer<'_>>> {
     let mut layers: BTreeMap<&str, Layer<'_>> = BTreeMap::new();
     for name in source.names() {
-        if let Some(kind) = other_kind(name) {
-            bail!("it is {kind} (`{name}`); pie merges plain LoRAs alone");
+        if let Some((_, what)) = other_kind(name) {
+            bail!("it is {what} (`{name}`); pie merges plain LoRAs alone");
         }
         let Some((layer, plane)) = plane_of(name) else {
             bail!(
@@ -300,6 +304,7 @@ impl Names {
 
 /// The program a LoRA is read for.
 struct Target {
+    entry: String,
     /// It with its arguments, as a config spells it (`sdxl`).
     spelling: String,
     names: Names,
@@ -311,47 +316,41 @@ impl Target {
         let stem = Path::new(entry).file_stem().and_then(|stem| stem.to_str());
         let spelling =
             poem_compiler::catalog::program_spelling(stem.unwrap_or(entry), program.args());
-        Ok(Names::of(program)?.map(|names| Target { spelling, names }))
+        Ok(Names::of(program)?.map(|names| Target {
+            entry: format!("{}.poem", stem.unwrap_or(entry)),
+            spelling,
+            names,
+        }))
     }
 }
 
-/// The program `spec` names, else the one installed that holds every layer
-/// of `layers`.
-fn target(
-    spec: Option<&SpecTarget>,
+/// Why `target` is not the program of the LoRA `source`: it holds `held` of its
+/// `of` layers, and none it names `missed`.
+fn unheld(
+    target: &Target,
+    source: &ztensor::Source,
+    (held, of): (usize, usize),
+    missed: &str,
+) -> anyhow::Error {
+    let made_for = match made_for(source) {
+        Some(base) => format!("its file says it was made for `{base}`"),
+        None => "it was made for another model".to_string(),
+    };
+    anyhow!(
+        "`{}` holds {held} of the {of} layers it adds to, and no `{missed}`: {made_for}",
+        target.spelling,
+    )
+}
+
+/// The programs installed that hold every layer of `layers`, and why the one
+/// that holds the most of them is not one, where none does. Of several, those
+/// that hold them at the sizes of the LoRA `source`, at `path`: SDXL and SD 1.5
+/// name some layers alike.
+fn holders(
+    path: &Path,
     source: &ztensor::Source,
     layers: &BTreeMap<&str, Layer<'_>>,
-) -> Result<Target> {
-    let read_for = || match &runtime::catalog::lora_entries()[..] {
-        [] => String::new(),
-        entries => format!(", only for: {}", entries.join(", ")),
-    };
-    let unheld = |target: &Target, held: usize, missed: &str| {
-        let made_for = match made_for(source) {
-            Some(base) => format!("its file says it was made for `{base}`"),
-            None => "it was made for another model".to_string(),
-        };
-        anyhow!(
-            "`{}` holds {held} of the {} layers it adds to, and no `{missed}`: {made_for}",
-            target.spelling,
-            layers.len()
-        )
-    };
-    if let Some(spec) = spec {
-        let program = (spec.arch.open_with_importer(spec.importer.as_deref()))
-            .map_err(|why| anyhow!("--arch {}", why.0))?;
-        let target = Target::of(&program)?.ok_or_else(|| {
-            anyhow!(
-                "it is a LoRA, and pie reads none for `{}`{}",
-                spec.arch.file,
-                read_for()
-            )
-        })?;
-        return match target.names.held(layers) {
-            (_, None) => Ok(target),
-            (held, Some(missed)) => Err(unheld(&target, held, missed)),
-        };
-    }
+) -> Result<(Vec<Target>, anyhow::Error)> {
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     let (mut whole, mut nearest) = (Vec::new(), None::<(usize, anyhow::Error)>);
     for entry in runtime::catalog::lora_entries() {
@@ -364,11 +363,52 @@ fn target(
             (_, None) => whole.push(target),
             (held, Some(missed)) => {
                 if nearest.as_ref().is_none_or(|(most, _)| held > *most) {
-                    nearest = Some((held, unheld(&target, held, missed)));
+                    let why = unheld(&target, source, (held, layers.len()), missed);
+                    nearest = Some((held, why));
                 }
             }
         }
     }
+    let mut why = nearest.map_or_else(
+        || anyhow!("it is a LoRA, and no model installed reads any"),
+        |(_, why)| why,
+    );
+    if whole.len() > 1 {
+        whole.retain(|target| {
+            let read = planes_for(target, layers, path, source);
+            read.map_err(|unread| why = unread).is_ok()
+        });
+    }
+    Ok((whole, why))
+}
+
+/// The program `spec` names, else the one installed that holds every layer
+/// of `layers`.
+fn target(
+    spec: Option<&SpecTarget>,
+    path: &Path,
+    source: &ztensor::Source,
+    layers: &BTreeMap<&str, Layer<'_>>,
+) -> Result<Target> {
+    if let Some(spec) = spec {
+        let program = (spec.arch.open_with_importer(spec.importer.as_deref()))
+            .map_err(|why| anyhow!("--arch {}", why.0))?;
+        let target = Target::of(&program)?.ok_or_else(|| {
+            let read_for = match &runtime::catalog::lora_entries()[..] {
+                [] => String::new(),
+                entries => format!(", only for: {}", entries.join(", ")),
+            };
+            anyhow!(
+                "it is a LoRA, and pie reads none for `{}`{read_for}",
+                spec.arch.file,
+            )
+        })?;
+        return match target.names.held(layers) {
+            (_, None) => Ok(target),
+            (held, Some(missed)) => Err(unheld(&target, source, (held, layers.len()), missed)),
+        };
+    }
+    let (mut whole, nearest) = holders(path, source, layers)?;
     if whole.len() > 1 {
         let named: Vec<&str> = whole.iter().map(|t| t.spelling.as_str()).collect();
         bail!(
@@ -376,10 +416,7 @@ fn target(
             named.join(" and ")
         );
     }
-    whole.pop().ok_or_else(|| match nearest {
-        Some((_, why)) => why,
-        None => anyhow!("it is a LoRA, and no model installed reads any"),
-    })
+    whole.pop().ok_or(nearest)
 }
 
 /// The text `source`'s file states under `key` in its header.
@@ -680,6 +717,72 @@ fn columns_of<'a>(
     Ok(rows.flat_map(|row| &row[run.clone()]).copied().collect())
 }
 
+/// The planes `target` reads of the LoRA `opened`, at `path`: its `layers`,
+/// each of which the target holds.
+fn planes_for<'a>(
+    target: &Target,
+    layers: &BTreeMap<&'a str, Layer<'a>>,
+    path: &Path,
+    opened: &'a ztensor::Source,
+) -> Result<Vec<Landed<'a>>> {
+    let stated = Stated::of(path, opened)?;
+    let mut planes = Vec::with_capacity(2 * layers.len());
+    let mut landed_by: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, layer) in layers {
+        let parts = &target.names.0[&spelled(name)];
+        for Part { weight, .. } in parts {
+            if let Some(other) = landed_by.insert(&weight.name, name) {
+                bail!(
+                    "its `{other}` and `{name}` are one layer, `{}`",
+                    weight.name
+                );
+            }
+        }
+        planes.extend(landed(opened, &stated, name, layer, parts)?);
+    }
+    Ok(planes)
+}
+
+/// What the LoRA `opened`, at `path`, is, read as an import reads it.
+pub fn told(path: &Path, opened: &ztensor::Source) -> Told {
+    let read = || -> Result<Vec<String>> {
+        let layers = layers(opened)?;
+        let (holders, nearest) = holders(path, opened, &layers)?;
+        if holders.is_empty() {
+            return Err(nearest);
+        }
+        // (several were read to tell them from others)
+        if let [only] = &holders[..] {
+            planes_for(only, &layers, path, opened)?;
+        }
+        Ok(holders.into_iter().map(|holder| holder.entry).collect())
+    };
+    let kind = opened.names().find_map(other_kind);
+    let ranks = opened.tensors().filter_map(|tensor| {
+        let (_, plane) = plane_of(tensor.name())?;
+        (plane == Plane::Down).then(|| tensor.shape().first().copied())?
+    });
+    Told {
+        kind: kind.map_or("LoRA", |(kind, _)| kind),
+        rank: ranks.max(),
+        made_for: made_for(opened).map(str::to_string),
+        fits: read(),
+    }
+}
+
+/// What a LoRA's file is.
+pub struct Told {
+    /// `LoRA`, or the name of the other kind it is.
+    pub kind: &'static str,
+    /// The largest rank its layers have.
+    pub rank: Option<u64>,
+    /// The model its file says it was trained on.
+    pub made_for: Option<String>,
+    /// The entries that hold every layer of it (`sdxl.poem`), or why an import
+    /// takes it for none.
+    pub fits: Result<Vec<String>>,
+}
+
 /// Imports the LoRA `opened`, of `source`, as `args` ask.
 pub fn import(
     args: &ImportOptions,
@@ -702,22 +805,8 @@ pub fn import(
     let started = std::time::Instant::now();
     let read = || -> Result<(String, usize, Vec<Landed<'_>>)> {
         let layers = layers(opened)?;
-        let target = target(spec, opened, &layers)?;
-        let stated = Stated::of(&source.path, opened)?;
-        let mut planes = Vec::with_capacity(2 * layers.len());
-        let mut landed_by: BTreeMap<&str, &str> = BTreeMap::new();
-        for (name, layer) in &layers {
-            let parts = &target.names.0[&spelled(name)];
-            for Part { weight, .. } in parts {
-                if let Some(other) = landed_by.insert(&weight.name, name) {
-                    bail!(
-                        "its `{other}` and `{name}` are one layer, `{}`",
-                        weight.name
-                    );
-                }
-            }
-            planes.extend(landed(opened, &stated, name, layer, parts)?);
-        }
+        let target = target(spec, &source.path, opened, &layers)?;
+        let planes = planes_for(&target, &layers, &source.path, opened)?;
         Ok((target.spelling, layers.len(), planes))
     };
     let (arch, count, mut planes) = read().with_context(|| at.clone())?;

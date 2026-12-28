@@ -99,6 +99,38 @@ fn family(width: u64) -> String {
     }
 }
 
+/// The family the ControlNet `metadata` describes was made for, by how wide a
+/// prompt it reads.
+fn made_for(metadata: &Metadata) -> Option<String> {
+    let width = (metadata.weights())
+        .filter(|raw| raw.name.ends_with(".attn2.to_k.weight"))
+        .find_map(|raw| raw.shape.get(1).copied())?;
+    Some(family(u64::try_from(width).unwrap_or(0)))
+}
+
+/// Refuses one pie draws under no model by, whatever it was made for.
+fn plain(metadata: &Metadata) -> Result<()> {
+    if let Some(what) = other_kind(metadata) {
+        bail!("it is {what}: pie draws under a ControlNet of one kind of picture");
+    }
+    if let Some(channels) = first(metadata).and_then(|raw| raw.shape.get(1))
+        && *channels != 3
+    {
+        bail!("it reads a picture of {channels} channels, and pie gives one of 3");
+    }
+    Ok(())
+}
+
+/// What the ControlNet `opened`, described by `metadata`, is: the family it
+/// was made for, and the entry an import takes it for, or why it takes it for
+/// none.
+pub fn told(opened: &ztensor::Source, metadata: &Metadata) -> (Option<String>, Result<String>) {
+    let fits = plain(metadata)
+        .and_then(|()| read(None, opened, metadata))
+        .map(|(stem, ..)| format!("{stem}.poem"));
+    (made_for(metadata), fits)
+}
+
 /// The program `source` is a ControlNet of, by its stem, and how it is read:
 /// the one `spec` names, else the one installed that reads all of it.
 fn read(
@@ -106,13 +138,7 @@ fn read(
     source: &ztensor::Source,
     metadata: &Metadata,
 ) -> Result<(String, String, ModelContract)> {
-    let theirs = (metadata.weights())
-        .filter(|raw| raw.name.ends_with(".attn2.to_k.weight"))
-        .find_map(|raw| raw.shape.get(1).copied());
-    let made_for = theirs.map_or_else(
-        || "another model".to_string(),
-        |width| family(u64::try_from(width).unwrap_or(0)),
-    );
+    let made_for = made_for(metadata).unwrap_or_else(|| "another model".to_string());
     let named = |program: &Program| {
         let stem = std::path::Path::new(program.entry()).file_stem();
         (stem.and_then(|stem| stem.to_str()))
@@ -177,14 +203,7 @@ pub fn import(
             bail!("{at}: it is a ControlNet, and an import of one takes no `{option}`");
         }
     }
-    if let Some(what) = other_kind(metadata) {
-        bail!("{at}: it is {what}: pie draws under a ControlNet of one kind of picture");
-    }
-    if let Some(channels) = first(metadata).and_then(|raw| raw.shape.get(1))
-        && *channels != 3
-    {
-        bail!("{at}: it reads a picture of {channels} channels, and pie gives one of 3");
-    }
+    plain(metadata).with_context(|| at.clone())?;
     let started = std::time::Instant::now();
     let (arch, slot, contract) = read(spec, opened, metadata).with_context(|| at.clone())?;
 

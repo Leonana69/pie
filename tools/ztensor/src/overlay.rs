@@ -144,7 +144,8 @@ impl Overlay {
             zt::parse_files(&[path.to_path_buf()])
                 .map_err(|err| anyhow!("cannot read {}: {err}", path.display()))
         };
-        let read_by = encoder_of(&read(&adapter.path)?, &adapter.path)?;
+        let read_by = encoder_of(&read(&adapter.path)?)
+            .map_err(|why| anyhow!("--look: {}: {why}", adapter.path.display()))?;
         is_encoder(&read(&encoder)?, read_by, &encoder)?;
         let files = [adapter.path.clone(), encoder];
         let mut metadata = zt::parse_files(&files)
@@ -321,6 +322,102 @@ const LOOK_ENCODERS: [LookEncoder; 2] = [
     },
 ];
 
+/// What an adapter of the plain kind makes its rows of a picture by.
+const PROJECTION: &str = "image_proj.proj.weight";
+
+fn is_adapter(held: &Metadata) -> bool {
+    (held.weights()).any(|raw| raw.name.starts_with("ip_adapter."))
+}
+
+fn embeds_as(held: &Metadata, encoder: &LookEncoder) -> bool {
+    shape_of(held, "visual_projection.weight") == Some(&[encoder.embeds, encoder.hidden])
+}
+
+/// A part of a model a file holds by itself, which an import lays beside one.
+pub enum Told {
+    /// A VAE of latents of so many channels, and the entries that take it.
+    Vae { channels: u64, fits: Vec<String> },
+    /// An IP-Adapter: the encoder it reads a picture by, as the argument
+    /// `look` names it, and the entry whose prompts are as wide as its rows.
+    Look(Result<(&'static str, String)>),
+    /// An image encoder adapters read a picture by, and the entries whose do.
+    LookEncoder {
+        name: &'static str,
+        fits: Vec<String>,
+    },
+}
+
+/// Which of those `held` describes; `None` where it is a model, or nothing
+/// that is laid beside one.
+pub fn told(held: &Metadata) -> Option<Told> {
+    if is_adapter(held) {
+        let read = || {
+            let encoder = encoder_of(held)?;
+            let rows = shape_of(held, PROJECTION).and_then(|shape| shape.first().copied());
+            let fits = (taking("look", encoder.argument).into_iter())
+                .find(|(_, meta)| {
+                    let look = &meta["look"];
+                    let made = |key: &str| look[key].as_i64();
+                    made("rows").zip(made("width")).map(|(n, width)| n * width) == rows
+                })
+                .ok_or_else(|| anyhow!("it is an IP-Adapter for another model's prompts"))?;
+            Ok((encoder.argument, fits.0))
+        };
+        return Some(Told::Look(read()));
+    }
+    // (CLIP whole embeds a text too, and is a model)
+    let text = (held.weights()).any(|raw| raw.name.starts_with("text_model."));
+    let encoder = (LOOK_ENCODERS.iter()).find(|encoder| !text && embeds_as(held, encoder));
+    if let Some(LookEncoder { argument, .. }) = encoder {
+        let fits = taking("look", argument).into_iter();
+        return Some(Told::LookEncoder {
+            name: argument,
+            fits: fits.map(|(entry, _)| entry).collect(),
+        });
+    }
+    let channels = latents_of(held)?;
+    let fits = (taking("vaes", "other").into_iter())
+        .filter(|(_, meta)| meta["latent"]["channels"].as_u64() == Some(channels));
+    Some(Told::Vae {
+        channels,
+        fits: fits.map(|(entry, _)| entry).collect(),
+    })
+}
+
+/// The channels of the latents the VAE `held` describes decodes, by its
+/// decoder's first convolution, as most name it or as Wan's and Qwen-Image's
+/// do. `None` where it is no VAE by itself: what is beside the most of it is
+/// a model.
+fn latents_of(held: &Metadata) -> Option<u64> {
+    [""].iter().chain(VAE_KEPT_AT).find_map(|at| {
+        let first = ["conv_in", "conv1"].iter().find_map(|layer| {
+            shape_of(held, &format!("{at}decoder.{layer}.weight"))
+                // (a picture's is a convolution of two axes, a clip's of three)
+                .filter(|shape| matches!(shape.len(), 4 | 5))
+        })?;
+        let its_own = |raw: &&RawTensor| {
+            let name = raw.name.strip_prefix(at);
+            name.is_some_and(|name| name.starts_with("decoder.") || name.starts_with("encoder."))
+        };
+        let own = held.weights().filter(its_own).count();
+        (2 * own >= held.weights().count()).then(|| u64::try_from(*first.get(1)?).ok())?
+    })
+}
+
+/// The entries that may be served with the argument `key` at `value`, and what
+/// each publishes so.
+fn taking(key: &str, value: &str) -> Vec<(String, serde_json::Value)> {
+    let served = |stem: String| {
+        let mut args = poem::Args::new();
+        args.set(key, poem::Arg::Str(value.into()));
+        let program = runtime::catalog::open_entry(&stem, &args, None).ok()?;
+        let meta = serde_json::from_str(&program.meta()).ok()?;
+        Some((format!("{stem}.poem"), meta))
+    };
+    let entries = runtime::catalog::entries();
+    entries.into_iter().filter_map(served).collect()
+}
+
 fn shape_of<'a>(held: &'a Metadata, name: &str) -> Option<&'a [i64]> {
     (held.weights())
         .find(|raw| raw.name == name)
@@ -331,15 +428,14 @@ fn shape_of<'a>(held: &'a Metadata, name: &str) -> Option<&'a [i64]> {
 /// IP-Adapter of the plain kind, one linear over the embedding of one of
 /// [`LOOK_ENCODERS`]: its other kinds hold the same keys and values, and read
 /// a picture another way.
-fn encoder_of(held: &Metadata, path: &Path) -> Result<&'static LookEncoder> {
-    let path = path.display();
-    if !(held.weights()).any(|raw| raw.name.starts_with("ip_adapter.")) {
-        bail!("--look: {path} holds no `ip_adapter.*` tensors, so it is no IP-Adapter");
+fn encoder_of(held: &Metadata) -> Result<&'static LookEncoder> {
+    if !is_adapter(held) {
+        bail!("it holds no `ip_adapter.*` tensors, so it is no IP-Adapter");
     }
-    let Some([_, width]) = shape_of(held, "image_proj.proj.weight") else {
+    let Some([_, width]) = shape_of(held, PROJECTION) else {
         bail!(
-            "--look: {path} is an IP-Adapter of another kind (Plus or FaceID): the plain one \
-             is served, whose `image_proj.proj` is one linear over a picture's embedding"
+            "it is an IP-Adapter of another kind (Plus or FaceID): the plain one is served, \
+             whose `image_proj.proj` is one linear over a picture's embedding"
         );
     };
     (LOOK_ENCODERS.iter())
@@ -350,15 +446,15 @@ fn encoder_of(held: &Metadata, path: &Path) -> Result<&'static LookEncoder> {
                 .collect::<Vec<_>>()
                 .join(" or ");
             anyhow!(
-                "--look: {path} reads a picture embedded {width} wide, and those served are \
-                 embedded by {served}"
+                "it reads a picture embedded {width} wide, and those served are embedded by \
+                 {served}"
             )
         })
 }
 
 /// Refuses an image encoder at `path` other than `encoder`.
 fn is_encoder(held: &Metadata, encoder: &LookEncoder, path: &Path) -> Result<()> {
-    if shape_of(held, "visual_projection.weight") == Some(&[encoder.embeds, encoder.hidden]) {
+    if embeds_as(held, encoder) {
         return Ok(());
     }
     bail!(
