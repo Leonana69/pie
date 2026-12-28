@@ -372,26 +372,32 @@ pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiErro
 
 /// The refusal of a picture to start from of `width` x `height`, where this
 /// deployment's encode reads it neither whole nor a tile a fire.
-pub fn start_refusal((width, height): (u32, u32)) -> std::result::Result<Option<ApiError>, Failed> {
+pub fn start_refusal(size: (u32, u32)) -> std::result::Result<Option<ApiError>, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let sc = space.spatial_compression.max(1);
     let (one_fire, tiling) = encode_seat(&lane("vae.encode", "latents")?, sc)?;
+    Ok(unstarted(size, one_fire, tiling, sc))
+}
+
+/// [`start_refusal`], of an encode seating `one_fire` pixels a fire, a tile
+/// (`tiling`, `sc` pixels a latent) at a time where the model's meta tiles it.
+fn unstarted(
+    (width, height): (u32, u32),
+    one_fire: Option<u32>,
+    tiling: Option<tile::Tiling>,
+    sc: u32,
+) -> Option<ApiError> {
     let pixels = width * height;
     let why = match tiling {
         Some(_) => unseated(one_fire, tiling, sc, pixels),
         None => (one_fire.filter(|&most| pixels > most))
             .map(|most| format!("it seats {most} pixels an encode, and this is {pixels}")),
-    };
-    Ok(why.map(|why| {
-        video::invalid(
-            format!(
-                "this deployment starts from no picture drawn at {width}x{height} ({why}): ask \
-                 for a smaller `size`"
-            ),
-            "size",
-        )
-        .stating("code", "start_too_large")
-    }))
+    }?;
+    let message = format!(
+        "this deployment starts from no picture drawn at {width}x{height} ({why}): ask \
+         for a smaller `size`"
+    );
+    Some(video::invalid(message, "size").stating("code", "start_too_large"))
 }
 
 /// Lane 0 of `pass` encoding, by the VAE `vae` names where it names one.
@@ -549,6 +555,23 @@ async fn encode_tiled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_too_large_to_start_from_is_refused_by_its_code() {
+        let megapixel = Some(1024 * 1024);
+        assert!(unstarted((1024, 1024), megapixel, None, 8).is_none());
+        assert!(unstarted((2048, 1536), None, None, 8).is_none());
+        let refused = unstarted((2048, 1536), megapixel, None, 8).expect("past the seat");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        assert_eq!(refused.body["error"]["code"], "start_too_large");
+        let said = refused.message();
+        assert!(said.contains("no picture drawn at 2048x1536"), "{said}");
+        // Read a tile a fire: any size, where a fire seats a tile.
+        let tiling = Some(tile::Tiling::strided(16, 12, 64, 16));
+        assert!(unstarted((2048, 1536), megapixel, tiling, 8).is_none());
+        let refused = unstarted((2048, 1536), Some(64), tiling, 8).expect("less than a tile");
+        assert_eq!(refused.body["error"]["code"], "start_too_large");
+    }
 
     #[test]
     fn a_picture_to_edit_is_refused_in_the_words_its_model_states() {
