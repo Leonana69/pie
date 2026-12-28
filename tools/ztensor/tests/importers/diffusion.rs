@@ -752,19 +752,22 @@ fn sdxl_refuses_a_named_vae_of_another_scale() {
 /// after the up blocks'.
 #[test]
 fn sdxl_with_a_look() {
-    let params = params_of("sdxl.poem", &["look=bigg"]);
-    let of_the_look: Params = (params.iter())
-        .filter(|(path, _)| path.starts_with("look.") || path.contains(".look_"))
-        .map(|(path, held)| (path.clone(), held.clone()))
-        .collect();
-    let look = release(&of_the_look, |_, path, at| {
-        let (name, at) = look_stored(path, at);
-        vec![(format!("look.{name}"), at)]
-    });
-    let numbered = |n: u32| format!("look.ip_adapter.{n}.to_k_ip.weight");
+    let blocks = [
+        ("unet.down_attn.1.0", 2),
+        ("unet.down_attn.1.1", 2),
+        ("unet.down_attn.2.0", 10),
+        ("unet.down_attn.2.1", 10),
+        ("unet.up_attn.0.0", 10),
+        ("unet.up_attn.0.1", 10),
+        ("unet.up_attn.0.2", 10),
+        ("unet.up_attn.1.0", 2),
+        ("unet.up_attn.1.1", 2),
+        ("unet.up_attn.1.2", 2),
+        ("unet.mid_attn", 10),
+    ];
+    let look = look_spelled("sdxl.poem", "look=bigg", &blocks);
     for (n, width) in [(1, 640), (9, 1280), (49, 1280), (119, 640), (139, 1280)] {
-        let held = look.0.iter().find(|(name, ..)| *name == numbered(n));
-        assert_eq!(held.expect("an attention's keys").1, [width, 2048], "{n}");
+        assert_eq!(keys_of(&look, n), [width, 2048], "{n}");
     }
     for single_file in [true, false] {
         let mut held = sdxl_spelled(&params_of("sdxl.poem", &[]), single_file);
@@ -773,25 +776,76 @@ fn sdxl_with_a_look() {
     }
 }
 
+/// The same of SD 1.5, whose adapters read a picture by the smaller encoder or by SDXL's.
+#[test]
+fn sd15_with_a_look() {
+    let blocks = [
+        ("unet.down_attn.0.0", 1),
+        ("unet.down_attn.0.1", 1),
+        ("unet.down_attn.1.0", 1),
+        ("unet.down_attn.1.1", 1),
+        ("unet.down_attn.2.0", 1),
+        ("unet.down_attn.2.1", 1),
+        ("unet.up_attn.1.0", 1),
+        ("unet.up_attn.1.1", 1),
+        ("unet.up_attn.1.2", 1),
+        ("unet.up_attn.2.0", 1),
+        ("unet.up_attn.2.1", 1),
+        ("unet.up_attn.2.2", 1),
+        ("unet.up_attn.3.0", 1),
+        ("unet.up_attn.3.1", 1),
+        ("unet.up_attn.3.2", 1),
+        ("unet.mid_attn", 1),
+    ];
+    for encoder in ["look=vit_h", "look=bigg"] {
+        let look = look_spelled("sd15.poem", encoder, &blocks);
+        // (as h94/IP-Adapter's `ip-adapter_sd15` holds them)
+        for (n, width) in [
+            (1, 320),
+            (5, 640),
+            (13, 1280),
+            (19, 640),
+            (29, 320),
+            (31, 1280),
+        ] {
+            assert_eq!(keys_of(&look, n), [width, 768], "{n}");
+        }
+        for single_file in [true, false] {
+            let mut held = sd15_as(&params_of("sd15.poem", &[]), single_file, "text_model.");
+            (held.0).extend(look.0.iter().cloned());
+            reads_whole("sd15.poem", &[encoder], &held.written());
+        }
+    }
+}
+
+/// What the program `entry` of the look `argument` holds of it, as it is stored under `look.`:
+/// `blocks` its attention blocks and how many layers each has, in the order diffusers lists them.
+fn look_spelled(entry: &str, argument: &str, blocks: &[(&str, u32)]) -> Tensors {
+    let of_the_look: Params = (params_of(entry, &[argument]).iter())
+        .filter(|(path, _)| path.starts_with("look.") || path.contains(".look_"))
+        .map(|(path, held)| (path.clone(), held.clone()))
+        .collect();
+    release(&of_the_look, |_, path, at| {
+        let (name, at) = look_stored(path, at, blocks);
+        vec![(format!("look.{name}"), at)]
+    })
+}
+
+/// The shape of the keys a look holds for the attention numbered `n`.
+fn keys_of(look: &Tensors, n: u32) -> &[u64] {
+    let numbered = format!("look.ip_adapter.{n}.to_k_ip.weight");
+    let held = look.0.iter().find(|(name, ..)| *name == numbered);
+    &held.expect("an attention's keys").1
+}
+
 /// Where the weight at `path` of a look is stored, and at which shape.
-fn look_stored(path: &str, at: &[u64]) -> (String, Vec<u64>) {
+fn look_stored(path: &str, at: &[u64], blocks: &[(&str, u32)]) -> (String, Vec<u64>) {
     let path = path.strip_suffix(".w").unwrap_or(path);
     if let Some((block, leaf)) = path.split_once(".blocks.") {
-        // (the cross-attentions before a block's first, as diffusers lists them)
-        let before = match block {
-            "unet.down_attn.1.0" => 0,
-            "unet.down_attn.1.1" => 2,
-            "unet.down_attn.2.0" => 4,
-            "unet.down_attn.2.1" => 14,
-            "unet.up_attn.0.0" => 24,
-            "unet.up_attn.0.1" => 34,
-            "unet.up_attn.0.2" => 44,
-            "unet.up_attn.1.0" => 54,
-            "unet.up_attn.1.1" => 56,
-            "unet.up_attn.1.2" => 58,
-            "unet.mid_attn" => 60,
-            other => panic!("no attention at `{other}`"),
-        };
+        // (the cross-attentions before a block's first)
+        let before = blocks.iter().position(|(held, _)| *held == block);
+        let before = before.unwrap_or_else(|| panic!("no attention at `{block}`"));
+        let before: u32 = blocks[..before].iter().map(|(_, layers)| layers).sum();
         let (layer, leaf) = leaf.split_once('.').expect("a block's weight");
         let n = 2 * (before + layer.parse::<u32>().expect("a layer")) + 1;
         let leaf = match leaf {

@@ -59,7 +59,7 @@ async fn serve(
   picture's own pixels), and drawn in the look of the pictures its `look` names
   (`[{"image_url": ..., "strength": 0.6, "reads": "all"}]`, or `"style"` for
   little of what they show) where the model is served with an IP-Adapter
-  (`ztensor import --look`, `-a look=bigg`),
+  (`ztensor import --look`, `-a look=bigg` or `look=vit_h`, its image encoder),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip

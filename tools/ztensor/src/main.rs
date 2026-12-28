@@ -101,7 +101,7 @@ pub struct ImportArgs {
 
     /// An IP-Adapter imported beside the release, by which a picture is drawn
     /// in the look of others (`"look"` of a request; serve it with
-    /// `-a look=bigg`). Its file, made for this model's family, as its makers'
+    /// `-a look=bigg`, or `vit_h`, the encoder it reads by). Its file, made for this model's family, as its makers'
     /// code or ComfyUI reads it.
     #[arg(long, value_name = "PATH", requires = "look_encoder")]
     pub look: Option<String>,

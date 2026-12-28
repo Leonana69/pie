@@ -25,6 +25,21 @@ LOOKS = {
         eps = 1e-5,
         rows = 4,
     ),
+    # OpenCLIP's ViT-H/14, read the same way (the plain IP-Adapter for SD 1.5:
+    # h94/IP-Adapter `models/ip-adapter_sd15`, its encoder's dimensions
+    # `models/image_encoder/config.json`'s).
+    "vit_h": struct(
+        v_hidden = 1280,
+        v_inter = 5120,
+        v_heads = 16,
+        v_head_dim = 80,
+        v_layers = 32,
+        patch = 14,
+        grid_side = 16,
+        proj_dim = 1024,
+        eps = 1e-5,
+        rows = 4,
+    ),
 }
 
 # The most pictures one drawing reads the look of.

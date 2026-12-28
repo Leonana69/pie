@@ -17,7 +17,7 @@ use checkpoint::types::{CheckpointFormat, DType, Encoding, TensorDecl, TensorId}
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
-use crate::overlay::{LOOK_ENCODER, Overlay, VaeArg};
+use crate::overlay::{Overlay, VaeArg};
 
 pub(crate) fn pie_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -307,7 +307,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         )));
     }
     let mut opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
-    for overlay in head.iter().chain(&vaes).chain(&look) {
+    let look_parts = look.as_ref().map(|(overlay, _)| overlay);
+    for overlay in head.iter().chain(&vaes).chain(look_parts) {
         opened = overlay.over(opened, &mut metadata)?;
     }
     let metadata = metadata;
@@ -318,8 +319,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     if !named_vaes.is_empty() {
         beside.push(("--vae NAME=PATH", "vaes", named_vaes.join("+")));
     }
-    if look.is_some() {
-        beside.push(("--look", "look", LOOK_ENCODER.to_string()));
+    if let Some((_, encoder)) = &look {
+        beside.push(("--look", "look", (*encoder).to_string()));
     }
     let as_stored = match (as_stored, beside.is_empty()) {
         (spec, true) => spec,

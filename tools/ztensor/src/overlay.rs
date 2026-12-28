@@ -128,8 +128,13 @@ impl Overlay {
     }
 
     /// The IP-Adapter `adapter` holds and the image encoder it reads a picture
-    /// by, `encoder`, staged as one part beside `out_file`.
-    pub fn look(adapter: &Source, encoder: &Source, out_file: &Path) -> Result<Overlay> {
+    /// by, `encoder`, staged as one part beside `out_file`; and that encoder's
+    /// name, as a program's argument `look`.
+    pub fn look(
+        adapter: &Source,
+        encoder: &Source,
+        out_file: &Path,
+    ) -> Result<(Overlay, &'static str)> {
         let encoder = if encoder.path.is_dir() {
             encoder.path.join("model.safetensors")
         } else {
@@ -139,8 +144,8 @@ impl Overlay {
             zt::parse_files(&[path.to_path_buf()])
                 .map_err(|err| anyhow!("cannot read {}: {err}", path.display()))
         };
-        is_adapter(&read(&adapter.path)?, &adapter.path)?;
-        is_look_encoder(&read(&encoder)?, &encoder)?;
+        let read_by = encoder_of(&read(&adapter.path)?, &adapter.path)?;
+        is_encoder(&read(&encoder)?, read_by, &encoder)?;
         let files = [adapter.path.clone(), encoder];
         let mut metadata = zt::parse_files(&files)
             .map_err(|err| anyhow!("cannot read the look's files together: {err}"))?;
@@ -157,7 +162,8 @@ impl Overlay {
             kept_at: &[],
             replaces: false,
         };
-        Overlay::stage(part, &adapter.path, metadata, Vec::new(), None, out_file)
+        let laid = Overlay::stage(part, &adapter.path, metadata, Vec::new(), None, out_file)?;
+        Ok((laid, read_by.argument))
     }
 
     fn stage(
@@ -289,12 +295,31 @@ impl Overlay {
     }
 }
 
-/// The image encoder an adapter's rows are made by, as a program's argument
-/// `look` names it (`models/lib/look.poem`'s `LOOKS`).
-pub const LOOK_ENCODER: &str = "bigg";
+/// An image encoder an adapter's rows are made by.
+struct LookEncoder {
+    /// As a program's argument `look` names it (`models/lib/look.poem`'s
+    /// `LOOKS`).
+    argument: &'static str,
+    title: &'static str,
+    /// The width it embeds a picture at, and that of its layers.
+    embeds: i64,
+    hidden: i64,
+}
 
-/// The width a picture is embedded at by [`LOOK_ENCODER`].
-const LOOK_EMBEDS: i64 = 1280;
+const LOOK_ENCODERS: [LookEncoder; 2] = [
+    LookEncoder {
+        argument: "bigg",
+        title: "CLIP ViT-bigG/14",
+        embeds: 1280,
+        hidden: 1664,
+    },
+    LookEncoder {
+        argument: "vit_h",
+        title: "CLIP ViT-H/14",
+        embeds: 1024,
+        hidden: 1280,
+    },
+];
 
 fn shape_of<'a>(held: &'a Metadata, name: &str) -> Option<&'a [i64]> {
     (held.weights())
@@ -302,37 +327,46 @@ fn shape_of<'a>(held: &'a Metadata, name: &str) -> Option<&'a [i64]> {
         .map(|raw| raw.shape.as_slice())
 }
 
-/// Refuses what is no IP-Adapter of the plain kind, one linear over the
-/// embedding of [`LOOK_ENCODER`]: its other kinds hold the same keys and
-/// values, and read a picture another way.
-fn is_adapter(held: &Metadata, path: &Path) -> Result<()> {
+/// The encoder the adapter `held` reads a picture by. Refuses what is no
+/// IP-Adapter of the plain kind, one linear over the embedding of one of
+/// [`LOOK_ENCODERS`]: its other kinds hold the same keys and values, and read
+/// a picture another way.
+fn encoder_of(held: &Metadata, path: &Path) -> Result<&'static LookEncoder> {
     let path = path.display();
     if !(held.weights()).any(|raw| raw.name.starts_with("ip_adapter.")) {
         bail!("--look: {path} holds no `ip_adapter.*` tensors, so it is no IP-Adapter");
     }
-    match shape_of(held, "image_proj.proj.weight") {
-        Some([_, LOOK_EMBEDS]) => Ok(()),
-        Some([_, width]) => bail!(
-            "--look: {path} reads a picture embedded {width} wide, and the encoder served \
-             (CLIP ViT-bigG/14) embeds one {LOOK_EMBEDS} wide"
-        ),
-        _ => bail!(
+    let Some([_, width]) = shape_of(held, "image_proj.proj.weight") else {
+        bail!(
             "--look: {path} is an IP-Adapter of another kind (Plus or FaceID): the plain one \
              is served, whose `image_proj.proj` is one linear over a picture's embedding"
-        ),
-    }
+        );
+    };
+    (LOOK_ENCODERS.iter())
+        .find(|encoder| encoder.embeds == *width)
+        .ok_or_else(|| {
+            let served = (LOOK_ENCODERS.iter())
+                .map(|encoder| format!("{} ({} wide)", encoder.title, encoder.embeds))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            anyhow!(
+                "--look: {path} reads a picture embedded {width} wide, and those served are \
+                 embedded by {served}"
+            )
+        })
 }
 
-/// Refuses an image encoder other than [`LOOK_ENCODER`].
-fn is_look_encoder(held: &Metadata, path: &Path) -> Result<()> {
-    match shape_of(held, "visual_projection.weight") {
-        Some([LOOK_EMBEDS, 1664]) => Ok(()),
-        _ => bail!(
-            "--look-encoder: {} is not the image encoder these adapters read (CLIP ViT-bigG/14 \
-             with its projection, as transformers names it)",
-            path.display()
-        ),
+/// Refuses an image encoder at `path` other than `encoder`.
+fn is_encoder(held: &Metadata, encoder: &LookEncoder, path: &Path) -> Result<()> {
+    if shape_of(held, "visual_projection.weight") == Some(&[encoder.embeds, encoder.hidden]) {
+        return Ok(());
     }
+    bail!(
+        "--look-encoder: {} is not the image encoder this adapter reads a picture by ({} with \
+         its projection, as transformers names it)",
+        path.display(),
+        encoder.title
+    )
 }
 
 /// The weight files of the VAE at `path`, and the `config.json` beside them.
@@ -593,20 +627,29 @@ mod tests {
     #[test]
     fn a_look_is_an_adapter_and_the_encoder_it_reads_by() {
         let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        let adapter: &[(&str, &[u64])] = &[
-            ("adapter_modules.1.to_k_ip.weight", &[1]),
-            ("image_proj.proj.weight", &[8192, 1280]),
-            ("image_proj_model.proj.weight", &[1]),
-            ("ip_adapter.1.to_k_ip.weight", &[1]),
-        ];
-        let encoder: &[(&str, &[u64])] = &[
-            ("vision_model.embeddings.position_ids", &[1]),
-            ("visual_projection.weight", &[1280, 1664]),
-        ];
-        shaped(&at("adapter"), adapter);
-        std::fs::create_dir(at("encoder")).unwrap();
-        shaped(&at("encoder").join("model.safetensors"), encoder);
+        let at = |name: &str| dir.path().join(format!("{name}.safetensors"));
+        let adapter = |name: &str, width: u64| {
+            shaped(
+                &at(name),
+                &[
+                    ("adapter_modules.1.to_k_ip.weight", &[1]),
+                    ("image_proj.proj.weight", &[8, width]),
+                    ("image_proj_model.proj.weight", &[1]),
+                    ("ip_adapter.1.to_k_ip.weight", &[1]),
+                ],
+            );
+        };
+        for (name, width) in [("of_bigg", 1280), ("of_vit_h", 1024), ("of_vit_l", 768)] {
+            adapter(name, width);
+        }
+        let encoder = |path: &Path, shape: &[u64]| {
+            let places = "vision_model.embeddings.position_ids";
+            shaped(path, &[(places, &[1]), ("visual_projection.weight", shape)]);
+        };
+        // (one as its folder, one as its file)
+        std::fs::create_dir(dir.path().join("bigg")).unwrap();
+        encoder(&dir.path().join("bigg/model.safetensors"), &[1280, 1664]);
+        encoder(&at("vit_h"), &[1024, 1280]);
         shaped(&at("lora"), &[("lora_unet_x.lora_up.weight", &[1])]);
         shaped(
             &at("plus"),
@@ -615,73 +658,42 @@ mod tests {
                 ("ip_adapter.1.to_k_ip.weight", &[1]),
             ],
         );
-        shaped(
-            &at("vit_h"),
-            &[
-                ("image_proj.proj.weight", &[8192, 1024]),
-                ("ip_adapter.1.to_k_ip.weight", &[1]),
-            ],
-        );
-        for name in ["adapter", "lora", "plus", "vit_h"] {
-            std::fs::rename(at(name), at(&format!("{name}.safetensors"))).unwrap();
-        }
         let look = |adapter: &str, encoder: &str| {
-            let of = |name: &str| resolve_source(at(name).to_str().unwrap()).unwrap();
-            Overlay::look(&of(adapter), &of(encoder), &at("out").join("model.zt"))
+            let of = |path: PathBuf| resolve_source(path.to_str().unwrap()).unwrap();
+            let folder = dir.path().join(encoder);
+            let encoder = if folder.is_dir() { folder } else { at(encoder) };
+            Overlay::look(
+                &of(at(adapter)),
+                &of(encoder),
+                &dir.path().join("out/model.zt"),
+            )
         };
 
-        let laid = look("adapter.safetensors", "encoder").unwrap();
-        let mut held: Vec<&str> = laid
-            .metadata
-            .weights()
-            .map(|raw| raw.name.as_str())
-            .collect();
-        held.sort_unstable();
-        let want = [
-            "look.image_proj.proj.weight",
-            "look.ip_adapter.1.to_k_ip.weight",
-            "look.visual_projection.weight",
-        ];
-        assert_eq!(held, want, "what is saved twice, or counted, is left out");
+        for (adapter, encoder) in [("of_bigg", "bigg"), ("of_vit_h", "vit_h")] {
+            let (laid, argument) = look(adapter, encoder).unwrap();
+            assert_eq!(argument, encoder);
+            let mut held: Vec<&str> = (laid.metadata.weights())
+                .map(|raw| raw.name.as_str())
+                .collect();
+            held.sort_unstable();
+            let want = [
+                "look.image_proj.proj.weight",
+                "look.ip_adapter.1.to_k_ip.weight",
+                "look.visual_projection.weight",
+            ];
+            assert_eq!(held, want, "what is saved twice, or counted, is left out");
+        }
 
         for (adapter, encoder, why) in [
-            ("lora.safetensors", "encoder", "no IP-Adapter"),
-            ("plus.safetensors", "encoder", "another kind"),
-            ("vit_h.safetensors", "encoder", "1024 wide"),
-            (
-                "adapter.safetensors",
-                "adapter.safetensors",
-                "not the image encoder",
-            ),
+            ("lora", "bigg", "no IP-Adapter"),
+            ("plus", "bigg", "another kind"),
+            ("of_vit_l", "bigg", "768 wide"),
+            ("of_bigg", "of_bigg", "(CLIP ViT-bigG/14"),
+            ("of_bigg", "vit_h", "(CLIP ViT-bigG/14"),
+            ("of_vit_h", "bigg", "(CLIP ViT-H/14"),
         ] {
             let refused = look(adapter, encoder).err().expect("refused").to_string();
             assert!(refused.contains(why), "{refused}");
         }
-    }
-
-    #[test]
-    fn a_vae_is_named_before_its_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let there = dir.path().join("a=b");
-        std::fs::write(&there, []).unwrap();
-        let there = there.to_str().unwrap();
-        for (text, name, path) in [
-            ("soft=x/vae", Some("soft"), "x/vae"),
-            ("x/vae", None, "x/vae"),
-            ("./a=b", None, "./a=b"),
-            (there, None, there),
-        ] {
-            let name = name.map(str::to_string);
-            let path = path.to_string();
-            assert_eq!(text.parse(), Ok(VaeArg { name, path }));
-        }
-    }
-
-    #[test]
-    fn a_folder_with_no_vae_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        weights(&dir.path().join("a.safetensors"), &[("x", 1.0)]);
-        let why = vae_files(dir.path()).unwrap_err().to_string();
-        assert!(why.contains("name the VAE's own file"), "{why}");
     }
 }

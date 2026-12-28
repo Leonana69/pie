@@ -10,12 +10,17 @@
 # and text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; its convolutions and the VAE state their own dtypes.
 # Read from a diffusers pipeline, a bare UNet or a single-file checkpoint.
+# Of a `look` (`-a look=vit_h`, `ztensor import --look`) it holds an IP-Adapter
+# beside its UNet, and the image encoder that names: its reading `look` makes
+# rows of a picture, and a `denoise` lane of the stream `look` binds them
+# beside the prompt.
 
+load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
-load("./lib/unet.poem", "unet", "unet_grid")
+load("./lib/unet.poem", "look_blocks", "unet", "unet_grid")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sd15(c, kv = None):
@@ -50,9 +55,11 @@ def sd15(c, kv = None):
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     sampling = dict({"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}, **epsilon_solvers(betas))
     at_default = default_voxels(sampling, 8)
+    seen = look_of(c.look)
     autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default)
     s = struct(
-        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default),
+        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default, look = seen.rows * MOST_LOOKS if seen else None),
+        look = look_encoder(seen, c.context_dim) if seen else None,
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
         vae = autoencoder(),
         vaes = named_vaes(c.vaes, autoencoder),
@@ -63,18 +70,27 @@ def sd15(c, kv = None):
         # Capture-unit ordering: Tokens (`schedule`, `text`, then the UNet's
         # context K/V projection and its lanes' embeddings) run contiguously
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
-        switch("stream", ["context", "latents"])
+        looks = ["look"] if seen else []
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks)
+        switch("stream", ["context", "latents"] + looks)
         reading = lambda name: inputs.on(fact.switch("reading", name))
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
         s.unet(reading("denoise"))
+        if seen:
+            s.look(reading("look"))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
+    # (all but the blocks that carry a picture's layout, the deepest down
+    # stage's that attend and the middle's, as InstantStyle's
+    # `infer_style_sd15.py` names them: no one block carries SD 1.5's style as
+    # SDXL's does)
+    styled = [block for block in look_blocks(c) if not block.startswith(("down_blocks.2.", "mid_block."))]
+    looked = {"look": look_meta(seen, c.context_dim, look_blocks(c), styled)} if seen else {}
     return program(
         s,
         forward,
-        meta = published(c, {
+        meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
             # is its makers' word, and a deployment serves past it what it
@@ -97,7 +113,7 @@ def sd15(c, kv = None):
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
             ],
-        }),
+        }, **looked)),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -138,6 +154,9 @@ SIZES = {
         vae_scale = 0.18215,
         # The VAEs held beside its own, by name (`-a vaes=soft+sharp`).
         vaes = "",
+        # The image encoder of the IP-Adapter it holds (`lib/look.poem`'s
+        # `LOOKS`), where it holds one.
+        look = "",
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

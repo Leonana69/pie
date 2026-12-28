@@ -916,32 +916,43 @@ fn a_program_of_named_vaes_chooses_one_by_a_switch() {
     }
 }
 
-/// An SDXL of a look reads a picture into rows of the width its text has, and its denoiser reads
+/// A model of a look reads a picture into rows of the width its text has, and its denoiser reads
 /// them beside the prompt, each at a strength an attention block. One without declares none of it.
 #[test]
 fn a_program_of_a_look_reads_a_picture_beside_its_prompt() {
-    let (alone, beside) = ("sdxl(size=base_1p0)", "sdxl(size=base_1p0, look=bigg)");
+    // SDXL: down 2 and 2, the middle, up 3 and 3; the style is the first up stage's second.
+    let style = [0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.];
+    reads_a_look("sdxl(size=base_1p0", "bigg", 2048, &style, 70);
+    // SD 1.5: down 2, 2 and 2, the middle, up 3, 3 and 3; the style is all but the deepest
+    // down and the middle, which carry the layout.
+    let style = [
+        1., 1., 1., 1., 0., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1.,
+    ];
+    reads_a_look("sd15(size=base", "vit_h", 768, &style, 16);
+}
+
+fn reads_a_look(size: &str, encoder: &str, width: u32, style: &[f64], attentions: usize) {
+    let (alone, beside) = (format!("{size})"), format!("{size}, look={encoder})"));
     let traced = |entry: &str| {
         (opened(entry).trace(entry, Platform::Cuda, &Knobs::default()))
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
     };
-    let (plain, looked) = (traced(alone).facts, traced(beside).facts);
+    let (plain, looked) = (traced(&alone).facts, traced(&beside).facts);
     for (switch, case) in [("reading", "look"), ("stream", "look")] {
         assert!(plain.check(switch, case).is_err(), "{alone}: {switch}");
         (looked.check(switch, case)).unwrap_or_else(|e| panic!("{beside}: {e}"));
     }
 
-    let look = &meta(&opened(beside))["look"];
-    assert_eq!(meta(&opened(alone)).get("look"), None);
-    assert_eq!((&look["rows"], &look["width"]), (&4.into(), &2048.into()));
+    let look = &meta(&opened(&beside))["look"];
+    assert_eq!(meta(&opened(&alone)).get("look"), None);
+    assert_eq!((&look["rows"], &look["width"]), (&4.into(), &width.into()));
     let of = |name: &str| -> Vec<f64> {
         (look["reads"][name].as_array().expect("strengths").iter())
             .map(|s| s.as_f64().expect("a strength"))
             .collect()
     };
-    // Down 2 and 2, the middle, up 3 and 3; the style is the first up stage's second.
-    assert_eq!(of("all"), [1.0; 11]);
-    assert_eq!(of("style"), [0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.]);
+    assert_eq!(of("all"), vec![1.0; style.len()]);
+    assert_eq!(of("style"), style);
 
     let names = |entry: &str| -> BTreeSet<String> {
         (opened(entry)
@@ -951,14 +962,11 @@ fn a_program_of_a_look_reads_a_picture_beside_its_prompt() {
         .map(|w| w.name.clone())
         .collect()
     };
-    let (plain, looked) = (names(alone), names(beside));
+    let (plain, looked) = (names(&alone), names(&beside));
     assert!(plain.is_subset(&looked));
     let keys = (looked.difference(&plain)).filter(|name| name.contains("look_k"));
-    assert_eq!(
-        keys.count(),
-        70,
-        "a key projection for each cross-attention"
-    );
+    let why = "a key projection for each cross-attention";
+    assert_eq!(keys.count(), attentions, "{why}");
 }
 
 /// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
