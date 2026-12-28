@@ -561,6 +561,23 @@ fn a_restorer_steps_from_timesteps_its_denoiser_was_baked_at() {
     }
 }
 
+/// The drivers' table routes to the latent driver what it serves, and nothing else: every
+/// program of these lists, each spelled as here.
+#[test]
+fn the_drivers_table_lists_every_program_the_latent_driver_serves() {
+    let listed: BTreeSet<&str> = include_str!("../../../../drivers/README.md")
+        .lines()
+        .filter(|line| line.contains("| `driver = \"latent.wasm\"`"))
+        .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+        .collect();
+    let served = SERVED.iter().chain(&SOUNDED).chain(&SUNG).chain(&FILMED);
+    let served = served.chain(&RESTORERS);
+    let served: BTreeSet<&str> = served
+        .map(|entry| entry.trim_end_matches(".poem"))
+        .collect();
+    assert_eq!(listed, served);
+}
+
 #[test]
 fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {

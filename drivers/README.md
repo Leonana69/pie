@@ -68,7 +68,11 @@ async fn serve(
   (`-a controls=1`),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
-  `/v1/videos/generations` for one whose latent is a clip
+  `/v1/videos/generations` for one whose latent is a clip.
+  A picture larger than the deployment draws is a 400 whose error says so in
+  fields as well: its `code` is `size_too_large`, and `largest` the most it
+  draws in that shape (`{"width": 1616, "height": 1616}`); one it draws and
+  cannot start from a picture at has the `code` `start_too_large`
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
@@ -236,6 +240,7 @@ template of its own.
 | `inkling2` | `driver = "inkling.wasm"` | |
 | `inkling2(size=neutrino2)` | `driver = "inkling.wasm"` | |
 | `inkling2(size=small)` | `driver = "inkling.wasm"` | |
+| `kandinsky_sr(size=2p0)` | `driver = "latent.wasm"` (at `/v1/images/edits`) | |
 | `kimi_k3(size=2p8t)` | `driver = "kimi.wasm"` | |
 | `kimi_k3(size=k3p1_pro)` | `driver = "kimi.wasm"` | |
 | `kokoro` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `input` is phonemes: IPA as the release's G2P (misaki) writes them |
@@ -353,10 +358,14 @@ template of its own.
 | `qwen4(size=35b_a3b)` | `driver = "qwen4.wasm"` | |
 | `qwen4(size=3p8_flash_next)` | `driver = "chatml.wasm"` | |
 | `qwen_image(size=2p1)` | `driver = "latent.wasm"` | |
+| `sd15(size=base)` | `driver = "latent.wasm"` | |
+| `sd35(size=large)` | `driver = "latent.wasm"` | |
+| `sdxl(size=base_1p0)` | `driver = "latent.wasm"` | |
 | `siglip2` | `driver = "embed.wasm"` | |
 | `stable_audio(size=open_1p0)` | `driver = "latent.wasm"` (at `/v1/audio/generations`) | |
 | `t5` | `driver = "seq2seq.wasm"` | |
 | `unlimited_ocr` | `driver = "turns.wasm"` | |
+| `voxcpm2` | `driver = "tts.wasm"` (`/v1/audio/speech`) | |
 | `wan2(size=t2v_1p3b)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
 | `xlm_roberta(size=bge_reranker_v2_m3)` | `driver = "embed.wasm"` | `/v1/rerank`, its score the sigmoid of its one label. |

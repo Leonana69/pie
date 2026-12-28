@@ -390,6 +390,7 @@ pub fn start_refusal((width, height): (u32, u32)) -> std::result::Result<Option<
             ),
             "size",
         )
+        .stating("code", "start_too_large")
     }))
 }
 

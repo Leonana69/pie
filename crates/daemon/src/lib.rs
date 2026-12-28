@@ -3,6 +3,7 @@
 //! fatal-fault teardown.
 
 pub mod args;
+pub mod drivers;
 pub mod paths;
 #[cfg(feature = "process")]
 pub mod stop;

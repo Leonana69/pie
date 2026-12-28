@@ -100,7 +100,7 @@ fn checkouts() -> impl Iterator<Item = PathBuf> {
 }
 
 /// The drivers' README, whose table lists the route (`driver` and `args`)
-/// each model entry takes: `share/pie/drivers/README.md` (beside the
+/// each model entry takes, as [`crate::drivers::listed`] reads it: `share/pie/drivers/README.md` (beside the
 /// drivers, as `scripts/build-drivers.sh` places it), else a checkout's
 /// `drivers/README.md`. `None` where there is none.
 #[must_use]

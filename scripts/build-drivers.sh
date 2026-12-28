@@ -32,7 +32,6 @@ for name in $(wasm_components "$root/drivers"); do
   fi
   count=$((count + 1))
 done
-# The table of the driver each model takes, which a server with none
-# configured reads to say which.
+# The table of the driver each model takes, which `daemon::drivers` reads.
 cp "$root/drivers/README.md" "$out/README.md"
 echo "== $count components in $out"

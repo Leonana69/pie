@@ -650,6 +650,10 @@ mod tests {
         for (program, driver) in routes() {
             let meta = meta(&program);
             if driver == "latent" {
+                // (a restorer draws a picture larger, and reads no prompt)
+                if meta.pointer("/latent/restore").is_some() {
+                    continue;
+                }
                 let read = latent::stated(&meta, &json!({}));
                 assert!(read.is_ok(), "{program}: {}", read.unwrap_err());
                 continue;

@@ -899,7 +899,8 @@ const MORE_MEMORY: &str =
 /// drawn at `latents`, where `refusal` ([`SizeStep::largest_in_shape`])
 /// refuses it: off `step`'s grid, the sizes beside it on the grid that are
 /// drawn ([`SizeStep::on_grid`]); else the largest size in its shape that
-/// is drawn, in pixels, each side a multiple of the step; else, where not
+/// is drawn, in pixels, each side a multiple of the step, for a client to
+/// read as well (`code`, `size_too_large`, and `largest`); else, where not
 /// even the smallest is, that no size is.
 fn size_refusal(
     step: SizeStep,
@@ -923,11 +924,19 @@ fn size_refusal(
     };
     let message = match step.largest_in_shape(latents, refusal)? {
         Some(most) => {
+            let (width, height) = (most.0 * step.sc, most.1 * step.sc);
             let most = step.named(most);
-            format!(
+            let message = format!(
                 "this deployment draws at most {most} in this shape; {asked}: ask for a `size` \
                  of at most {most}"
-            )
+            );
+            let refused = video::invalid(message, "size")
+                .stating("code", "size_too_large")
+                .stating(
+                    "largest",
+                    serde_json::json!({"width": width, "height": height}),
+                );
+            return Ok(Some(refused));
         }
         None => format!(
             "this deployment serves no picture of this model, not even {} ({}); {asked}: \
@@ -2071,6 +2080,12 @@ mod tests {
         assert!(
             said.contains("draws at most 1280x1280 in this shape; 1536x1536 was asked"),
             "{said}"
+        );
+        let error = &refused.body["error"];
+        assert_eq!(error["code"], "size_too_large");
+        assert_eq!(
+            error["largest"],
+            serde_json::json!({"width": 1280, "height": 1280})
         );
         assert!(!said.contains("1024x1024"), "{said}");
     }
