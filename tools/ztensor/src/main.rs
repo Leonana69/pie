@@ -189,6 +189,11 @@ pub struct CheckArgs {
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
 
+    /// Tell only what goes with a model (a LoRA, a ControlNet, a VAE, an IP-Adapter): anything else is said to be a
+    /// model, and which one is not looked for, which takes seconds.
+    #[arg(long)]
+    pub beside: bool,
+
     /// The architecture serving a `.zt` (`qwen35.poem`), as `[model] arch`.
     #[arg(long, value_name = "FILE|PATH")]
     pub arch: Option<String>,
@@ -262,6 +267,7 @@ impl ui::Report for CheckedReport {
             Verdict::Ready => "ready",
             Verdict::Convert => "convert",
             Verdict::Unsupported => "unsupported",
+            Verdict::Unasked => "not looked at",
         };
         println!("{}: {verdict}", self.0.source);
         let word = serde_json::to_value(self.0.kind).ok();
@@ -525,7 +531,10 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             let arch = arch_of(args.arch.as_deref(), &args.args)?;
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
-                let checked = check::check(source, platform, arch.as_ref())?;
+                let checked = match args.beside {
+                    true => check::check_beside(source)?,
+                    false => check::check(source, platform, arch.as_ref())?,
+                };
                 Answer::report(CheckedReport(checked))
             } else {
                 let lines: Vec<String> = std::io::stdin()
@@ -533,19 +542,25 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                     .lines()
                     .collect::<std::io::Result<_>>()
                     .context("reading the sources on standard input")?;
-                check::check_many(&lines, platform, arch.as_ref(), |source, res| {
-                    let line = match res {
-                        Ok(checked) => serde_json::to_string(&checked),
-                        Err(why) => serde_json::to_string(&CheckFailed {
-                            source,
-                            error: format!("{why:#}"),
-                        }),
-                    };
-                    if let Ok(line) = line {
-                        let mut out = std::io::stdout().lock();
-                        let _ = writeln!(out, "{line}");
-                    }
-                });
+                check::check_many(
+                    &lines,
+                    platform,
+                    arch.as_ref(),
+                    args.beside,
+                    |source, res| {
+                        let line = match res {
+                            Ok(checked) => serde_json::to_string(&checked),
+                            Err(why) => serde_json::to_string(&CheckFailed {
+                                source,
+                                error: format!("{why:#}"),
+                            }),
+                        };
+                        if let Ok(line) = line {
+                            let mut out = std::io::stdout().lock();
+                            let _ = writeln!(out, "{line}");
+                        }
+                    },
+                );
                 Answer::quiet()
             }
         }

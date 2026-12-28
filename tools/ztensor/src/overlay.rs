@@ -405,8 +405,15 @@ fn latents_of(held: &Metadata) -> Option<u64> {
 }
 
 /// The entries that may be served with the argument `key` at `value`, and what
-/// each publishes so.
-fn taking(key: &str, value: &str) -> Vec<(String, serde_json::Value)> {
+/// each publishes so. Kept once found: each entry is opened for it.
+fn taking(key: &'static str, value: &'static str) -> Vec<(String, serde_json::Value)> {
+    type Found = BTreeMap<(&'static str, &'static str), Vec<(String, serde_json::Value)>>;
+    static FOUND: std::sync::Mutex<Found> = std::sync::Mutex::new(BTreeMap::new());
+    // (held while they are opened, so a check of many files opens them once)
+    let mut found = FOUND.lock().expect("no reading of an entry panics");
+    if let Some(found) = found.get(&(key, value)) {
+        return found.clone();
+    }
     let served = |stem: String| {
         let mut args = poem::Args::new();
         args.set(key, poem::Arg::Str(value.into()));
@@ -415,7 +422,9 @@ fn taking(key: &str, value: &str) -> Vec<(String, serde_json::Value)> {
         Some((format!("{stem}.poem"), meta))
     };
     let entries = runtime::catalog::entries();
-    entries.into_iter().filter_map(served).collect()
+    let taken: Vec<_> = entries.into_iter().filter_map(served).collect();
+    found.insert((key, value), taken.clone());
+    taken
 }
 
 fn shape_of<'a>(held: &'a Metadata, name: &str) -> Option<&'a [i64]> {

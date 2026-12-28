@@ -44,6 +44,8 @@ pub enum Verdict {
     Convert,
     /// Nothing here loads it; `reason` says why.
     Unsupported,
+    /// It is none of what goes with a model, and only that was asked.
+    Unasked,
 }
 
 /// An adapter's facts, as its own files state them.
@@ -104,6 +106,7 @@ pub fn check_many<S, F>(
     lines: &[S],
     platform: Platform,
     arch: Option<&runtime::arch::Arch>,
+    beside: bool,
     on_each: F,
 ) where
     S: AsRef<str> + Sync,
@@ -122,7 +125,11 @@ pub fn check_many<S, F>(
                     let Some(source) = next.lock().expect("sources poisoned").next() else {
                         return;
                     };
-                    on_each(source, check(source, platform, arch));
+                    let checked = match beside {
+                        true => check_beside(source),
+                        false => check(source, platform, arch),
+                    };
+                    on_each(source, checked);
                 }
             });
         }
@@ -225,6 +232,28 @@ pub fn check(
         bail!("{source}: there is no such file or folder");
     }
     Ok(beside_a_model(source, path).unwrap_or_else(|| model(source, path, platform)))
+}
+
+/// Checks what is at `source` as [`check`] does where it goes with a model (a
+/// LoRA, a ControlNet, a VAE, an IP-Adapter). Anything else is said to be a
+/// model, and which one reads it is not looked for, which takes seconds.
+pub fn check_beside(source: &str) -> Result<Checked> {
+    runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
+    let path = Path::new(source);
+    if !path.exists() {
+        bail!("{source}: there is no such file or folder");
+    }
+    let zt = path
+        .extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("zt"));
+    let told = match zt {
+        true => imported(source, path),
+        false => beside_a_model(source, path),
+    };
+    Ok(told.unwrap_or_else(|| Checked {
+        verdict: Verdict::Unasked,
+        ..blank(source, Kind::Model)
+    }))
 }
 
 /// What is at `path`, where it is no model but what goes with one: told as an
@@ -946,6 +975,19 @@ mod kind_tests {
                 "{said:?}"
             );
             assert!(said.fits.is_empty());
+        }
+        let beside = |tensors: &[Tensor<'_>]| {
+            let dir = tempfile::tempdir().unwrap();
+            let at = file(dir.path(), "a.safetensors", none(), tensors);
+            check_beside(&at).unwrap()
+        };
+        for (tensors, kind, _) in cases {
+            let said = beside(tensors);
+            let verdict = match kind {
+                Kind::Model => Verdict::Unasked,
+                _ => Verdict::Unsupported,
+            };
+            assert_eq!((said.kind, said.verdict), (*kind, verdict), "{tensors:?}");
         }
         let said = told(none(), cases[0].0);
         assert_eq!(said.adapter.unwrap().kind, "DoRA");
