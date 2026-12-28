@@ -1,0 +1,183 @@
+use std::path::{Path, PathBuf};
+
+use checkpoint::file::pieces::{Family, Pieces};
+use checkpoint::file::snapshot::CONFIG;
+
+const MOSS: &str = "model.diffusion_model.layers.0.proj.ffn_up_gate.weight";
+const ANIMA: &str = "net.llm_adapter.blocks.0.cross_attn.q_proj.weight";
+const TABLE: &str = "model.embed_tokens.weight";
+const LAYER: &str = "model.layers.27.self_attn.q_norm.weight";
+
+/// A safetensors file of `tensors`, its weights a hole.
+fn file(at: PathBuf, tensors: &[(&str, &[u64])]) -> PathBuf {
+    let mut end = 0;
+    let mut header = serde_json::Map::new();
+    for (name, shape) in tensors {
+        let from = end;
+        end += shape.iter().product::<u64>() * 2;
+        let row = serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [from, end]});
+        header.insert((*name).to_string(), row);
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let bytes = [&(header.len() as u64).to_le_bytes()[..], &header].concat();
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &bytes).unwrap();
+    let whole = std::fs::File::options().write(true).open(&at).unwrap();
+    whole.set_len(bytes.len() as u64 + end).unwrap();
+    at
+}
+
+fn qwen(at: PathBuf, width: u64) -> PathBuf {
+    file(at, &[(TABLE, &[151_936, width]), (LAYER, &[128])])
+}
+
+fn vae(at: PathBuf) -> PathBuf {
+    let gamma: (&str, &[u64]) = ("decoder.middle.0.residual.0.gamma", &[384, 1, 1, 1]);
+    file(at, &[("decoder.conv1.weight", &[384, 16, 3, 3, 3]), gamma])
+}
+
+fn find(file: &Path) -> Result<Option<Pieces>, String> {
+    Pieces::find(file, &[], &[file.to_path_buf()]).map_err(|lacking| lacking.to_string())
+}
+
+#[test]
+fn a_moss_image_denoiser_reads_with_the_release_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let tune = file(at("tune.safetensors"), &[(MOSS, &[8, 4])]);
+    assert!(Family::of(&tune).unwrap().completed_by_a_release());
+    let lacking = find(&tune).unwrap_err();
+    assert!(lacking.contains("MOSSImagePipeline"), "{lacking}");
+
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(at(path).parent().unwrap()).unwrap();
+        std::fs::write(at(path), text).unwrap();
+    };
+    // Another family's, one whose VAE is not there, and a whole one.
+    for (name, class) in [
+        ("a", "FluxPipeline"),
+        ("b", "MOSSImagePipeline"),
+        ("c", "MOSSImagePipeline"),
+    ] {
+        let index = serde_json::json!({
+            "_class_name": class,
+            "text_encoder": ["transformers", "Qwen3_5Model"],
+            "tokenizer": ["transformers", "Qwen2Tokenizer"],
+            "transformer": ["pipeline_moss_image", "MOSSImageTransformer"],
+            "vae": ["diffusers", "AutoencoderKLFlux2"],
+        });
+        write(&format!("{name}/model_index.json"), &index.to_string());
+        write(&format!("{name}/tokenizer/tokenizer.json"), "{}");
+        write(
+            &format!("{name}/transformer/config.json"),
+            r#"{"of": "dit"}"#,
+        );
+        let weights = "diffusion_pytorch_model.safetensors";
+        file(
+            at(&format!("{name}/transformer/{weights}")),
+            &[("own", &[2])],
+        );
+        file(
+            at(&format!("{name}/text_encoder/model.safetensors")),
+            &[("reads", &[3])],
+        );
+        if name != "b" {
+            file(at(&format!("{name}/vae/{weights}")), &[("decodes", &[5])]);
+        }
+    }
+    let found = find(&tune).unwrap().unwrap();
+    assert_eq!(found.release(), Some(at("c").as_path()));
+    assert_eq!(found.rest(), [at("c")]);
+    let size = |path: &str| std::fs::metadata(at(path)).unwrap().len();
+    let read = [
+        "tune.safetensors",
+        "c/text_encoder/model.safetensors",
+        "c/vae/diffusion_pytorch_model.safetensors",
+    ];
+    assert_eq!(found.bytes(), read.map(size).iter().sum::<u64>());
+
+    // The denoiser stands in place of the release's, whose configuration is its own.
+    let metadata = found.metadata().unwrap();
+    let mut names: Vec<_> = metadata.weights().map(|raw| raw.name.as_str()).collect();
+    names.sort_unstable();
+    let denoiser = format!("dit.{MOSS}");
+    assert_eq!(names, [denoiser.as_str(), "te.reads", "vae.decodes"]);
+    let opened = found.open().unwrap();
+    let configs = opened.attributes().unwrap().get(CONFIG).unwrap();
+    assert_eq!(
+        configs.get("dit").unwrap().get("of").unwrap().as_text(),
+        Some("dit")
+    );
+
+    // Named as a place to look, it is found from elsewhere too.
+    let far = file(at("far/below/tune.safetensors"), &[(MOSS, &[8, 4])]);
+    assert!(find(&far).is_err());
+    let found = Pieces::find(&far, &[at("c")], &[]).unwrap().unwrap();
+    assert_eq!(found.release(), Some(at("c").as_path()));
+}
+
+#[test]
+fn an_anima_reads_with_the_text_encoder_and_vae_near_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let tune = file(at("draws/tune.safetensors"), &[(ANIMA, &[8, 8])]);
+    // A wider Qwen 3, one with more layers, and FLUX.1's VAE.
+    qwen(at("draws/a.safetensors"), 2560);
+    let more = "model.layers.28.self_attn.q_norm.weight";
+    let deeper: [(&str, &[u64]); 3] = [(TABLE, &[151_936, 1024]), (LAYER, &[128]), (more, &[128])];
+    file(at("draws/b.safetensors"), &deeper);
+    file(
+        at("draws/c.safetensors"),
+        &[("decoder.conv_in.weight", &[512, 16, 3, 3])],
+    );
+    let lacking = find(&tune).unwrap_err();
+    for name in ["qwen_3_06b_base", "qwen_image_vae", "were not found"] {
+        assert!(lacking.contains(name), "{lacking}");
+    }
+
+    // Where ComfyUI keeps them, and then in a folder beside the file, which goes first.
+    let decodes = vae(at("vae/any name.safetensors"));
+    let lacking = find(&tune).unwrap_err();
+    assert!(!lacking.contains("qwen_image_vae"), "{lacking}");
+    let reads = qwen(at("text_encoders/any.safetensors"), 1024);
+    let found = find(&tune).unwrap().unwrap();
+    assert_eq!(found.rest(), [reads, decodes.clone()]);
+    assert_eq!(found.release(), None);
+    let metadata = found.metadata().unwrap();
+    for name in [format!("dit.{ANIMA}"), format!("te.{TABLE}")] {
+        assert!(metadata.tensor_by_name(&name).is_some(), "{name}");
+    }
+    let nearer = qwen(at("draws/Anima/qwen.safetensors"), 1024);
+    let near = [tune.clone()];
+    assert_eq!(
+        find(&tune).unwrap().unwrap().rest(),
+        [nearer.clone(), decodes]
+    );
+
+    // A file that is named goes before those near it.
+    let named = [nearer, vae(at("other/vae.safetensors"))];
+    vae(at("draws/Anima/a.safetensors"));
+    let found = Pieces::find(&tune, &named, &near).unwrap().unwrap();
+    assert_eq!(found.rest(), named);
+}
+
+#[test]
+fn any_other_file_or_folder_is_no_piece() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let unet: (&str, &[u64]) = (
+        "model.diffusion_model.input_blocks.0.0.weight",
+        &[320, 4, 3, 3],
+    );
+    let sdxl = file(at("sdxl.safetensors"), &[unet]);
+    // An Anima's LoRA, and an Anima that holds its text encoder.
+    let lora = "lora_unet_llm_adapter_blocks_0_cross_attn_q_proj.lora_down.weight";
+    let lora = file(at("lora.safetensors"), &[(lora, &[4, 8])]);
+    let whole = file(
+        at("whole.safetensors"),
+        &[(ANIMA, &[8, 8]), ("te.model.norm.weight", &[8])],
+    );
+    for path in [&*sdxl, &*lora, &*whole, dir.path()] {
+        assert!(find(path).unwrap().is_none(), "{}", path.display());
+    }
+}

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor, TensorContract, TensorType};
 use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
+use checkpoint::file::pieces::Pieces;
 use checkpoint::file::read::{parse_attributes, parse_metadata};
 use checkpoint::file::serve::{
     CONFIG_OBJECT, JOINED_KEY, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY,
@@ -26,6 +27,9 @@ pub(crate) fn pie_version() -> &'static str {
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
     pub source: String,
+    /// Where the rest of a model is looked for whose denoiser alone `source`
+    /// is, before beside it (`--parts`).
+    pub parts: Vec<String>,
     pub aux: Option<String>,
     /// The VAEs imported in place of the release's, or beside it (`--vae`).
     pub vaes: Vec<VaeArg>,
@@ -207,6 +211,14 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     // Read from the checkpoint as it is stored, once it is open.
     let as_stored = args.spec.take();
     let mut source = resolve_source(&args.source)?;
+    source.with_its_parts(&args.parts)?;
+    if source.pieces.is_some() && (args.delete_source || args.consume_source) {
+        bail!(
+            "{}: it is read with files that other models are read with too, so \
+             `--delete-source` and `--consume-source` are refused",
+            crate::ui::short_path(&source.path)
+        );
+    }
     if consuming_marker(&source.path).is_file() {
         bail!(
             "{}: a consuming import of this source died partway (`{CONSUMING_MARKER}` is \
@@ -230,7 +242,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     let mut metadata = match &files {
         Some(files) => checkpoint::file::read::parse_metadata_files(&source.path, files),
-        None => parse_metadata(&source.path),
+        None => source.metadata(),
     }
     .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?;
     // A LoRA is no checkpoint of a model: it is read for the one it adds to.
@@ -313,7 +325,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             source.name
         )));
     }
-    let mut opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
+    let mut opened = match &source.pieces {
+        Some(pieces) => pieces.open()?,
+        None => runtime::engine::load::open_source(&source.path, files.as_deref())?,
+    };
     let look_parts = look.as_ref().map(|(overlay, _)| overlay);
     for overlay in head.iter().chain(&vaes).chain(look_parts) {
         opened = overlay.over(opened, &mut metadata)?;
@@ -475,7 +490,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     {
         bail!("`{deployment}` reads no VAE, so `--vae` has nothing to stand in place of");
     }
-    let left_out = Unread::of(&metadata, &read, &source.path);
+    let left_out = Unread::of(&metadata, &read, source.home());
     let unread = left_out.count();
     eprintln!(
         "convert: {deployment} lands {} plane(s): {} copied through, {} transformed here; \
@@ -1387,13 +1402,65 @@ fn source_encoding(metadata: &checkpoint::file::Metadata) -> String {
     seen.into_iter().collect::<Vec<_>>().join(",")
 }
 
+#[derive(Debug)]
 pub struct Source {
     pub path: PathBuf,
     pub name: String,
     pub origin: String,
+    /// The whole model, where the file at `path` is its denoiser alone.
+    pub pieces: Option<Pieces>,
 }
 
 impl Source {
+    /// Finds the rest of the model where the source is its denoiser alone:
+    /// `places`, or near one of them, or beside it.
+    fn with_its_parts(&mut self, places: &[String]) -> Result<()> {
+        if let Some(gone) = places.iter().find(|place| !Path::new(place).exists()) {
+            bail!("--parts: {gone}: there is no such file or folder");
+        }
+        let named: Vec<PathBuf> = places.iter().map(PathBuf::from).collect();
+        let beside = [self.path.clone()];
+        self.pieces = Pieces::find(&self.path, &named, &beside).map_err(|lacking| {
+            anyhow!(
+                "{}: {lacking} beside it; `--parts PATH` names where it is",
+                crate::ui::short_path(&self.path)
+            )
+        })?;
+        match &self.pieces {
+            Some(pieces) => {
+                for part in pieces.rest() {
+                    let part = std::fs::canonicalize(&part).unwrap_or(part);
+                    eprintln!(
+                        "convert: {} is read with {}",
+                        self.name,
+                        crate::ui::short_path(&part)
+                    );
+                    self.origin = format!("{} +parts {}", self.origin, part.display());
+                }
+            }
+            None if !places.is_empty() => bail!(
+                "--parts: {} is a whole model, or no model's denoiser alone that is read so",
+                crate::ui::short_path(&self.path)
+            ),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn metadata(&self) -> Result<Metadata, checkpoint::error::Error> {
+        match &self.pieces {
+            Some(pieces) => pieces.metadata(),
+            None => parse_metadata(&self.path),
+        }
+    }
+
+    /// Where what is no weight is read: the release's configuration and its
+    /// tokenizer.
+    fn home(&self) -> &Path {
+        let release = self.pieces.as_ref().and_then(Pieces::release);
+        release.unwrap_or(&self.path)
+    }
+
     pub(crate) fn base(&self) -> PathBuf {
         if self.path.is_file() {
             self.path
@@ -1434,6 +1501,7 @@ pub fn resolve_source(source: &str) -> Result<Source> {
         path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
         name,
         origin: canonical.display().to_string(),
+        pieces: None,
     })
 }
 
@@ -1566,7 +1634,7 @@ fn no_tokenizer(source: &Source) -> String {
     format!(
         "no tokenizer with the weights: the artifact will carry none, and will serve token \
          ids alone. To have it read text, {} and import again",
-        runtime::model::tokenizers::wanted(&source.path)
+        runtime::model::tokenizers::wanted(source.home())
     )
 }
 
@@ -1614,7 +1682,7 @@ fn args_told(
 ) -> Result<Option<poem::Args>> {
     let program = (spec.arch.open_with_importer(spec.importer.as_deref()))
         .map_err(|why| anyhow!("--arch {}", why.0))?;
-    let told = runtime::catalog::args_told(&program, &source.path, opened, metadata);
+    let told = runtime::catalog::args_told(&program, source.home(), opened, metadata);
     told.map_err(|several| {
         anyhow!(
             "{}: {}",
@@ -1634,7 +1702,7 @@ fn identified(
 ) -> Result<(String, runtime::arch::Arch)> {
     use runtime::catalog::Unidentified;
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
-    match runtime::catalog::identify_entry(&source.path, opened, metadata) {
+    match runtime::catalog::identify_entry(source.home(), opened, metadata) {
         Ok(served) => {
             let name = served.name.clone();
             // At the size it was told to be, which its name spells and its
@@ -1859,10 +1927,11 @@ fn yields<'a>(
 }
 
 pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
-    if source.path.is_file() {
+    let home = source.home();
+    if home.is_file() {
         return Ok(None);
     }
-    let candidates: [&str; 3] = if checkpoint::file::diffusers::is_pipeline(&source.path) {
+    let candidates: [&str; 3] = if checkpoint::file::diffusers::is_pipeline(home) {
         [
             checkpoint::file::diffusers::PIPELINE_INDEX,
             checkpoint::file::diffusers::MODULAR_PIPELINE_INDEX,
@@ -1876,7 +1945,7 @@ pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
         ]
     };
     for name in candidates {
-        let path = source.path.join(name);
+        let path = home.join(name);
         if !path.exists() {
             continue;
         }
@@ -1897,11 +1966,12 @@ pub(crate) fn carry_config(source: &Source) -> Result<Option<Vec<u8>>> {
 }
 
 pub(crate) fn carry_component_configs(source: &Source) -> Result<Vec<(String, Vec<u8>)>> {
-    if !checkpoint::file::diffusers::is_pipeline(&source.path) {
+    let home = source.home();
+    if !checkpoint::file::diffusers::is_pipeline(home) {
         return Ok(Vec::new());
     }
-    Ok(checkpoint::file::diffusers::configs(&source.path)
-        .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?
+    Ok(checkpoint::file::diffusers::configs(home)
+        .map_err(|err| anyhow!("cannot read {}: {err}", home.display()))?
         .into_iter()
         .filter(|(folder, _)| !folder.is_empty())
         .collect())
@@ -1976,7 +2046,7 @@ fn compile_tokenizers(
     let target = runtime::engine::load::deployment(deployment)?;
     let served = target.program();
     if !served.program.tokenizers().is_empty() {
-        return runtime::model::tokenizers::compiled(&served.program, &source.path).with_context(
+        return runtime::model::tokenizers::compiled(&served.program, source.home()).with_context(
             || {
                 format!(
                     "{}: the artifact is not written, because one without a working tokenizer \
@@ -1994,7 +2064,7 @@ fn compile_tokenizers(
 }
 
 fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
-    let read = runtime::model::tokenizers::unstated(&source.path).map_err(|err| {
+    let read = runtime::model::tokenizers::unstated(source.home()).map_err(|err| {
         anyhow!(
             "{err:#}\n\
              pie compiles every tokenizer into one of a small number of modern \
@@ -3182,6 +3252,7 @@ def model():
             path: gguf.clone(),
             name: "tiny".to_string(),
             origin: String::new(),
+            pieces: None,
         };
         let why = no_tokenizer(&source);
         assert!(why.contains(&folder.display().to_string()), "{why}");
@@ -3853,5 +3924,53 @@ def model():
                 .unwrap_or_else(|why| panic!("{format:?}: {why}"));
             runtime::catalog::clear_program();
         }
+    }
+
+    #[test]
+    fn a_denoiser_alone_wants_its_rest_and_shares_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = |name: &str| serde_json::json!({name: {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}});
+        let file = |at: &str, name: &str| {
+            let at = dir.path().join(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let header = serde_json::to_vec(&header(name)).unwrap();
+            let bytes = [&(header.len() as u64).to_le_bytes()[..], &header, &[0; 2]].concat();
+            std::fs::write(&at, bytes).unwrap();
+            at.display().to_string()
+        };
+        let denoiser = "model.diffusion_model.layers.0.proj.ffn_up_gate.weight";
+        let tune = file("tune.safetensors", denoiser);
+        let refused = |parts: Vec<String>, source: &str, delete_source: bool| {
+            let options = ImportOptions {
+                source: source.to_string(),
+                parts,
+                delete_source,
+                ..Default::default()
+            };
+            let why = run(options, &mut NoopObserver).unwrap_err();
+            format!("{why:#}")
+        };
+        let why = refused(Vec::new(), &tune, false);
+        assert!(why.contains("`--parts PATH` names where it is"), "{why}");
+
+        let whole = file("whole.safetensors", "model.diffusion_model.other.weight");
+        let release = dir.path().join("release");
+        file("release/text_encoder/model.safetensors", "reads");
+        file("release/vae/diffusion_pytorch_model.safetensors", "decodes");
+        std::fs::create_dir_all(release.join("tokenizer")).unwrap();
+        let index = serde_json::json!({
+            "_class_name": "MOSSImagePipeline",
+            "text_encoder": ["transformers", "Qwen3_5Model"],
+            "vae": ["diffusers", "AutoencoderKLFlux2"],
+        });
+        std::fs::write(release.join("model_index.json"), index.to_string()).unwrap();
+        let release = release.display().to_string();
+        let why = refused(vec![release.clone()], &whole, false);
+        assert!(why.contains("is a whole model"), "{why}");
+        let why = refused(vec![format!("{release}/gone")], &tune, false);
+        assert!(why.contains("there is no such file or folder"), "{why}");
+        // The release is other models' too: nothing here deletes it.
+        let why = refused(Vec::new(), &tune, true);
+        assert!(why.contains("other models are read with too"), "{why}");
     }
 }

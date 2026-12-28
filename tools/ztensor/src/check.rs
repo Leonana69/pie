@@ -2,9 +2,10 @@
 
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use checkpoint::file::pieces::Pieces;
 use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY};
 use runtime::engine::load::Platform;
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,8 @@ pub struct Checked {
     pub channels: Option<u64>,
     /// The image encoder of a look, as the argument `look` names it.
     pub look: Option<String>,
+    /// What the model is read with, where the source is only what draws in it.
+    pub parts: Vec<String>,
 }
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
@@ -510,6 +513,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         fits: Vec::new(),
         channels: None,
         look: None,
+        parts: Vec::new(),
     }
 }
 
@@ -575,7 +579,16 @@ fn admitted(
 
 /// The model in the folder `dir`, or in the one file there.
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
-    let checked = blank(source_name, Kind::Model);
+    let mut checked = blank(source_name, Kind::Model);
+    let pieces = match Pieces::find(dir, &[], &[dir.to_path_buf()]) {
+        Ok(pieces) => pieces,
+        Err(lacking) => return unsupported(checked, &format!("{lacking} beside it")),
+    };
+    if let Some(pieces) = &pieces {
+        let named = |path: PathBuf| path.display().to_string();
+        checked.parts = pieces.rest().into_iter().map(named).collect();
+    }
+    let home = pieces.as_ref().and_then(Pieces::release).unwrap_or(dir);
     let config: Option<serde_json::Value> = std::fs::read_to_string(dir.join("config.json"))
         .ok()
         .and_then(|text| {
@@ -586,13 +599,17 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     if config.is_none() && !states {
         return unsupported(checked, "it states no `config.json`");
     }
-    let opened = runtime::engine::load::open_source(dir, None)
-        .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?)));
+    let opened = match &pieces {
+        Some(pieces) => (pieces.open().map_err(anyhow::Error::from))
+            .and_then(|source| Ok((source, pieces.metadata()?))),
+        None => runtime::engine::load::open_source(dir, None)
+            .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?))),
+    };
     // A model entry reads it as it is stored, or several alike: one is then
     // the import's to name (`--arch`).
     if let Ok((source, metadata)) = &opened {
         use runtime::catalog::Unidentified;
-        match runtime::catalog::identify_entry(dir, source, metadata) {
+        match runtime::catalog::identify_entry(home, source, metadata) {
             Ok(served) => {
                 let checked = Checked {
                     package: Some(served.origin_name().to_string()),

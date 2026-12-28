@@ -91,6 +91,13 @@ pub struct ImportArgs {
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
 
+    /// Where the rest of a model is, for a source that is only what draws in it, as ComfyUI saves a
+    /// tune: the folder of the full release it is a tune of (MOSS-Image), or its text encoder's and
+    /// VAE's files, or a folder they are in (Anima). It is looked for beside the source too, in the
+    /// folders there and where ComfyUI keeps it, so it is named where it is elsewhere. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    pub parts: Vec<String>,
+
     /// A VAE imported in place of the release's, or under a `NAME` beside it,
     /// for each picture to choose by that name (`"vae": "NAME"`; serve it with
     /// `-a vaes=NAME+...`). Its file (as diffusers or as Stability's code names
@@ -279,6 +286,10 @@ impl ui::Report for CheckedReport {
             ),
             ("fits", fits),
             ("look", self.0.look.clone()),
+            (
+                "with",
+                (!self.0.parts.is_empty()).then(|| self.0.parts.join(", ")),
+            ),
             ("deployment", self.0.deployment.clone()),
             ("backend", self.0.backend.clone()),
             ("reads", self.0.reads.clone()),
@@ -502,6 +513,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Import(args) => {
             let opts = ImportOptions {
                 source: args.source,
+                parts: args.parts,
                 aux: args.aux,
                 vaes: args.vaes,
                 look: args.look.zip(args.look_encoder),

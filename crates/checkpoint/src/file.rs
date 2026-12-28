@@ -2,6 +2,8 @@
 pub mod diffusers;
 pub mod emit;
 pub mod formats;
+#[cfg(feature = "import")]
+pub mod pieces;
 pub mod read;
 pub mod serve;
 pub mod snapshot;
