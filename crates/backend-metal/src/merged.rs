@@ -70,6 +70,8 @@ enum Planes {
 
 /// The columns one scale and one zero point of a coded weight are of.
 const GROUP: u32 = 64;
+// (what a program told by `merges_into` that a LoRA is taken relies on)
+const _: () = assert!(matches!(engine::lora::CODED, Dtype::U8g64));
 
 impl Planes {
     /// `bank`'s, where its codes are 8 bits wide in groups of [`GROUP`].

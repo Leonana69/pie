@@ -101,6 +101,9 @@ pub struct Checked {
     pub look: Option<String>,
     /// What the model is read with, where the source is only what draws in it.
     pub parts: Vec<String>,
+    /// Whether a file that goes with no model holds what draws in a diffusion
+    /// one, where which model it is was not asked.
+    pub draws: bool,
 }
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
@@ -239,7 +242,8 @@ pub fn check(
 
 /// Checks what is at `source` as [`check`] does where it goes with a model (a
 /// LoRA, a ControlNet, a VAE, an IP-Adapter). Anything else is said to be a
-/// model, and which one reads it is not looked for, which takes seconds.
+/// model, and which one reads it is not looked for, which takes seconds: only
+/// whether it holds what draws in one ([`Checked::draws`]).
 pub fn check_beside(source: &str) -> Result<Checked> {
     runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
     let path = Path::new(source);
@@ -253,9 +257,15 @@ pub fn check_beside(source: &str) -> Result<Checked> {
         true => imported(source, path),
         false => beside_a_model(source, path),
     };
-    Ok(told.unwrap_or_else(|| Checked {
-        verdict: Verdict::Unasked,
-        ..blank(source, Kind::Model)
+    Ok(told.unwrap_or_else(|| {
+        let held = (!zt && path.is_file())
+            .then(|| crate::import::checkpoint_metadata(path).ok())
+            .flatten();
+        Checked {
+            verdict: Verdict::Unasked,
+            draws: held.is_some_and(|held| checkpoint::file::pieces::holds_denoiser(path, &held)),
+            ..blank(source, Kind::Model)
+        }
     }))
 }
 
@@ -514,6 +524,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         channels: None,
         look: None,
         parts: Vec::new(),
+        draws: false,
     }
 }
 
@@ -1005,6 +1016,15 @@ mod kind_tests {
                 _ => Verdict::Unsupported,
             };
             assert_eq!((said.kind, said.verdict), (*kind, verdict), "{tensors:?}");
+            assert!(!said.draws, "{tensors:?}");
+        }
+        // (which model it is of is not asked, only that it is one that draws)
+        for name in [
+            "model.diffusion_model.input_blocks.0.0.weight",
+            "net.llm_adapter.blocks.0.cross_attn.q_proj.weight",
+        ] {
+            let said = beside(&[(name, &[2, 2])]);
+            assert_eq!((said.kind, said.draws), (Kind::Model, true), "{name}");
         }
         let said = told(none(), cases[0].0);
         assert_eq!(said.adapter.unwrap().kind, "DoRA");
@@ -1033,6 +1053,66 @@ mod kind_tests {
             (Kind::Model, Verdict::Unsupported)
         );
         assert!(check("/nowhere/a.safetensors", Platform::Metal, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use inferlet::drawing::{Drawing, Makes};
+
+    /// Each model the latent driver answers for states what a request may ask
+    /// of it, and what it gets where it asks nothing, at every size it has.
+    #[test]
+    fn every_model_that_draws_states_what_it_takes() {
+        runtime::catalog::require().unwrap();
+        let drawn = |stem: &String| {
+            let driver = daemon::drivers::listed(&format!("{stem}.poem"), |_| None);
+            driver.as_deref() == Some("latent.wasm")
+        };
+        let stems: Vec<_> = (runtime::catalog::entries().into_iter())
+            .filter(drawn)
+            .collect();
+        assert!(stems.len() > 15, "{stems:?}");
+        let read = |stem: &str| -> Vec<(String, Drawing)> {
+            let open = |args: &poem::Args| runtime::catalog::open_entry(stem, args, None).unwrap();
+            let sizes = open(&poem::Args::new()).sizes();
+            let sizes = sizes.into_iter().map(|size| {
+                let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
+                (format!("{stem} {size}"), open(&args).meta())
+            });
+            sizes
+                .map(|(name, meta)| {
+                    let meta = serde_json::from_str(&meta).unwrap();
+                    let said = Drawing::of(&meta).unwrap_or_else(|why| panic!("{name}: {why}"));
+                    let said = said.unwrap_or_else(|| panic!("{name} states no latent space"));
+                    (name, said)
+                })
+                .collect()
+        };
+        let said: Vec<_> = std::thread::scope(|scope| {
+            let read = &read;
+            let each: Vec<_> = stems
+                .iter()
+                .map(|stem| scope.spawn(move || read(stem)))
+                .collect();
+            each.into_iter()
+                .flat_map(|one| one.join().unwrap())
+                .collect()
+        });
+        for (name, said) in &said {
+            // (a restorer takes its one step, whatever is asked)
+            assert!(
+                said.steps.is_some() || said.makes == Makes::LargerPictures,
+                "{name}"
+            );
+            let sizes = said.sizes.is_some_and(|sizes| sizes.step > 0);
+            assert_eq!(sizes, said.makes == Makes::Pictures, "{name}: {said:?}");
+        }
+        let of = |size: &str| &said.iter().find(|(name, _)| name == size).unwrap().1;
+        let krea = of("krea2 12b");
+        assert_eq!((krea.guidance, krea.negative), (Some(1.0), true));
+        assert_eq!(of("flux schnell").guidance, None);
+        assert_eq!(of("kandinsky_sr 2p0").makes, Makes::LargerPictures);
     }
 }
 

@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use poem_ir::Dtype;
 use serde::{Deserialize, Serialize};
 
 /// The suffixes of the two planes a LoRA's artifact holds for the weight
@@ -12,6 +13,17 @@ use serde::{Deserialize, Serialize};
 /// It adds `b x a`: what its release scales that by (its `alpha` over its
 /// rank) is in `lora_b` already.
 pub const PLANES: [&str; 2] = [".lora_a", ".lora_b"];
+
+/// The one coded format a LoRA is merged into: 8 bits, a scale and a zero
+/// point each 64 columns. What one adds is far under the step of fewer bits.
+pub const CODED: Dtype = Dtype::U8g64;
+
+/// Whether a LoRA is merged into weights imported to `dtype`: plain ones, and
+/// those of [`CODED`].
+#[must_use]
+pub fn merges_into(dtype: Dtype) -> bool {
+    dtype == CODED || matches!(dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
+}
 
 /// One LoRA: its artifact, and how strongly it is added.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,4 +60,19 @@ pub struct Merged {
     pub weights: u32,
     pub bytes: u64,
     pub computed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lora_is_merged_into_plain_weights_and_one_kind_of_codes() {
+        for dtype in [Dtype::Bf16, Dtype::F16, Dtype::F32, Dtype::U8g64] {
+            assert!(merges_into(dtype), "{dtype:?}");
+        }
+        for dtype in [Dtype::U4g64, Dtype::U8g32, Dtype::U4g32, Dtype::Nvfp4] {
+            assert!(!merges_into(dtype), "{dtype:?}");
+        }
+    }
 }

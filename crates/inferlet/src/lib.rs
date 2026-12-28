@@ -89,6 +89,7 @@ pub mod meta;
 pub use eta_dsl::sampler;
 pub mod date;
 pub mod demux;
+pub mod drawing;
 pub mod guide;
 pub mod holdback;
 pub mod lane;

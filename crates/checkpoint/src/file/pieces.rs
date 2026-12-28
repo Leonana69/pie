@@ -105,6 +105,18 @@ impl Family {
     }
 }
 
+/// What the tools that save a diffusion model as one file put before the names
+/// of what draws in it.
+const SAVED_DENOISER: &str = "diffusion_model.";
+
+/// Whether the file at `file` holds what draws in a diffusion model: a whole
+/// one's, or that alone ([`Family::of`]). A LoRA for one is named alike, so
+/// this is asked of a file that is known to be none.
+#[must_use]
+pub fn holds_denoiser(file: &Path, held: &Metadata) -> bool {
+    (held.tensors.iter()).any(|raw| raw.name.contains(SAVED_DENOISER)) || Family::of(file).is_some()
+}
+
 /// What the safetensors file at `file` holds.
 fn held(file: &Path) -> Option<Metadata> {
     let safetensors = file.extension()?.eq_ignore_ascii_case("safetensors");

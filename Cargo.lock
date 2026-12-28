@@ -8742,6 +8742,7 @@ dependencies = [
  "daemon",
  "engine",
  "half",
+ "inferlet",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-exec",
