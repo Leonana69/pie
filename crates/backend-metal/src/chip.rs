@@ -262,6 +262,36 @@ pub fn resolve_keyed(device: &str, facts: &Facts, profiles: Option<&Path>) -> (P
     (profile, report)
 }
 
+/// Fill the chip rates a load skipped from a nearby measured device, for
+/// this load alone. Keep the skipped keys and the chip's own stored keys.
+pub(crate) fn borrow_rates(chip: Profile, facts: &Facts) -> Profile {
+    let missing = chip.tuned().rates.missing(&crate::rates::KEYS);
+    if missing.is_empty() {
+        return chip;
+    }
+    let source = match (facts.get("family"), cores_of(facts)) {
+        (Some(10..), Some(25..)) => "apple-m5-max-40-core.measured.toml",
+        (Some(10..), _) => "apple-m5-8-core.measured.toml",
+        _ => "apple-m1-max-24-core.measured.toml",
+    };
+    let Some((name, text)) = SEEDED.iter().find(|(name, _)| *name == source) else {
+        return chip;
+    };
+    let Ok(file) = registry().parse(text, name, profile::Strict::Measured) else {
+        return chip;
+    };
+    let mut borrowed = file.tuned.rates.only(&missing);
+    let from = borrowed.measured_on.take();
+    borrowed.measured_by = None;
+    tracing::info!(
+        "rates: borrowing missing chip rates from {} for this load",
+        from.as_deref().unwrap_or(name)
+    );
+    let mut tuned = chip.tuned().clone();
+    tuned.rates = borrowed.over(tuned.rates);
+    chip.with_tuned(tuned)
+}
+
 #[must_use]
 pub fn user_path(profiles: &Path, device: &str) -> PathBuf {
     SHELF.user_path(profiles, device)
@@ -286,6 +316,72 @@ mod tests {
     #[test]
     fn the_registry_holds_together() {
         assert_eq!(registry().check(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_skip_load_borrows_only_missing_chip_rates() {
+        use crate::rates::{KEYS, at_load};
+        use engine::rates::Measuring;
+
+        let Ok(device) = crate::device::Context::bind() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("pie-borrow-{}", std::process::id()));
+        let load = |chip, facts: &Facts, measuring| {
+            let profiles = (measuring == Measuring::Skip).then_some(dir.as_path());
+            at_load(&device, chip, facts, profiles, None, measuring).unwrap()
+        };
+        let source_rates = |source: &str| {
+            let text = SEEDED.iter().find(|(name, _)| *name == source).unwrap().1;
+            let mut rates = registry()
+                .parse(text, source, profile::Strict::Measured)
+                .unwrap()
+                .tuned
+                .rates
+                .only(&KEYS);
+            rates.measured_on = None;
+            rates.measured_by = None;
+            rates
+        };
+        for (family, cores, source) in [
+            (9, 40, "apple-m1-max-24-core.measured.toml"),
+            (10, 24, "apple-m5-8-core.measured.toml"),
+            (10, 25, "apple-m5-max-40-core.measured.toml"),
+        ] {
+            let facts = facts(family, Some(cores), 10, false);
+            let (chip, _) = resolve_keyed("Unknown GPU", &facts, Some(&dir));
+            let loaded = load(chip.clone(), &facts, Measuring::Skip);
+            assert_eq!(loaded.rates(), source_rates(source));
+            assert_eq!(loaded.tuned().skipped, KEYS);
+            assert!(!dir.exists());
+
+            let mut own = chip.tuned().clone();
+            own.rates.launch_ns = Some(12345);
+            own.rates.stale = Some(Box::new(profile::rates::Rates {
+                hbm_gbps: Some(123.0),
+                ..Default::default()
+            }));
+            let loaded = load(chip.with_tuned(own), &facts, Measuring::Skip);
+            assert_eq!(loaded.rates().launch_ns, Some(12345));
+            assert_eq!(loaded.rates().hbm_gbps, Some(123.0));
+            assert!(loaded.rates().complete(&KEYS));
+            let skipped: Vec<_> = KEYS
+                .into_iter()
+                .filter(|key| !["launch_ns", "hbm_gbps"].contains(key))
+                .collect();
+            assert_eq!(loaded.tuned().skipped, skipped);
+            assert!(!dir.exists());
+        }
+
+        let facts = measured(&device, perf_cores());
+        let (chip, _) = resolve_keyed(device.name(), &facts, None);
+        let mut own = chip.tuned().clone();
+        own.rates = source_rates("apple-m5-max-40-core.measured.toml");
+        own.rates.unstate("launch_ns");
+        let timed = load(chip.with_tuned(own), &facts, Measuring::Time);
+        assert!(timed.tuned().measured_this_load);
+        assert!(timed.tuned().skipped.is_empty());
+        assert!(timed.rates().complete(&KEYS));
     }
 
     #[test]
