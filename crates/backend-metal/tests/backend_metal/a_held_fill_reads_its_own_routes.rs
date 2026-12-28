@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use backend_metal::{rates::KEYS, stored::measured_on as chip_id};
+use backend_metal::stored::measured_on as chip_id;
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::layout::Records;
 use engine::Engine;
@@ -173,8 +173,12 @@ fn a_held_fill_reads_its_own_routes() {
         assert_eq!(json["device"], chip_id(shell.device_name(), shell.cores()));
         let untimed = json["untimed"].as_array().unwrap();
         assert!(untimed.contains(&"dense curves at 256x256".into()));
-        let keys = shell.tuning().profile().rates().missing(&KEYS);
-        assert!(keys.into_iter().all(|key| untimed.contains(&key.into())));
+        let skipped = &shell.tuning().profile().tuned().skipped;
+        assert!(
+            skipped
+                .iter()
+                .all(|key| untimed.contains(&key.as_str().into()))
+        );
         let key = shell.pipeline_cache_key(&loaded.caps.steps.shapes);
         let rings = !shell.weight_rings().is_empty();
         (engine, key, rings)
