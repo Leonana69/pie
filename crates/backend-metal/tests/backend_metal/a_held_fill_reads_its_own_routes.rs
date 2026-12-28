@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use backend_metal::stored::measured_on as chip_id;
+use backend_metal::{chip, rates::KEYS, stored::measured_on as chip_id};
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::layout::Records;
 use engine::Engine;
@@ -74,13 +74,21 @@ impl ForwardHybrid for Routed {
 #[test]
 fn a_held_fill_reads_its_own_routes() {
     let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Ok(device) = backend_metal::device::Context::bind() else {
         eprintln!("skipping: no Metal device");
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-fills-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let profiles = dir.join("profiles");
+    let facts = chip::measured(&device, chip::perf_cores());
+    let (chip, _) = chip::resolve_keyed(device.name(), &facts, Some(&profiles));
+    drop(device);
+    let rates = chip.rates();
+    let stale = rates.stale.as_deref().cloned().unwrap_or_default();
+    let expected = rates.over(stale).missing(&KEYS);
+    eprintln!("expected untimed chip rates: {expected:?}");
     let path = dir.join("routed.zt");
     let mut state = 0x5eed_u64;
     let mut noise = |values: usize| -> Vec<u8> {
@@ -158,7 +166,7 @@ fn a_held_fill_reads_its_own_routes() {
         let report = status.with_added_extension("timing");
         std::fs::write(&report, "old reading").unwrap();
         let boot = backend_metal::DeviceBoot {
-            profiles: Some(dir.join("profiles")),
+            profiles: Some(profiles.clone()),
             measure: engine::rates::Measuring::Skip,
             weight_status: Some(status),
             ..Default::default()
@@ -172,13 +180,16 @@ fn a_held_fill_reads_its_own_routes() {
             serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
         assert_eq!(json["device"], chip_id(shell.device_name(), shell.cores()));
         let untimed = json["untimed"].as_array().unwrap();
-        assert!(untimed.contains(&"dense curves at 256x256".into()));
-        let skipped = &shell.tuning().profile().tuned().skipped;
         assert!(
-            skipped
-                .iter()
-                .all(|key| untimed.contains(&key.as_str().into()))
+            shell.tuning().profile().rates().complete(&KEYS),
+            "missing chip rates after skip"
         );
+        assert!(
+            expected.iter().all(|key| untimed.contains(&(*key).into())),
+            "expected {expected:?} in {untimed:?}"
+        );
+        assert!(untimed.contains(&"dense curves at 256x256".into()));
+        assert!(!profiles.exists(), "a skip load must not store rates");
         let key = shell.pipeline_cache_key(&loaded.caps.steps.shapes);
         let rings = !shell.weight_rings().is_empty();
         (engine, key, rings)
