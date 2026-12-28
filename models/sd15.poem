@@ -9,7 +9,7 @@
 # tokens (`meta["conditions"]`). Its UNet's
 # and text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; its convolutions and the VAE state their own dtypes.
-# Read from a diffusers pipeline or a bare UNet.
+# Read from a diffusers pipeline, a bare UNet or a single-file checkpoint.
 
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
