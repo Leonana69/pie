@@ -77,10 +77,6 @@ async fn serve(
   (0: each step), each a small PNG, a pixel a latent, of what the denoiser
   makes of the picture at `step` of `steps`, in the colours the model states
   (`latent.preview`; a model that states none sends the last event alone),
-  and, asked to `upscale` one picture (`{"name": ..., "scale": 2}`, or 4),
-  answering it so many times as large a side, drawn again by nothing: `name` an
-  ESRGAN of `[runtime] loras_dir` that `ztensor import` of one writes, where the
-  model is served with room for it (`-a upscaler=1`),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip.

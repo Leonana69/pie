@@ -24,8 +24,6 @@
 //! `control` names pictures it is told what to draw by, a list of
 //! `{"name": ..., "image_url": ..., "strength": ..., "start": ..., "end": ...}`
 //! ([`Control`]), the same way.
-//! `upscale`, `{"name": ..., "scale": 2 or 4}`, asks for its one picture larger
-//! and for nothing drawn ([`Upscale`]): it needs no prompt.
 //! `vae` names the VAE that decodes its pictures, of those the model holds.
 //! `clip_skip` is the layer its prompt's CLIP is read at, counted from the
 //! last, 1.
@@ -102,15 +100,6 @@ pub struct Control {
 /// The most a control's strength is.
 pub const MOST_CONTROL: f32 = 2.0;
 
-/// A picture asked for larger, and not drawn again: by the upscaler `name`, a
-/// file of the folder the deployment reads them from, `scale` times as large a
-/// side.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Upscale {
-    pub name: String,
-    pub scale: u32,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
@@ -151,8 +140,6 @@ pub struct ImageRequest {
     /// What it is shown of its pictures as they are drawn; answered whole
     /// where `None`.
     pub stream: Option<Partials>,
-    /// How its one picture is made larger, where that is all it asks.
-    pub upscale: Option<Upscale>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
@@ -160,7 +147,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 34] = [
+const KEYS: [&str; 33] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -176,7 +163,6 @@ const KEYS: [&str; 34] = [
     "images",
     "look",
     "control",
-    "upscale",
     "response_format",
     "output_format",
     "guidance",
@@ -254,9 +240,7 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
     let Some(body) = body.as_object() else {
         return Err(ApiError::openai("the body must be a JSON object", None));
     };
-    let upscale = upscale(body)?;
     let prompt = match body.get("prompt") {
-        _ if upscale.is_some() => String::new(),
         Some(Value::String(p)) if !p.is_empty() => p.clone(),
         Some(Value::String(_)) => return Err(invalid("`prompt` is empty", "prompt")),
         _ => return Err(invalid("`prompt` is required", "prompt")),
@@ -435,7 +419,6 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         looks: looks(body)?,
         controls: controls(body)?,
         stream,
-        upscale,
         unread,
     };
     Ok((req, strength.is_some()))
@@ -444,10 +427,6 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
 /// What a request paints on is the picture it starts from: a `mask`, or a
 /// `strength` (`named`), without one is refused.
 fn started((req, named): (ImageRequest, bool)) -> Result<ImageRequest, ApiError> {
-    if req.upscale.is_some() && (req.references.len() != 1 || req.init.is_some()) {
-        let why = "an `upscale` makes one picture larger, an `image` or the one of `images`";
-        return Err(invalid(why, "upscale"));
-    }
     if req.init.is_none() {
         if req.mask.is_some() {
             return Err(invalid(
@@ -597,57 +576,6 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
         .collect()
 }
 
-/// What an `upscale` is read beside: it draws nothing, and a request that says
-/// how to draw as well would have that passed over, unsaid.
-const BESIDE_UPSCALE: [&str; 7] = [
-    "model",
-    "prompt",
-    "images",
-    "upscale",
-    "response_format",
-    "output_format",
-    "user",
-];
-
-/// How a request asks for its picture larger.
-fn upscale(body: &Map<String, Value>) -> Result<Option<Upscale>, ApiError> {
-    let wrong = |why: &str| invalid(format!("`upscale` {why}"), "upscale");
-    let asked = match body.get("upscale") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(asked) => {
-            (asked.as_object()).ok_or_else(|| wrong("must be `{\"name\", \"scale\"}`"))?
-        }
-    };
-    let idle = |key: &String, value: &Value| {
-        value.is_null()
-            || !KEYS.contains(&key.as_str())
-            || (key == "n" && *value == json!(1))
-            || (key == "stream" && *value == json!(false))
-    };
-    if let Some((key, _)) = (body.iter())
-        .find(|(key, value)| !BESIDE_UPSCALE.contains(&key.as_str()) && !idle(key, value))
-    {
-        return Err(invalid(
-            format!("an `upscale` makes a picture larger and draws nothing: it reads no `{key}`"),
-            key,
-        ));
-    }
-    if let Some(key) = (asked.keys()).find(|key| !["name", "scale"].contains(&key.as_str())) {
-        return Err(wrong(&format!("holds a `{key}`, which is not read")));
-    }
-    let name = (asked.get("name").and_then(Value::as_str))
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| wrong("must give the `name` of an upscaler"))?;
-    let scale = (asked.get("scale").and_then(Value::as_u64))
-        .and_then(|scale| u32::try_from(scale).ok())
-        .filter(|scale| [2, 4].contains(scale))
-        .ok_or_else(|| wrong("must give a `scale` of 2 or 4"))?;
-    Ok(Some(Upscale {
-        name: name.to_string(),
-        scale,
-    }))
-}
-
 /// The `loras` a request names, in order.
 fn loras(body: &Map<String, Value>) -> Result<Vec<Lora>, ApiError> {
     let wrong = |why: &str| invalid(format!("`loras` {why}"), "loras");
@@ -749,7 +677,7 @@ pub fn parse_form<S: Source + ?Sized>(
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
                     },
-                    "loras" | "look" | "control" | "upscale" => serde_json::from_str(text)
+                    "loras" | "look" | "control" => serde_json::from_str(text)
                         .map_err(|_| invalid(format!("`{name}` must be JSON"), name))?,
                     _ => Value::String(text.into()),
                 };
@@ -1161,43 +1089,6 @@ mod tests {
         ] {
             let refused = parse(&json!({"prompt": "x", "look": wrong})).unwrap_err();
             assert_eq!(refused.body["error"]["param"], "look", "{wrong}");
-        }
-    }
-
-    #[test]
-    fn an_upscale_reads_one_picture_and_nothing_that_draws() {
-        let one = json!([{"image_url": "data:image/png;base64,AAAA"}]);
-        let larger = |scale: Value| json!({"name": "x4plus", "scale": scale});
-        let req = parse(&json!({"images": one, "upscale": larger(json!(2))})).unwrap();
-        let want = Upscale {
-            name: "x4plus".into(),
-            scale: 2,
-        };
-        assert_eq!((req.upscale, req.prompt.as_str()), (Some(want), ""));
-        let whole = json!({"images": one, "upscale": larger(json!(2)), "stream": false});
-        assert!(parse(&whole).unwrap().stream.is_none());
-        for (body, param) in [
-            (json!({"upscale": larger(json!(2))}), "upscale"),
-            (
-                json!({"images": one, "upscale": larger(json!(3))}),
-                "upscale",
-            ),
-            (json!({"images": one, "upscale": {"scale": 2}}), "upscale"),
-            (
-                json!({"images": one, "upscale": {"name": "a", "scale": 2, "tile": 9}}),
-                "upscale",
-            ),
-            (
-                json!({"images": one, "upscale": larger(json!(4)), "steps": 8}),
-                "steps",
-            ),
-            (
-                json!({"images": one, "upscale": larger(json!(4)), "stream": true}),
-                "stream",
-            ),
-        ] {
-            let why = parse(&body).unwrap_err();
-            assert_eq!(why.param(), Some(param), "{body}");
         }
     }
 

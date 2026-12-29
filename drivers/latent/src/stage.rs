@@ -15,6 +15,7 @@ use serde_json::Value;
 
 pub use crate::Failed;
 pub use crate::reference::encode;
+pub use crate::restore::{Band, tile_positions};
 pub use crate::sampler::Stream;
 
 /// The key of a request that holds what is the inferlet's own.

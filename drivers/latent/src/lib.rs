@@ -64,7 +64,6 @@ mod sampler;
 pub mod stage;
 mod start;
 mod tile;
-mod upscale;
 mod video;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
@@ -997,11 +996,6 @@ async fn serve_image(
     stage: &impl stage::Stage,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (mut req, form) = image_request(incoming, http).await?;
-    if req.upscale.is_some() {
-        let (png, size) = (upscale::draw(&req, &form).await).map_err(Failed::into_error)?;
-        let body = images::body(incoming.time, &[png], size, None);
-        return Ok(compat::reply(&body));
-    }
     let stated = sampling().map_err(ApiError::openai_server)?;
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
@@ -1134,7 +1128,7 @@ pub enum Failed {
 }
 
 impl Failed {
-    fn into_error(self) -> ApiError {
+    pub fn into_error(self) -> ApiError {
         match self {
             Failed::Refused(error) => error,
             Failed::Broke(why) => ApiError::openai_server(why),
