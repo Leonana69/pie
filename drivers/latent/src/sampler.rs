@@ -98,6 +98,8 @@ pub struct Stream {
     pub decl: model::LaneDecl,
     pub sample: Option<Sample>,
     pub given: Vec<(String, Channel)>,
+    /// The switches it is laid by past its reading and its stream.
+    pub switches: Vec<(&'static str, &'static str)>,
 }
 
 /// The denoiser's streams that bind inputs, as the model states them (its
@@ -120,6 +122,7 @@ pub fn streams(
             decl,
             sample,
             given: Vec::new(),
+            switches: Vec::new(),
         });
     }
     Ok(streams)
@@ -489,6 +492,9 @@ fn bind_part(
         for (s, stream) in d.streams.iter().enumerate() {
             let at = pos * per + s as u32;
             on(pass, at, reading, &stream.name)?;
+            for (switch, value) in &stream.switches {
+                pass.switch(at, switch, value)?;
+            }
             pass.group(at, pos)?;
             for control in under {
                 control.on(pass, at)?;

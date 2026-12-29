@@ -36,7 +36,11 @@
 //! states (`stream_rows`), reading a latent of its own in rows, is denoised
 //! beside the picture, as many rows as stated. With `trace: true` the reply
 //! carries what was handed the host ([`Trace`]), recorded as
-//! text-to-media records it.
+//! text-to-media records it. Another inferlet draws by the same loop with more
+//! laid beside each picture ([`stage`]).
+
+// (an inferlet that takes this crate for its loop leaves the rest of it out)
+#![cfg_attr(not(feature = "driver"), allow(dead_code, unused_imports))]
 
 use std::collections::BTreeMap;
 
@@ -57,6 +61,7 @@ mod preview;
 mod reference;
 mod restore;
 mod sampler;
+pub mod stage;
 mod start;
 mod tile;
 mod upscale;
@@ -354,6 +359,7 @@ fn is_form(req: &inferlet::Request) -> bool {
     })
 }
 
+#[cfg(feature = "driver")]
 #[inferlet::driver]
 async fn serve(
     req: inferlet::Request,
@@ -378,7 +384,7 @@ async fn serve(
     }
     let template = template::stated(&meta, &args).map_err(ApiError::openai_server)?;
     match modality {
-        Modality::Image => serve_image(&incoming, &req, &template).await,
+        Modality::Image => serve_image(&incoming, &req, &template, &stage::Plain).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
         Modality::Video => serve_video(&incoming, &template).await,
     }
@@ -988,6 +994,7 @@ async fn serve_image(
     incoming: &Incoming,
     http: &inferlet::Request,
     template: &PromptTemplate,
+    stage: &impl stage::Stage,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (mut req, form) = image_request(incoming, http).await?;
     if req.upscale.is_some() {
@@ -1042,6 +1049,7 @@ async fn serve_image(
         &req,
         (&pictures, start, looks, controls),
         template,
+        stage,
         steps,
         guidance,
         stream.as_mut(),
@@ -1120,7 +1128,7 @@ fn streamed(stated: bool) -> std::result::Result<(), ApiError> {
 
 /// Why a generation stopped: a request the deployment cannot carry, or a
 /// failure of the model's.
-enum Failed {
+pub enum Failed {
     Refused(ApiError),
     Broke(String),
 }
@@ -1196,6 +1204,7 @@ async fn generate(
         Option<control::Opened>,
     ),
     template: &PromptTemplate,
+    stage: &impl stage::Stage,
     steps: u32,
     guidance: f32,
     mut stream: Option<&mut preview::Stream>,
@@ -1305,7 +1314,8 @@ async fn generate(
     let mut lat = [1, lh, lw, c];
     let mut n = lh * lw;
     let fills = controls.as_ref().map(control::Opened::fills);
-    with_loras(&req.loras, &fills.unwrap_or_default())?;
+    let loras = [req.loras.clone(), stage.loras()].concat();
+    with_loras(&loras, &fills.unwrap_or_default())?;
     let mut sched = schedule_of(asked_sampler, steps, n).await?;
     if start.is_some() {
         let run = compat::start::steps_run(sched.steps(), req.strength);
@@ -1324,6 +1334,7 @@ async fn generate(
             decl: context,
             sample: None,
             given: Vec::new(),
+            switches: Vec::new(),
         },
         sampler::Stream {
             name: "latents".into(),
@@ -1334,6 +1345,7 @@ async fn generate(
                 velocity: "velocity".into(),
             }),
             given: Vec::new(),
+            switches: Vec::new(),
         },
     ];
     // A stream whose rows beside a picture the model's latent states
@@ -1377,7 +1389,17 @@ async fn generate(
             std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
         })
         .collect();
-    let made = sampler::prompted(&pipe, &streams, template, &texts, req.clip_skip, &mut trace)?;
+    let own: Vec<_> = (texts.iter())
+        .filter_map(|text| stage.read(&pipe, text).transpose())
+        .collect::<std::result::Result<_, _>>()?;
+    let made = if own.is_empty() {
+        sampler::prompted(&pipe, &streams, template, &texts, req.clip_skip, &mut trace)?
+    } else {
+        let read = own.into_iter().map(|(rows, count)| {
+            BTreeMap::from([("context".to_string(), rows), ("length".to_string(), count)])
+        });
+        read.collect()
+    };
     let (mut made, zeroed) = beside_zeros(made, zeros);
     // (the picture's `[height, width]`, where the denoiser reads it)
     let size = Channel::from_shaped([2], [height as f32, width as f32]);
@@ -1422,6 +1444,7 @@ async fn generate(
                     ),
                     (reference::STREAM.into(), Channel::from([k as f32])),
                 ],
+                switches: Vec::new(),
             });
         }
         if let Some(trace) = &mut trace {
@@ -1430,6 +1453,7 @@ async fn generate(
                 .extend(pictures.iter().map(|_| "vae.encode".into()));
         }
     }
+    streams.extend(stage.lanes(&pipe, (width, height)).await?);
     if let Some(trace) = &mut trace {
         trace.seeds = (0..req.n).map(|i| req.seed + i).collect();
         trace.guidance = guidance;
