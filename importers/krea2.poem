@@ -4,8 +4,9 @@
 
 load("./lib/codec.poem", "told", "weight")
 load("../models/krea2.poem", "config")
-load("./lib/staged.poem", "reads", "via")
+load("./lib/staged.poem", "reads")
 load("./lib/upscale.poem", "read_upscaler")
+load("./qwen3_vl.poem", "read_tower")
 
 def read_conv(reads, cv, stem):
     name = stem + ".weight"
@@ -156,12 +157,17 @@ def checkpoints_of(c):
         if has_prefix("vae."):
             read_vae(reads, m.vae, c.latent_ch)
 
+    def read_all(b, m, p):
+        read(reads(b), m, p)
+        if c.vision:
+            read_tower(b, m.tower, "te.model.visual.", False)
+
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda chk: has("dit.txtfusion.projector.weight") or has("txtfusion.projector.weight"),
-            extra = via(lambda reads, m: read(reads, m, "dit." if has("dit.txtfusion.projector.weight") else "")),
+            extra = lambda b, m: read_all(b, m, "dit." if has("dit.txtfusion.projector.weight") else ""),
         ),
     ]
 

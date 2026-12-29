@@ -9,6 +9,11 @@
 # rest of its DiT's and its text encoder's projections and table `proj`; the
 # VAE states its own dtypes. Read from
 # Comfy-Org's single file, bare or prefixed (`dit.`, `te.`, `vae.`).
+# Of `vision` (`-a vision=1`, at its import and where it is served) it holds
+# its text encoder's own vision tower, Qwen3-VL's (`qwen3_vl.poem`'s): a
+# prompt's stills are read where its tokens place them, by M-RoPE, each
+# DeepStack merger's rows added after the layer of its index and before that
+# layer is tapped.
 
 load("./lib/elemwise.poem", "add_bias", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -19,6 +24,7 @@ load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
+load("./qwen3_vl.poem", "IMAGE", "vision_tower")
 
 def fusion_block(dim, head_dim, inter, eps):
     """Unmodulated gated-attention SwiGLU block used in TextFusion refiner stages (sequence attention)."""
@@ -250,6 +256,8 @@ def denoiser(c):
     return module(s, forward)
 
 def te_layer(c, kv):
+    """A layer of the text encoder: M-RoPE where it reads stills (`c.vision`),
+    by which a row of text stands where it did."""
     hidden = c.te_hidden
     hd = c.te_head_dim
     q_w = c.te_q_heads * hd
@@ -271,7 +279,8 @@ def te_layer(c, kv):
     def forward(s, y, arm, plan, positions):
         pages = arm.kv(s.kv)
         x = s.attn_norm(y)
-        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, rotary.full(), k = s.k_norm(s.k(x)))
+        mode = rotary.mrope(c.te_mrope, "interleaved", hd) if c.vision else rotary.full()
+        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, mode, k = s.k_norm(s.k(x)))
         ops.attn.kv_append(k, s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
         o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
         y = residual_add(s.o(o), y)
@@ -280,7 +289,8 @@ def te_layer(c, kv):
     return module(s, forward)
 
 def text_encoder(c, kv):
-    """Qwen3-VL 4B text encoder tapping `c.te_taps` layers for Krea-2 TextFusion."""
+    """Qwen3-VL 4B text encoder tapping `c.te_taps` layers for Krea-2
+    TextFusion, given its vision tower (`tower`) where it reads stills."""
     taps = c.te_taps
     n_layers = taps[-1]
     s = struct(
@@ -288,13 +298,26 @@ def text_encoder(c, kv):
         layers = [te_layer(c, kv) for _ in range(n_layers)],
     )
 
-    def forward(s, arm):
+    # Of the arm `read` picks; a still's rows are those of it that are media.
+    def forward(s, inputs, read, tower):
+        arm = inputs.on(read)
+        stills = read & fact.media
+
+        def laid(rows, over):
+            return ops.gather.scatter_live_rows(rows.on(stills), arm.patch_routes().on(stills), over.on(stills)).everywhere().on(read)
+
         plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
-        positions = arm.positions()
+        positions = arm.mrope_positions() if tower else arm.positions()
         y = s.embed(arm.tokens())
+        stacked = []
+        if tower:
+            seen, stacked = tower(arm)
+            y = laid(seen, y)
         rows = []
         for l, layer in enumerate(s.layers):
             y = layer(y, arm, plan, positions)
+            if l < len(stacked):
+                y = residual_add(laid(stacked[l], ops.elemwise.scale(0.0, y)), y)
             if l + 1 in taps:
                 rows.append(y)
                 if l + 1 == taps[-1]:
@@ -398,6 +421,7 @@ def krea2(c, kv = dtype.bf16):
         tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c),
         te = text_encoder(c, kv),
+        tower = vision_tower(c.te_vision, c.te_hidden) if c.vision else None,
         vae = vae(c),
         upscaler = upscalers(c.upscaler),
     )
@@ -408,7 +432,7 @@ def krea2(c, kv = dtype.bf16):
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, f32(exp(c.mu)), TRAIN_STEPS)
-        s.te(reading("text"))
+        s.te(inputs, fact.switch("reading", "text"), s.tower)
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
         if c.upscaler:
@@ -420,11 +444,13 @@ def krea2(c, kv = dtype.bf16):
     # text encoder and the VAE stay wide. Krea publishes no quantized export
     # of Krea-2: the set is ours, the usual one.
     def precisions(target):
-        return {"proj": compute(target)}
+        return dict({"proj": compute(target)}, **({"tower": compute(target)} if c.vision else {}))
 
     return program(
         s,
         forward,
+        parts = {"vision": "tower"} if c.vision else {},
+        media = {"vision": IMAGE} if c.vision else {},
         precisions = precisions,
         slots = upscaler_slots(c.upscaler),
         # Over an MXFP8 release, MXFP8 activations in blocks of 32.
@@ -494,6 +520,11 @@ SIZES = {
         largest_source = "krea-ai/krea-2@db3984fb README.md:56,73 (1k ~ 2k resolution)",
         # Whether it holds an upscaler (`-a upscaler=1`).
         upscaler = 0,
+        # Whether its text encoder reads stills (`-a vision=1`): Qwen3-VL 4B's
+        # tower, and the sections its M-RoPE turns by.
+        vision = 0,
+        te_vision = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096, grid_side = 48, deepstack = [5, 11, 17], eps = 1e-6),
+        te_mrope = [24, 20, 20],
         layers = 36,
         vocab = 151936,
         dim = 6144,
