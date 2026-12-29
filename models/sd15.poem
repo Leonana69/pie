@@ -28,6 +28,7 @@ load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "look_blocks", "unet", "unet_grid")
+load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sd15(c, kv = None):
@@ -72,6 +73,7 @@ def sd15(c, kv = None):
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
         vae = autoencoder(),
         vaes = named_vaes(c.vaes, autoencoder),
+        upscaler = upscalers(c.upscaler),
         tokenizer = CLIP_L_TOKENIZER,
     )
 
@@ -80,7 +82,7 @@ def sd15(c, kv = None):
         # context K/V projection and its lanes' embeddings) run contiguously
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
         looks = ["look"] if seen else []
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []))
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []) + (["upscale"] if c.upscaler else []))
         switch("stream", ["context", "latents"] + looks)
         clip_skip_switch(clip_skips("hidden"))
         for n in range(c.controls):
@@ -94,6 +96,8 @@ def sd15(c, kv = None):
         if c.controls:
             control_hints(s.control, reading("control"), made_for(c.largest * c.largest))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     # (all but the blocks that carry a picture's layout, the deepest down
     # stage's that attend and the middle's, as InstantStyle's
@@ -106,7 +110,7 @@ def sd15(c, kv = None):
     return program(
         s,
         forward,
-        slots = control_slots(c.controls),
+        slots = control_slots(c.controls) + upscaler_slots(c.upscaler),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -177,6 +181,8 @@ SIZES = {
         look = "",
         # The most ControlNets a picture is drawn under (`-a controls=1`).
         controls = 0,
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

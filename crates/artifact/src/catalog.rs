@@ -339,6 +339,13 @@ pub fn control_entries() -> Vec<String> {
     importing("controls")
 }
 
+/// The entries whose importer reads an upscaler in a file of its own
+/// ([`poem::star::Program::import_slot`]).
+#[must_use]
+pub fn upscaler_entries() -> Vec<String> {
+    importing("upscalers")
+}
+
 /// The entries whose importer defines `reader`.
 fn importing(reader: &str) -> Vec<String> {
     let defines = format!("def {reader}(");

@@ -21,6 +21,7 @@ load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "trained_range_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "published", "sized")
 load("./lib/text_tokenizers.poem", "MOSS_IMAGE_TOKENIZER")
+load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 load("./qwen35.poem", "decoder_layer")
 
 # The position axes a row is placed on: a reference's, a frame's, a height's
@@ -227,10 +228,11 @@ def moss_image(c, kv = dtype.bf16):
         dit = denoiser(c),
         te = text_encoder(c, kv),
         vae = vae(c),
+        upscaler = upscalers(c.upscaler),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + (["upscale"] if c.upscaler else []))
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -238,6 +240,8 @@ def moss_image(c, kv = dtype.bf16):
         trained_range_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS, snapped = True)
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     # Imported to a target, the DiT blocks' projections and the text
     # encoder's are held at it: those Comfy-Org's int8 repackage quantizes
@@ -251,6 +255,7 @@ def moss_image(c, kv = dtype.bf16):
         s,
         forward,
         precisions = precisions,
+        slots = upscaler_slots(c.upscaler),
         meta = published(c, {
             # Its release tokenizes the whole chat, cut at its end to 4096
             # ids, and reads each prompt alone, unpadded (pipeline
@@ -291,6 +296,8 @@ SIZES = {
         # Its largest picture, 4 MP (2K): OpenMOSS/MOSS-Image USERGUIDE.md:7.
         largest = 2048 * 2048,
         largest_source = "OpenMOSS/MOSS-Image USERGUIDE.md:7 (0.25M, 512x512, to 4M, 2K)",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 42,
         refiners = 2,
         dim = 3072,

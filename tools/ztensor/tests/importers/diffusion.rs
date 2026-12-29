@@ -827,7 +827,14 @@ fn a_control_by_itself_is_what_a_slot_holds() {
     for entry in ["sdxl.poem", "sd15.poem"] {
         for (makers, kept_at) in [(false, ""), (true, "control_model."), (true, "")] {
             let held = control_spelled(entry, makers, kept_at).written();
-            reads_slot(entry, &["controls=2"], &held, "control.0", false);
+            reads_slot(
+                entry,
+                &["controls=2"],
+                &held,
+                "controls",
+                "control.0",
+                false,
+            );
         }
     }
 }
@@ -861,8 +868,75 @@ fn a_union_control_holds_the_part_of_a_slot_others_leave_out() {
             put(&format!("{stem}.bias"), &[wide]);
         }
         let held = held.written();
-        reads_slot("sdxl.poem", &["controls=2"], &held, "control.0", true);
+        reads_slot(
+            "sdxl.poem",
+            &["controls=2"],
+            &held,
+            "controls",
+            "control.0",
+            true,
+        );
     }
+}
+
+/// An upscaler of each depth by itself, by BasicSR's names, under `params_ema.` or under nothing,
+/// and by those of the ESRGAN before it: all of it is read, onto every weight of the slot of its
+/// depth, by every family that holds one.
+#[test]
+fn an_upscaler_by_itself_is_what_a_slot_holds() {
+    for entry in [
+        "sdxl.poem",
+        "sd15.poem",
+        "krea2.poem",
+        "moss_image.poem",
+        "anima.poem",
+        "flux2.poem",
+    ] {
+        for (slot, blocks) in [("deep", 23), ("shallow", 6)] {
+            for (counted, kept_at) in [(false, ""), (false, "params_ema."), (true, "")] {
+                let held = upscaler_spelled(blocks, counted, kept_at).written();
+                let slot = format!("upscaler.{slot}");
+                reads_slot(entry, &["upscaler=1"], &held, "upscalers", &slot, true);
+            }
+        }
+    }
+}
+
+/// An ESRGAN of `blocks`: its layers named under `kept_at`, or, `counted`, in the order they run.
+fn upscaler_spelled(blocks: u64, counted: bool, kept_at: &str) -> Tensors {
+    let mut held = Tensors(Vec::new());
+    let mut put = |named: String, in_order: String, wide: [u64; 2]| {
+        let name = if counted {
+            in_order
+        } else {
+            format!("{kept_at}{named}")
+        };
+        let [to, from] = wide;
+        held.put_as(format!("{name}.weight"), &[to, from, 3, 3], "F32");
+        held.put_as(format!("{name}.bias"), &[to], "F32");
+    };
+    put("conv_first".into(), "model.0".into(), [64, 3]);
+    for block in 0..blocks {
+        for dense in 1..=3 {
+            for conv in 1..=5 {
+                put(
+                    format!("body.{block}.rdb{dense}.conv{conv}"),
+                    format!("model.1.sub.{block}.RDB{dense}.conv{conv}.0"),
+                    [if conv == 5 { 64 } else { 32 }, 64 + 32 * (conv - 1)],
+                );
+            }
+        }
+    }
+    put(
+        "conv_body".into(),
+        format!("model.1.sub.{blocks}"),
+        [64, 64],
+    );
+    put("conv_up1".into(), "model.3".into(), [64, 64]);
+    put("conv_up2".into(), "model.6".into(), [64, 64]);
+    put("conv_hr".into(), "model.8".into(), [64, 64]);
+    put("conv_last".into(), "model.10".into(), [3, 64]);
+    held
 }
 
 /// A ControlNet of the program `entry`: by its makers' names (`makers`) under

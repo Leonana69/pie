@@ -343,19 +343,26 @@ pub fn slotted(arch: &str, args: &[&str]) -> Vec<poem_ir::Param> {
         .collect()
 }
 
-/// Reads `release`, a file of what the first slot of the program `models/<arch>` makes of `args`
-/// holds, and asserts each of its weights is read, once, onto all those of `slot` and no other:
-/// where it is `whole`, those of the part a file may leave out among them.
-pub fn reads_slot(arch: &str, args: &[&str], release: &Release, slot: &str, whole: bool) {
+/// Reads `release`, a file of what `slot` of the program `models/<arch>` makes of `args` holds, by
+/// its importer's `reader`, and asserts each of its weights is read, once, onto all those of the
+/// slot and no other: where it is `whole`, those of the part a file may leave out among them.
+pub fn reads_slot(
+    arch: &str,
+    args: &[&str],
+    release: &Release,
+    reader: &str,
+    slot: &str,
+    whole: bool,
+) {
     let program = program(arch, args);
-    assert_eq!(program.slots().first().map(String::as_str), Some(slot));
+    assert!(program.slots().iter().any(|held| held == slot));
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
-    let contract = (program.import_slot(&source, &Knobs::default()))
+    let contract = (program.import_slot(&source, reader, &Knobs::default()))
         .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"))
         .expect("the importer reads a slot");
     let landed: BTreeSet<&str> = contract.tensors.iter().map(|t| t.name.as_str()).collect();
     let slots = slotted(arch, args);
-    let first = slots
+    let of_slot = slots
         .iter()
         .filter(|param| whole || param.placement == poem_ir::ParamPlacement::Slot)
         .map(|param| param.name.as_str())
@@ -363,7 +370,7 @@ pub fn reads_slot(arch: &str, args: &[&str], release: &Release, slot: &str, whol
             name.strip_prefix(slot)
                 .is_some_and(|name| name.starts_with('.'))
         });
-    assert_eq!(landed, first.collect(), "{arch} {args:?}");
+    assert_eq!(landed, of_slot.collect(), "{arch} {args:?}");
     let mut read = BTreeSet::new();
     for tensor in &contract.tensors {
         tensor.expr.visit(&mut |node| {

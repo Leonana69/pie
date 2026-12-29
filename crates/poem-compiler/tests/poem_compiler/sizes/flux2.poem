@@ -29,6 +29,7 @@ SIZES["mini"] = struct(
     vae_blocks = [32, 32, 32, 32],
     vae_layers_per_block = 1,
     vae_groups = 8,
+    upscaler = 0,
     tokenizer = QWEN3_TEXT_TOKENIZER,
     text = None,
     wide = ["text"],

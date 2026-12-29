@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use checkpoint::file::pieces::Pieces;
-use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY, LORA_KEY};
+use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY, LORA_KEY, UPSCALER_KEY};
 use runtime::engine::load::Platform;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,8 @@ pub enum Kind {
     Lora,
     /// A ControlNet.
     ControlNet,
+    /// What makes a finished picture larger.
+    Upscaler,
     /// A VAE by itself.
     Vae,
     /// An IP-Adapter, which draws in the look of a picture.
@@ -314,6 +316,10 @@ fn beside_a_model(source: &str, path: &Path) -> Option<Checked> {
         };
         return Some(taken(checked, fits));
     }
+    if crate::upscaler::is_upscaler(&metadata) {
+        let fits = crate::upscaler::told(&opened()?, &metadata);
+        return Some(taken(blank(source, Kind::Upscaler), fits));
+    }
     let some = |fits: Vec<String>, what: &str| match fits.is_empty() {
         true => Err(anyhow::anyhow!(
             "no model here takes {what} of another file"
@@ -352,10 +358,17 @@ fn beside_a_model(source: &str, path: &Path) -> Option<Checked> {
     })
 }
 
-/// What an import of a LoRA or a ControlNet wrote at `path`, by what it says
+/// What an import of a LoRA, a ControlNet or an upscaler wrote at `path`, by what it says
 /// of itself; `None` for a model.
 fn imported(source: &str, path: &Path) -> Option<Checked> {
     let held = checkpoint::file::zt::read_attributes(path).ok()?;
+    if held.contains_key(UPSCALER_KEY) {
+        return Some(Checked {
+            verdict: Verdict::Ready,
+            fits: crate::upscaler::fits(),
+            ..blank(source, Kind::Upscaler)
+        });
+    }
     let (kind, made_for) = [(Kind::Lora, LORA_KEY), (Kind::ControlNet, CONTROL_KEY)]
         .into_iter()
         .find_map(|(kind, key)| Some((kind, held.get(key)?)))?;

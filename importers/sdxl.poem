@@ -10,6 +10,7 @@ load("./lib/codec.poem", "told")
 load("../models/sdxl.poem", "config")
 load("./lib/look.poem", "read_look")
 load("./lib/staged.poem", "reads", "via")
+load("./lib/upscale.poem", "read_upscaler")
 load("./lib/unet2d.poem", "diffusers_names", "read_control", "read_unet", "stability_names")
 load("../models/lib/vae.poem", "vae_names")
 
@@ -204,6 +205,11 @@ def controls(b, s, m):
     """A ControlNet of the family in a file of its own, as what the model `m`
     holds in its first slot."""
     read_control(reads(b), s.control[0])
+
+def upscalers(b, s, m):
+    """An upscaler in a file of its own, as what the model `m` holds in the
+    slot of its depth."""
+    read_upscaler(reads(b), s.upscaler)
 
 def loras(b, s, m):
     """The names a LoRA of the family gives the weights it adds to: each

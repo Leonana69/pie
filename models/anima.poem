@@ -27,6 +27,7 @@ load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigm
 load("./lib/sizes.poem", "default_voxels", "published", "sized")
 load("./lib/text_encoders.poem", "encoding")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER", "T5_TOKENIZER")
+load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 
 # The side of the square of latents a token is.
 PATCH = 2
@@ -289,10 +290,11 @@ def anima(c):
         adapter = adapter(c),
         te = text_encoder(c),
         vae = vae(c),
+        upscaler = upscalers(c.upscaler),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + (["upscale"] if c.upscaler else []))
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -301,6 +303,8 @@ def anima(c):
         s.adapter(reading("text_2"), words, s.te(words))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     # Imported to a target, the DiT blocks' attention projections and MLPs
     # are held at it; their modulations, the embedders, the final layer, the
@@ -314,6 +318,7 @@ def anima(c):
         s,
         forward,
         precisions = precisions,
+        slots = upscaler_slots(c.upscaler),
         meta = published(c, {
             # A prompt's context is its adapter's rows, a T5 piece each, read
             # beside its Qwen rows; neither is padded, and an empty prompt is
@@ -372,6 +377,8 @@ def anima_of(blocks):
         sampling = {"steps": 30, "guidance": 4.5, "size": {"width": 1024, "height": 1024}},
         largest = 1536 * 1536,
         largest_source = "circlestone-labs/Anima README.md (512^2 to 1536^2 pixels)",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = blocks,
         dit_layers = blocks,
         dim = 2048,

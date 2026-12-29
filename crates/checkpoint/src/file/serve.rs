@@ -42,6 +42,11 @@ pub const CONTROL_KEY: &str = "pie_control";
 /// and states none.
 pub const CONTROL_KINDS_KEY: &str = "pie_control_kinds";
 
+/// The artifact attribute of an upscaler, naming the slot it is laid in
+/// (`upscaler.deep`), which every family that holds one states alike: it holds
+/// that slot's weights, and no more of a model.
+pub const UPSCALER_KEY: &str = "pie_upscaler";
+
 /// The attribute of a stored weight an import joined from several of its
 /// program's: their names (`legs`), in the order their rows lie, and the
 /// `axis` those rows run along.

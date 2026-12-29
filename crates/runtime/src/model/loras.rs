@@ -47,22 +47,37 @@ pub(crate) fn reset() {
 enum Kind {
     Lora,
     Control,
+    Upscaler,
 }
 
+/// What the slots an upscaler is laid in are named under, in every model that
+/// holds one (`models/lib/upscale.poem`).
+const UPSCALERS: &str = "upscaler.";
+
 impl Kind {
+    /// What the slot `slot` is laid from.
+    fn of_slot(slot: &str) -> Kind {
+        match slot.starts_with(UPSCALERS) {
+            true => Kind::Upscaler,
+            false => Kind::Control,
+        }
+    }
+
     fn said(self) -> &'static str {
         match self {
             Kind::Lora => "LoRA",
             Kind::Control => "ControlNet",
+            Kind::Upscaler => "upscaler",
         }
     }
 
     /// Whether the artifact `file` is one, as `ztensor import` marks it.
     fn holds(self, file: &Path) -> bool {
-        use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY, is_artifact};
+        use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY, UPSCALER_KEY, is_artifact};
         let mark = match self {
             Kind::Lora => LORA_KEY,
             Kind::Control => CONTROL_KEY,
+            Kind::Upscaler => UPSCALER_KEY,
         };
         is_artifact(file)
             && checkpoint::file::zt::read_attributes(file).is_ok_and(|held| held.contains_key(mark))
@@ -153,7 +168,7 @@ impl One {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Set {
     loras: Vec<One>,
-    /// Each slot laid, by its name, and the ControlNet in it.
+    /// Each slot laid, by its name, and the ControlNet or upscaler in it.
     fills: Vec<(String, One)>,
 }
 
@@ -173,7 +188,7 @@ impl Set {
             return Ok(Set::default());
         }
         let dir = DIR.get().ok_or(
-            "this server reads no LoRAs or ControlNets: its config names no folder of them \
+            "this server reads no LoRAs, ControlNets or upscalers: its config names no folder of them \
              (`[runtime] loras_dir`)",
         )?;
         Set::among(&dir, asked, fills)
@@ -188,9 +203,10 @@ impl Set {
         let mut laid: Vec<(String, One)> = Vec::with_capacity(fills.len());
         for (slot, name, kind) in fills {
             if laid.iter().any(|(other, _)| other == slot) {
-                return Err(format!("`{slot}` is asked to hold two ControlNets"));
+                let said = Kind::of_slot(slot).said();
+                return Err(format!("`{slot}` is asked to hold two {said}s"));
             }
-            let one = One::among(&files, Kind::Control, name, 1.0)?;
+            let one = One::among(&files, Kind::of_slot(slot), name, 1.0)?;
             if let Some(why) = other_kind(name, &one.file, kind.as_deref()) {
                 return Err(why);
             }
@@ -389,7 +405,7 @@ async fn lay(set: Set) -> Result<()> {
             Some(::engine::Error::Unsupported { engine, .. }) => {
                 anyhow::bail!(
                     "[invalid_request] the {engine} engine merges no LoRA into a model and lays \
-                     no ControlNet in one"
+                     nothing in a slot of one"
                 )
             }
             Some(::engine::Error::Invalid(why)) if key.is_some() => {
@@ -398,7 +414,7 @@ async fn lay(set: Set) -> Result<()> {
             Some(&::engine::Error::DoesNotFit { needed, room, .. }) if key.is_some() => {
                 let gb = |bytes: u64| bytes as f64 / 1e9;
                 anyhow::bail!(
-                    "[never_fits] what these LoRAs change and these ControlNets hold takes {:.1} \
+                    "[never_fits] what these LoRAs change and what is laid beside them takes {:.1} \
                      GB, and the device \
                      has room for {:.1} GB",
                     gb(needed),
@@ -550,12 +566,13 @@ mod tests {
             let asked: Vec<_> = asked.iter().map(|(n, s)| (n.to_string(), *s)).collect();
             Set::among(&dir, &asked, &[])
         };
-        use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY, LORA_KEY};
+        use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY, LORA_KEY, UPSCALER_KEY};
         assert!(of(&[("ink", 1.0)]).unwrap_err().contains("holds none"));
         laid("model", None);
         laid("ink", Some(LORA_KEY));
         laid("pixel", Some(LORA_KEY));
         laid("pose", Some(CONTROL_KEY));
+        laid("larger", Some(UPSCALER_KEY));
         assert_eq!(of(&[("ink", 1.0)]).unwrap().loras.len(), 1);
         // In either order one set, and what is at no strength is not in it.
         let both = of(&[("ink", 1.0), ("pixel", 0.5)]).unwrap();
@@ -589,6 +606,9 @@ mod tests {
         assert_ne!(first.key(), second.key());
         let why = filled(&[("control.0", "ink")]).unwrap_err();
         assert!(why.contains("no ControlNet `ink`") && why.contains("holds `pose`"));
+        filled(&[("upscaler.deep", "larger")]).unwrap();
+        let why = filled(&[("upscaler.deep", "pose")]).unwrap_err();
+        assert!(why.contains("no upscaler `pose`") && why.contains("holds `larger`"));
         let twice = filled(&[("control.0", "pose"), ("control.0", "pose")]);
         assert!(twice.unwrap_err().contains("two ControlNets"));
         // One of many kinds is told its picture's, and any other none.

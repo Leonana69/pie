@@ -59,6 +59,7 @@ mod restore;
 mod sampler;
 mod start;
 mod tile;
+mod upscale;
 mod video;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
@@ -989,6 +990,11 @@ async fn serve_image(
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (mut req, form) = image_request(incoming, http).await?;
+    if req.upscale.is_some() {
+        let (png, size) = (upscale::draw(&req, &form).await).map_err(Failed::into_error)?;
+        let body = images::body(incoming.time, &[png], size, None);
+        return Ok(compat::reply(&body));
+    }
     let stated = sampling().map_err(ApiError::openai_server)?;
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);

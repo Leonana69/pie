@@ -1,0 +1,105 @@
+# What makes a finished picture larger (`load("//lib/upscale.poem",
+# "upscale")`): an ESRGAN, Real-ESRGAN's RRDBNet (Wang et al., arXiv
+# 1809.00219 and 2107.10833; BasicSR's `rrdbnet_arch.py`), that reads a
+# picture's pixels and none of the model's own weights. Of `-a upscaler=1` a
+# diffusion model holds one beside its own parts, laid while it is served from
+# a file of its own (`ztensor import` of one): one file serves every family,
+# and a picture is made larger without another model being loaded.
+#
+# It computes in f16, as its makers' code runs it on a GPU: in bf16 its 23
+# blocks' sums leave a picture eight times as far from f32's.
+
+load("//lib/nn.poem", "conv3d")
+
+# The networks a program holds a slot of, by the name of their field: how many
+# blocks each is deep. A file is laid in the one it is as deep as.
+DEPTHS = {
+    # RealESRGAN_x4plus, and what others trained in its shape (4x-UltraSharp).
+    "deep": 23,
+    # RealESRGAN_x4plus_anime_6B.
+    "shallow": 6,
+}
+
+# Every one of them makes a picture 4 times as large a side, of 64 channels
+# inside and 32 a dense layer adds.
+SCALE = 4
+_WIDTH = 64
+_GROWTH = 32
+
+# The most a side, in pixels, of the tiles a larger picture is read in, and
+# the pixels two of them share. (Past 16 pixels a tile's edge changes a
+# picture by less than a level in 255.)
+_TILE = 288
+_SHARED = 32
+
+def _conv(c_in, c_out):
+    return conv3d(c_in, c_out, 9, dtype.f16, bias = dtype.f32)
+
+def _rrdbnet(blocks):
+    """An RRDBNet `blocks` deep, its fields named as BasicSR names them."""
+    dense = lambda: [_conv(_WIDTH + i * _GROWTH, _GROWTH if i < 4 else _WIDTH) for i in range(5)]
+    s = struct(
+        conv_first = _conv(3, _WIDTH),
+        body = [[dense() for _ in range(3)] for _ in range(blocks)],
+        conv_body = _conv(_WIDTH, _WIDTH),
+        conv_up = [_conv(_WIDTH, _WIDTH) for _ in range(2)],
+        conv_hr = _conv(_WIDTH, _WIDTH),
+        conv_last = _conv(_WIDTH, 3),
+    )
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+
+    def leaky(x):
+        xf = x.cast(dtype.f32)
+        return xf.max(xf * 0.2).cast(x.dtype)
+
+    def fifth(x, onto):
+        return (x.cast(dtype.f32) * 0.2 + onto.cast(dtype.f32)).cast(x.dtype)
+
+    def forward(s, arm):
+        g = arm.grid()
+        # (a picture comes in [-1, 1], and the network reads one in [0, 1])
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = most(_TILE * _TILE))
+        x = s.conv_first((x * 0.5 + 0.5).cast(dtype.f16), g, shape3)[0]
+        first = x
+        for block in s.body:
+            into = x
+            for layers in block:
+                seen = [x]
+                for layer in layers[:-1]:
+                    seen.append(leaky(layer(ops.gather.concat_cols(seen) if len(seen) > 1 else x, g, shape3)[0]))
+                x = fifth(layers[-1](ops.gather.concat_cols(seen), g, shape3)[0], x)
+            x = fifth(x, into)
+        x = ops.elemwise.add(first, s.conv_body(x, g, shape3)[0])
+        for up in s.conv_up:
+            x, g = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
+            x = leaky(up(x, g, shape3)[0])
+        x = s.conv_last(leaky(s.conv_hr(x, g, shape3)[0]), g, shape3)[0]
+        output("pixels", x.cast(dtype.f32) * 2.0 - 1.0, grid = g)
+
+    return module(s, forward)
+
+def upscalers(count):
+    """What a program of `-a upscaler=1` holds in its state's `upscaler`: a
+    network of each depth, each an empty slot until one is laid in it. None
+    where `count` is 0."""
+    if count not in [0, 1]:
+        fail("a model holds one upscaler or none, not {}".format(count))
+    return struct(**{name: _rrdbnet(blocks) for name, blocks in DEPTHS.items()}) if count else None
+
+def upscaler_slots(count):
+    """Where that program keeps them, what lays one there while the model is
+    served."""
+    return ["upscaler." + name for name in DEPTHS] if count else []
+
+def upscaler_meta():
+    """What that program publishes of them (`meta["upscale"]`): the slots, by
+    the value of the switch `upscaler` a lane reads each by, how many times as
+    large a side they make a picture, and the tiles one is read in."""
+    return {"slots": {name: "upscaler." + name for name in DEPTHS}, "scale": SCALE, "tile": _TILE, "shared": _SHARED}
+
+def upscale(held, arm):
+    """The reading `upscale`: a picture's `pixels`, larger, by the network of
+    `held` (`upscalers`) the lane's switch `upscaler` names."""
+    switch("upscaler", list(DEPTHS))
+    for name in DEPTHS:
+        getattr(held, name)(arm.on(fact.switch("upscaler", name)))

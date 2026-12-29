@@ -259,6 +259,13 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         let opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
         return crate::control::import(&args, as_stored.as_ref(), &source, &opened, &metadata);
     }
+    // Nor an upscaler.
+    if (metadata.files.iter()).all(|file| file.format != CheckpointFormat::Zt)
+        && crate::upscaler::is_upscaler(&metadata)
+    {
+        let opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
+        return crate::upscaler::import(&args, as_stored.as_ref(), &source, &opened, &metadata);
+    }
     let onto_artifact = (args.aux.is_some() || !args.vaes.is_empty() || args.look.is_some())
         && metadata
             .files

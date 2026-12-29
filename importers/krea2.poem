@@ -5,6 +5,7 @@
 load("./lib/codec.poem", "told", "weight")
 load("../models/krea2.poem", "config")
 load("./lib/staged.poem", "reads", "via")
+load("./lib/upscale.poem", "read_upscaler")
 
 def read_conv(reads, cv, stem):
     name = stem + ".weight"
@@ -170,6 +171,11 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(c)
+
+def upscalers(b, s, m):
+    """An upscaler in a file of its own, as what the model `m` holds in the
+    slot of its depth."""
+    read_upscaler(reads(b), s.upscaler)
 
 def loras(b, s, m):
     """The names a LoRA of the family gives the weights it adds to, those of

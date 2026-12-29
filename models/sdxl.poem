@@ -30,6 +30,7 @@ load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "control_unions", "look_blocks", "unet", "unet_grid")
+load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sdxl(c, kv = dtype.bf16):
@@ -99,13 +100,14 @@ def sdxl(c, kv = dtype.bf16):
         ),
         vae = autoencoder(),
         vaes = named_vaes(c.vaes, autoencoder),
+        upscaler = upscalers(c.upscaler),
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = CLIP_G_TOKENIZER,
     )
 
     def forward(s, inputs):
         looks = ["look"] if seen else []
-        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control", "control_union"] if c.controls else []))
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control", "control_union"] if c.controls else []) + (["upscale"] if c.upscaler else []))
         switch("stream", ["context", "latents"] + looks)
         clip_skip_switch(clip_skips("split"))
         for n in range(c.controls):
@@ -121,6 +123,8 @@ def sdxl(c, kv = dtype.bf16):
             control_hints(s.control, reading("control"), made_for(c.largest * c.largest))
             control_unions(s.control, reading("control_union"), latents)
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     # (the block that reads a picture's style and little of what it shows:
     # InstantStyle, arXiv 2404.02733, section 3.2)
@@ -130,7 +134,7 @@ def sdxl(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        slots = control_slots(c.controls, union = True),
+        slots = control_slots(c.controls, union = True) + upscaler_slots(c.upscaler),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -217,6 +221,8 @@ SIZES = {
         look = "",
         # The most ControlNets a picture is drawn under (`-a controls=1`).
         controls = 0,
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

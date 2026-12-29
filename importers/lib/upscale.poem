@@ -1,0 +1,58 @@
+# An upscaler (`models/lib/upscale.poem`) read from a file of its own: by the
+# names BasicSR gives an RRDBNet's weights (Real-ESRGAN's releases, under
+# `params_ema.` in some), or by those of the ESRGAN before it, a run of layers
+# counted in order (`model.1.sub.0.RDB1.conv1.0`), by which most of the
+# upscalers people trained since are written.
+
+load("../../models/lib/upscale.poem", "DEPTHS")
+
+def _under(first):
+    """What the names of a file that holds the weight `first` start with."""
+    held = [p for p in ["", "params_ema.", "params."] if has(p + first)]
+    return held[0] if held else None
+
+def _names(depth):
+    """How the file at hand names a network `depth` blocks deep."""
+    p = _under("conv_first.weight")
+    if p != None:
+        return struct(
+            first = p + "conv_first",
+            dense = lambda b, d, c: "{}body.{}.rdb{}.conv{}".format(p, b, d + 1, c + 1),
+            body = p + "conv_body",
+            up = lambda i: "{}conv_up{}".format(p, i + 1),
+            hr = p + "conv_hr",
+            last = p + "conv_last",
+        )
+    return struct(
+        first = "model.0",
+        dense = lambda b, d, c: "model.1.sub.{}.RDB{}.conv{}.0".format(b, d + 1, c + 1),
+        body = "model.1.sub.{}".format(depth),
+        up = lambda i: "model.{}".format(3 * (i + 1)),
+        hr = "model.8",
+        last = "model.10",
+    )
+
+def read_upscaler(reads, held):
+    """The weights of the one of `held` (`upscalers`) that is as deep as the
+    file at hand."""
+    first = _names(0).dense
+    depths = [name for name in DEPTHS if has(first(DEPTHS[name] - 1, 0, 0) + ".weight") and not has(first(DEPTHS[name], 0, 0) + ".weight")]
+    if not depths:
+        fail("an upscaler is {} blocks deep".format(" or ".join([str(n) for n in DEPTHS.values()])))
+    net, names = getattr(held, depths[0]), _names(DEPTHS[depths[0]])
+
+    def conv(cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
+        reads.read(cv.bias, stem + ".bias")
+
+    conv(net.conv_first, names.first)
+    for b, block in enumerate(net.body):
+        for d, layers in enumerate(block):
+            for c, layer in enumerate(layers):
+                conv(layer, names.dense(b, d, c))
+    conv(net.conv_body, names.body)
+    for i, up in enumerate(net.conv_up):
+        conv(up, names.up(i))
+    conv(net.conv_hr, names.hr)
+    conv(net.conv_last, names.last)

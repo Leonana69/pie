@@ -1088,6 +1088,42 @@ fn a_program_of_controls_is_told_what_to_draw_by_a_picture() {
     }
 }
 
+/// A program that holds an upscaler states a slot for each depth of one and the reading that makes
+/// a picture larger; one of none holds none of it.
+#[test]
+fn a_program_of_an_upscaler_makes_a_picture_larger() {
+    for size in [
+        "sdxl(size=base_1p0",
+        "sd15(size=base",
+        "krea2(size=12b",
+        "moss_image(size=5b",
+        "anima(size=2b",
+        "flux2(size=klein_4b",
+    ] {
+        let (alone, held) = (format!("{size})"), format!("{size}, upscaler=1)"));
+        let traced = |entry: &str| {
+            (opened(entry).trace(entry, Platform::Metal, &Knobs::default()))
+                .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+        };
+        let (plain, larger) = (traced(&alone).facts, traced(&held).facts);
+        for (switch, case) in [
+            ("reading", "upscale"),
+            ("upscaler", "deep"),
+            ("upscaler", "shallow"),
+        ] {
+            assert!(plain.check(switch, case).is_err(), "{alone}: {switch}");
+            (larger.check(switch, case)).unwrap_or_else(|e| panic!("{held}: {e}"));
+        }
+        assert_eq!(meta(&opened(&alone)).get("upscale"), None);
+        let upscale = &meta(&opened(&held))["upscale"];
+        assert_eq!(upscale["scale"], 4);
+        let slots: Vec<&str> = (upscale["slots"].as_object().unwrap().values())
+            .map(|slot| slot.as_str().unwrap())
+            .collect();
+        assert_eq!(opened(&held).slots(), slots);
+    }
+}
+
 /// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
 /// model states it (`text.pad`), never left unstated.
 #[test]

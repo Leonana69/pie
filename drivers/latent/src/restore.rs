@@ -237,16 +237,18 @@ pub fn upsample_cubic(pixels: &[f32], [height, width]: [u32; 2], side: u32) -> V
 
 /// The output rows tiles still reach: from `top`, `rows` of them across
 /// `width` pixels, each pixel's weighted sum and its weights.
-struct Band {
+pub struct Band {
     top: u32,
     rows: u32,
     width: u32,
     sums: Vec<f32>,
     weights: Vec<f32>,
+    /// What is added to a value of 8 bits before it is truncated to one.
+    over: f32,
 }
 
 impl Band {
-    fn new(rows: u32, width: u32) -> Band {
+    pub fn new(rows: u32, width: u32) -> Band {
         let n = (rows * width) as usize;
         Band {
             top: 0,
@@ -254,13 +256,48 @@ impl Band {
             width,
             sums: vec![0.0; n * 3],
             weights: vec![0.0; n],
+            over: 0.0,
+        }
+    }
+
+    /// The band, each value of 8 bits the nearest rather than the release's
+    /// ([`Band::settle`]).
+    pub fn rounding(self) -> Band {
+        Band { over: 0.5, ..self }
+    }
+
+    /// Adds a tile's `values` (`[height, width, 3]`, held to [-1, 1]), its
+    /// first pixel the picture's at `[top, left]`, each side windowed as it is
+    /// at the picture's edges or not (`edges`: down, then across; near, far).
+    pub fn add(
+        &mut self,
+        values: &[f32],
+        [height, width]: [u32; 2],
+        [top, left]: [u32; 2],
+        [down, across]: [(bool, bool); 2],
+    ) {
+        let wx: Vec<f32> = (0..width)
+            .map(|i| window(width, i, across.0, across.1))
+            .collect();
+        for y in 0..height {
+            let wy = window(height, y, down.0, down.1);
+            let row = y + top - self.top;
+            for x in 0..width {
+                let weight = wy * wx[x as usize];
+                let at = (row * self.width + left + x) as usize;
+                self.weights[at] += weight;
+                for ch in 0..3 {
+                    let v = values[((y * width + x) * 3) as usize + ch].clamp(-1.0, 1.0);
+                    self.sums[at * 3 + ch] += weight * v;
+                }
+            }
         }
     }
 
     /// Writes the rows above `next` into `out` (`[height, width, 3]` of
     /// 8 bits; rows and columns past it are the padding's, left out) and
     /// moves the band to start at `next`.
-    fn settle(&mut self, next: u32, out: &mut [u8], [height, width]: [u32; 2]) {
+    pub fn settle(&mut self, next: u32, out: &mut [u8], [height, width]: [u32; 2]) {
         let done = next.saturating_sub(self.top).min(self.rows);
         for r in 0..done {
             let y = self.top + r;
@@ -273,9 +310,8 @@ impl Band {
                 for ch in 0..3 {
                     // The release's conversion: [0, 1] scaled to 8 bits,
                     // truncated.
-                    let v =
-                        ((self.sums[at * 3 + ch] / weight + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0);
-                    out[((y * width + x) * 3) as usize + ch] = v as u8;
+                    let v = (self.sums[at * 3 + ch] / weight + 1.0) * 0.5 * 255.0 + self.over;
+                    out[((y * width + x) * 3) as usize + ch] = v.clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -460,25 +496,15 @@ pub async fn draw(
             if col == 0 {
                 band.settle(top * f, &mut out, [height, width]);
             }
-            let (first_row, last_row) = (r == 0, r + 1 == tops.len());
-            let (first_col, last_col) = (col == 0, col + 1 == lefts.len());
-            let wx: Vec<f32> = (0..tile)
-                .map(|i| window(tile, i, first_col, last_col))
-                .collect();
-            for y in 0..tile {
-                let wy = window(tile, y, first_row, last_row);
-                let row = y + top * f - band.top;
-                for xx in 0..tile {
-                    let weight = wy * wx[xx as usize];
-                    let at = (row * band.width + left * f + xx) as usize;
-                    band.weights[at] += weight;
-                    for ch in 0..3 {
-                        let v =
-                            values[((y * tile + xx) * 3) as usize + ch as usize].clamp(-1.0, 1.0);
-                        band.sums[at * 3 + ch as usize] += weight * v;
-                    }
-                }
-            }
+            band.add(
+                &values,
+                [tile, tile],
+                [top * f, left * f],
+                [
+                    (r == 0, r + 1 == tops.len()),
+                    (col == 0, col + 1 == lefts.len()),
+                ],
+            );
         }
         ahead = submitted;
     }

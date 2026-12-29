@@ -4,27 +4,24 @@
 //! family's importer reads it (`controls(b, s, m)`), so what is laid while the
 //! model is served is what an import beside the model's own weights would be.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use checkpoint::contract::ModelContract;
-use checkpoint::executor::sink::MemorySink;
-use checkpoint::file::emit::{self, Object};
-use checkpoint::file::serve::{
-    CONTROL_KEY, CONTROL_KINDS_KEY, SOURCE_KEY, VERSION_KEY, is_artifact,
-};
-use checkpoint::file::zt::read_attributes;
+use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY};
 use checkpoint::file::{Metadata, RawTensor};
-use checkpoint::types::{DType, Encoding};
 use poem::star::{Knobs, Program};
 use poem::{Arg, Args};
 
-use crate::import::{ImportOptions, Outcome, Source, SpecTarget, artifact_path, pie_version};
+use crate::import::{ImportOptions, Outcome, Source, SpecTarget};
+use crate::slot;
 
-/// The bytes a weight is laid at a multiple of: a load reads each into a
-/// buffer of its own, so none is mapped where it lies.
-const ALIGN: u64 = 4096;
+const KIND: slot::Kind = slot::Kind {
+    one: "a ControlNet",
+    none: "no ControlNet",
+    key: CONTROL_KEY,
+};
 
 /// Where the file a ControlNet's makers' code writes keeps its weights.
 const KEPT_AT: &str = "control_model.";
@@ -187,7 +184,7 @@ fn read(spec: Option<&SpecTarget>, source: &ztensor::Source, metadata: &Metadata
     };
     let of = |program: &Program| -> Result<Option<Read>> {
         let contract = program
-            .import_slot(source, &Knobs::default())
+            .import_slot(source, "controls", &Knobs::default())
             .map_err(|why| anyhow!("{why}"))?;
         let Some((slot, contract)) = (program.slots().into_iter().next()).zip(contract) else {
             return Ok(None);
@@ -238,18 +235,7 @@ pub fn import(
     metadata: &Metadata,
 ) -> Result<Outcome> {
     let at = crate::ui::short_path(&source.path);
-    for (asked, option) in [
-        (args.aux.is_some(), "--aux"),
-        (!args.vaes.is_empty(), "--vae"),
-        (args.look.is_some(), "--look"),
-        (args.precision.is_some(), "--precision"),
-        (args.consume_source, "--consume-source"),
-        (args.delete_source, "--delete-source"),
-    ] {
-        if asked {
-            bail!("{at}: it is a ControlNet, and an import of one takes no `{option}`");
-        }
-    }
+    slot::takes(args, &KIND).with_context(|| at.clone())?;
     plain(metadata).with_context(|| at.clone())?;
     let started = std::time::Instant::now();
     let Read {
@@ -259,23 +245,8 @@ pub fn import(
         kinds,
     } = read(spec, opened, metadata).with_context(|| at.clone())?;
 
-    let out = match &args.out {
-        Some(out) => artifact_path(out, &source.name),
-        None => crate::import::default_out_path(&source.name),
-    };
+    let out = slot::place(args, source, &KIND)?;
     let to = crate::ui::short_path(&out);
-    // An earlier import of a ControlNet is replaced; a model, or a file of
-    // another kind, is not taken for one.
-    if out.exists() && !args.force {
-        let ours = is_artifact(&out)
-            && read_attributes(&out).is_ok_and(|held| held.contains_key(CONTROL_KEY));
-        if !ours {
-            bail!(
-                "{to} is there already and is no ControlNet: name another file with `--out`, or \
-                 replace it with `--force`"
-            );
-        }
-    }
     let what = match kinds.is_empty() {
         true => format!("{} — a ControlNet of `{arch}`", source.name),
         false => format!(
@@ -290,55 +261,12 @@ pub fn import(
         )));
     }
 
-    let plan = crate::import::compile_decode(metadata, &contract)?;
-    let base = match source.path.is_dir() {
-        true => source.path.as_path(),
-        false => source.path.parent().unwrap_or(std::path::Path::new(".")),
-    };
-    let mut landed = MemorySink::default();
-    checkpoint::executor::Execution::new(&plan, base)
-        .streaming()
-        .sink(&mut landed)
-        .run()
-        .map_err(|why| anyhow!("{at}: decoding failed: {why}"))?;
-    let mut objects = BTreeMap::new();
-    for tensor in &contract.tensors {
-        let name = &tensor.name;
-        let within = (name.strip_prefix(&slot))
-            .and_then(|name| name.strip_prefix('.'))
-            .ok_or_else(|| anyhow!("{at}: `{name}` is read, and is no weight of `{slot}`"))?;
-        let leaf = match &tensor.encoding {
-            Encoding::Raw(DType::Bf16) => ztensor::Leaf::BF16,
-            Encoding::Raw(DType::F16) => ztensor::Leaf::F16,
-            Encoding::Raw(DType::F32) => ztensor::Leaf::F32,
-            other => bail!("{at}: `{name}` lands as {other:?}, and a slot's weights are plain"),
-        };
-        let bytes =
-            (landed.tensors.get(name)).ok_or_else(|| anyhow!("{at}: `{name}` was not decoded"))?;
-        let shape = (tensor.shape.iter().flatten())
-            .map(|&side| u64::try_from(side))
-            .collect::<Result<Vec<_>, _>>()?;
-        objects.insert(within, Object::leaf(within, shape, leaf, bytes));
-    }
-    let objects: Vec<Object<'_>> = objects.into_values().collect();
-    let bytes: u64 = landed.tensors.values().map(|held| held.len() as u64).sum();
-    let mut provenance = BTreeMap::from([
-        (VERSION_KEY.to_string(), pie_version().to_string()),
-        (SOURCE_KEY.to_string(), source.origin.clone()),
-        (CONTROL_KEY.to_string(), arch),
-    ]);
+    let named = kinds.join(",");
+    let mut marks = vec![(KIND.key, arch.as_str())];
     if !kinds.is_empty() {
-        provenance.insert(CONTROL_KINDS_KEY.to_string(), kinds.join(","));
+        marks.push((CONTROL_KINDS_KEY, &named));
     }
-    emit::write(
-        &out,
-        &checkpoint::layout::Records::canonical(),
-        &provenance,
-        ALIGN,
-        &objects,
-        |_, _, _| Ok(()),
-    )
-    .map_err(|why| anyhow!("cannot write {to}: {why}"))?;
+    let bytes = slot::write(source, metadata, (&slot, &contract), &out, &marks)?;
     Ok(Outcome::did(format!(
         "imported {what}, {} in {} → {to}",
         crate::ui::bytes(bytes),

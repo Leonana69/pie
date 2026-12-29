@@ -12,6 +12,7 @@ load("../models/anima.poem", "PATCH", "config")
 load("./krea2.poem", "read_te", "read_vae")
 load("./lib/codec.poem", "told")
 load("./lib/staged.poem", "reads")
+load("./lib/upscale.poem", "read_upscaler")
 
 # What stands before the DiT's names: its trainer's `net.`, ComfyUI's, or
 # nothing.
@@ -108,6 +109,11 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     b.read_tokenizer(s.tokenizer_2, ["t5_tokenizer/tokenizer.json", "shipped:t5/tokenizer.json"])
     return checkpoints_of(config(**m.args))
+
+def upscalers(b, s, m):
+    """An upscaler in a file of its own, as what the model `m` holds in the
+    slot of its depth."""
+    read_upscaler(reads(b), s.upscaler)
 
 def loras(b, s, m):
     """The names a LoRA of the family gives the weights it adds to: the

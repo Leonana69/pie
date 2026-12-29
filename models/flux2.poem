@@ -18,6 +18,7 @@ load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
+load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
 def embedder(dim):
@@ -459,10 +460,11 @@ def flux2(c):
         dit = denoiser(c),
         te = text_encoder(c, dtype.bf16),
         vae = vae(c),
+        upscaler = upscalers(c.upscaler),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + (["upscale"] if c.upscaler else []))
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -470,6 +472,8 @@ def flux2(c):
         empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     meta = {
         # The largest picture it serves, in pixels, and the documentation
@@ -513,7 +517,7 @@ def flux2(c):
     def precisions(target):
         return {group: compute(target) for group in ["proj"] + c.wide}
 
-    return program(s, forward, precisions = precisions, meta = published(c, meta))
+    return program(s, forward, precisions = precisions, slots = upscaler_slots(c.upscaler), meta = published(c, meta))
 
 # How each release reads a prompt: padded out to 512 rows on the right,
 # each pad its tokenizer's `pad` token, the pads' keys masked in its text
@@ -556,6 +560,8 @@ SIZES = {
         # text encoder (BFL's FLUX.2-klein NVFP4 exports quantize every
         # block linear).
         wide = ["text"],
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 27,
         vocab = 151936,
         dim = 3072,
@@ -606,6 +612,8 @@ SIZES = {
         # text encoder (BFL's FLUX.2-klein NVFP4 exports quantize every
         # block linear).
         wide = ["text"],
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 27,
         vocab = 151936,
         dim = 4096,
@@ -654,6 +662,8 @@ SIZES = {
         # The groups imported to a target leaves wide beside `proj`: its
         # text stream's attention, as BFL's FLUX.2-dev NVFP4 export does.
         wide = ["text_attention"],
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 30,
         vocab = 131072,
         dim = 6144,

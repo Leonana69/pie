@@ -1629,19 +1629,20 @@ impl Program {
         slots_of(self.frozen_model().slots.to_value()).unwrap_or_default()
     }
 
-    /// The file `src` of what the program's first slot holds, read onto it by
-    /// its importer's `controls(b, s, m)`, each weight as
-    /// [`Program::import_canonical`] names it. None where the importer defines
-    /// no such reader.
+    /// The file `src` of what a slot of the program holds, read onto it by
+    /// its importer's `reader` (`controls(b, s, m)`, `upscalers(b, s, m)`), each
+    /// weight as [`Program::import_canonical`] names it. None where the
+    /// importer defines no such reader.
     pub fn import_slot(
         &self,
         src: &ztensor::Source,
+        reader: &str,
         knobs: &Knobs,
     ) -> Result<Option<ModelContract>, crate::import::Error> {
         let Some(file) = &self.importer_file else {
             return Ok(None);
         };
-        let reader = defined_by(file, &self.source, "controls").map_err(|e| {
+        let reader = defined_by(file, &self.source, reader).map_err(|e| {
             crate::import::Error::Illegible {
                 name: self.entry.clone(),
                 detail: format!("{e:#}"),
@@ -1650,7 +1651,14 @@ impl Program {
         reader
             .map(|reader| {
                 let as_stored = crate::Lowering::default();
-                self.import_reading(src, None, knobs, &as_stored, Some(reader), None)
+                let mut read =
+                    self.import_reading(src, None, knobs, &as_stored, Some(reader), None)?;
+                // (what the model states itself, of no file, is its own artifact's)
+                let slots = self.slots();
+                read.tensors.retain(|tensor| {
+                    in_slot(&slots, &tensor.name) || !tensor.expr.sources().is_empty()
+                });
+                Ok(read)
             })
             .transpose()
     }

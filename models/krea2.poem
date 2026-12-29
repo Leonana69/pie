@@ -17,6 +17,7 @@ load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
 def fusion_block(dim, head_dim, inter, eps):
@@ -398,10 +399,11 @@ def krea2(c, kv = dtype.bf16):
         dit = denoiser(c),
         te = text_encoder(c, kv),
         vae = vae(c),
+        upscaler = upscalers(c.upscaler),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + (["upscale"] if c.upscaler else []))
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -409,6 +411,8 @@ def krea2(c, kv = dtype.bf16):
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     # Imported to a target, the DiT blocks' attention projections, gates and
     # SwiGLU MLPs are held at it; the TextFusion blocks, the shared timestep
@@ -422,6 +426,7 @@ def krea2(c, kv = dtype.bf16):
         s,
         forward,
         precisions = precisions,
+        slots = upscaler_slots(c.upscaler),
         # Over an MXFP8 release, MXFP8 activations in blocks of 32.
         acts = [dtype.mxfp8a8g32],
         meta = published(c, {
@@ -487,6 +492,8 @@ SIZES = {
         # (":56", "1k ~ 2k resolution"; ":73", `--width/--height` 1024 ~ 2048).
         largest = 2048 * 2048,
         largest_source = "krea-ai/krea-2@db3984fb README.md:56,73 (1k ~ 2k resolution)",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 36,
         vocab = 151936,
         dim = 6144,

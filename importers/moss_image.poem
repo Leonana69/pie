@@ -14,6 +14,7 @@ load("../models/moss_image.poem", "config")
 load("./flux2.poem", "read_vae")
 load("./lib/codec.poem", "convrot_read", "convrot_stored", "told")
 load("./lib/staged.poem", "reads")
+load("./lib/upscale.poem", "read_upscaler")
 load("./qwen35.poem", "read_safetensors")
 
 COMFY = "dit.model.diffusion_model."
@@ -94,6 +95,11 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(config(**m.args))
+
+def upscalers(b, s, m):
+    """An upscaler in a file of its own, as what the model `m` holds in the
+    slot of its depth."""
+    read_upscaler(reads(b), s.upscaler)
 
 def loras(b, s, m):
     """The names a LoRA of the family gives the weights it adds to: the

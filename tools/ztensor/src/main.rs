@@ -8,6 +8,8 @@ mod facts;
 mod import;
 mod lora;
 mod overlay;
+mod slot;
+mod upscaler;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -69,7 +71,7 @@ enum Command {
         args: Vec<String>,
     },
 
-    /// Tell what a local file or folder is (a model, a LoRA, a ControlNet, a VAE, an IP-Adapter) and whether an import takes it.
+    /// Tell what a local file or folder is (a model, a LoRA, a ControlNet, an upscaler, a VAE, an IP-Adapter) and whether an import takes it.
     Check(CheckArgs),
 
     /// List every model architecture family supported by the catalog.
@@ -196,7 +198,7 @@ pub struct CheckArgs {
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
 
-    /// Tell only what goes with a model (a LoRA, a ControlNet, a VAE, an IP-Adapter): anything else is said to be a
+    /// Tell only what goes with a model (a LoRA, a ControlNet, an upscaler, a VAE, an IP-Adapter): anything else is said to be a
     /// model, and which one is not looked for, which takes seconds.
     #[arg(long)]
     pub beside: bool,
