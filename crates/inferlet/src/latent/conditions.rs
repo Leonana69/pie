@@ -122,17 +122,32 @@ pub(crate) fn fitted(
 }
 
 /// One text lane's prompt: as one tokenizer spells it at one length, and the
-/// lane it is read beside, where it is.
+/// lane it is read beside, where it is; and the layer its CLIP is read at,
+/// where a request names one.
 struct Spelled {
     tokens: Vec<u32>,
     last: u32,
     beside: Option<(String, Vec<u32>)>,
+    skip: Option<u32>,
 }
 
 /// Whether two encodings of a prompt are one lane, read out twice.
 fn one_lane(a: &Encoding, b: &Encoding) -> bool {
-    (&a.reading, &a.tokenizer, a.tokens, a.padded, &a.beside)
-        == (&b.reading, &b.tokenizer, b.tokens, b.padded, &b.beside)
+    (
+        &a.reading,
+        &a.tokenizer,
+        a.tokens,
+        a.padded,
+        &a.beside,
+        a.skip,
+    ) == (
+        &b.reading,
+        &b.tokenizer,
+        b.tokens,
+        b.padded,
+        &b.beside,
+        b.skip,
+    )
 }
 
 /// A prompt as the encoding `e` hands it to its reading: its ids, cut and
@@ -275,6 +290,7 @@ pub fn conditioned(
                                 tokens,
                                 last,
                                 beside,
+                                skip: e.skip,
                             };
                             lanes.push((e.reading.clone(), spelled));
                             writes.push(Vec::new());
@@ -320,11 +336,14 @@ pub fn conditioned(
         let grouped = here.len() > 1 || here.iter().any(|&l| lanes[l].1.beside.is_some());
         for (group, &l) in here.iter().enumerate() {
             let own = &lanes[l].1;
-            let beside = (own.beside.iter()).map(|(reading, ids)| (reading.as_str(), ids));
-            for (reading, ids) in beside.chain([(*reading, &own.tokens)]) {
+            let beside = (own.beside.iter()).map(|(reading, ids)| (reading.as_str(), ids, None));
+            for (reading, ids, skip) in beside.chain([(*reading, &own.tokens, own.skip)]) {
                 let lane = Lane::of(reading)?;
                 let i = indptr.len() as u32 - 1;
                 lane.switch(&pass, i)?;
+                if let Some(layer) = skip {
+                    pass.switch(i, "clip_skip", &layer.to_string())?;
+                }
                 if grouped {
                     pass.group(i, group as u32)?;
                 }

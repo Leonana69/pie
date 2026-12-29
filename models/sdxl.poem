@@ -6,8 +6,9 @@
 # epsilon-prediction DDPM schedule (scaled-linear betas, timesteps spaced
 # `leading`) as a flow the guest steps (`epsilon_sigmas`; its `denoise` reads
 # out the velocity of the noise it predicts). A prompt is both encoders'
-# penultimate rows side by side, padded to 77 tokens, and bigG's projected
-# end of text pooled (`meta["conditions"]`); its denoiser reads the picture's
+# penultimate rows side by side, padded to 77 tokens (or another layer's of
+# each, as its layer leaves them, where a request's `clip_skip` is past 2), and
+# bigG's projected end of text pooled (`meta["conditions"]`); its denoiser reads the picture's
 # `image_size` for its time ids. Its UNet's and text encoders' projections and tables are the group `proj`,
 # held at the deployment's precision; its convolutions and the VAE state their
 # own dtypes. Read from a diffusers pipeline or a bare UNet.
@@ -25,7 +26,7 @@
 load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
-load("./lib/text_encoders.poem", "clip_encoder", "encoding")
+load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "look_blocks", "unet", "unet_grid")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
@@ -78,6 +79,7 @@ def sdxl(c, kv = dtype.bf16):
             c.te1_eps,
             kv,
             readout = "split",
+            skips = clip_skips("split"),
         ),
         te2 = clip_encoder(
             c.te2_vocab,
@@ -92,6 +94,7 @@ def sdxl(c, kv = dtype.bf16):
             quick = False,
             with_proj = True,
             readout = "split",
+            skips = clip_skips("split"),
         ),
         vae = autoencoder(),
         vaes = named_vaes(c.vaes, autoencoder),
@@ -103,6 +106,7 @@ def sdxl(c, kv = dtype.bf16):
         looks = ["look"] if seen else []
         switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []))
         switch("stream", ["context", "latents"] + looks)
+        clip_skip_switch(clip_skips("split"))
         for n in range(c.controls):
             switch(control_switch(n), ["off", "on"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -150,10 +154,10 @@ def sdxl(c, kv = dtype.bf16):
             "sampling": sampling,
             "conditions": [
                 {"input": "context", "blocks": [[
-                    encoding("text", "tokenizer", c.te1_max_pos, output = "penultimate"),
-                    encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "penultimate"),
+                    encoding("text", "tokenizer", c.te1_max_pos, output = "penultimate", clip_skip = clip_skips("split")),
+                    encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "penultimate", clip_skip = clip_skips("split")),
                 ]]},
-                {"input": "pooled", "blocks": [[encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "projected", rows = "end")]]},
+                {"input": "pooled", "blocks": [[encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "projected", rows = "end", clip_skip = clip_skips("split"))]]},
             ],
         }, **beside)),
     )

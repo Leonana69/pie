@@ -6,7 +6,8 @@
 # schedule (scaled-linear betas, timesteps spaced `leading`) as a flow the
 # guest steps (`epsilon_sigmas`; its `denoise` reads out the velocity of the
 # noise it predicts). A prompt is CLIP-L's final rows, padded to its 77
-# tokens (`meta["conditions"]`). Its UNet's
+# tokens (`meta["conditions"]`), or an earlier layer's under the same final
+# norm where a request skips some (`clip_skip`). Its UNet's
 # and text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; its convolutions and the VAE state their own dtypes.
 # Read from a diffusers pipeline, a bare UNet or a single-file checkpoint.
@@ -23,7 +24,7 @@
 load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
-load("./lib/text_encoders.poem", "clip_encoder", "encoding")
+load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "look_blocks", "unet", "unet_grid")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
@@ -67,7 +68,7 @@ def sd15(c, kv = None):
         unet = unet(c, head_dims, c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default, look = seen.rows * MOST_LOOKS if seen else None),
         look = look_encoder(seen, c.context_dim) if seen else None,
         control = [control_net(c, head_dims, c.mid_transformer_depth) for _ in range(c.controls)],
-        te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
+        te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
         vae = autoencoder(),
         vaes = named_vaes(c.vaes, autoencoder),
         tokenizer = CLIP_L_TOKENIZER,
@@ -80,6 +81,7 @@ def sd15(c, kv = None):
         looks = ["look"] if seen else []
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []))
         switch("stream", ["context", "latents"] + looks)
+        clip_skip_switch(clip_skips("hidden"))
         for n in range(c.controls):
             switch(control_switch(n), ["off", "on"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -125,7 +127,7 @@ def sd15(c, kv = None):
             # (what its release's pipeline samples a plain request at: `sampling` above)
             "sampling": sampling,
             "conditions": [
-                {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
+                {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos, clip_skip = clip_skips("hidden"))]]},
             ],
         }, **beside)),
     )

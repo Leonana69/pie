@@ -272,7 +272,7 @@ pub async fn generate(
             streams[latents_at].given = laid.given;
             vec![BTreeMap::new(); texts.len()]
         }
-        None => sampler::prompted(&pipe, &streams, template, &texts, &mut None)?,
+        None => sampler::prompted(&pipe, &streams, template, &texts, None, &mut None)?,
     };
     let (made, zeroed) = crate::beside_zeros(made, zeros);
     let denoised = sampler::denoise(

@@ -25,6 +25,8 @@
 //! `{"name": ..., "image_url": ..., "strength": ..., "start": ..., "end": ...}`
 //! ([`Control`]), the same way.
 //! `vae` names the VAE that decodes its pictures, of those the model holds.
+//! `clip_skip` is the layer its prompt's CLIP is read at, counted from the
+//! last, 1.
 //! `loras` names the LoRAs added to the model's weights while they are drawn,
 //! each `{"name": ..., "weight": ...}` ([`Lora`]); a form states it as the
 //! same JSON.
@@ -112,6 +114,9 @@ pub struct ImageRequest {
     /// The solver it is stepped with, by its name; the model's own where
     /// it names none.
     pub sampler: Option<String>,
+    /// The layer its prompt's CLIP is read at, counted from the last, 1; the
+    /// model's own where it names none.
+    pub clip_skip: Option<u32>,
     pub trace: bool,
     /// Whether the request names its `size` (`auto` names none).
     pub sized: bool,
@@ -135,7 +140,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 31] = [
+const KEYS: [&str; 32] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -158,6 +163,7 @@ const KEYS: [&str; 31] = [
     "seed",
     "steps",
     "sampler",
+    "clip_skip",
     "background",
     "stream",
     "partial_images",
@@ -406,6 +412,7 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         steps: uint(body, "steps")?,
         guidance,
         sampler,
+        clip_skip: uint(body, "clip_skip")?,
         trace,
         sized,
         references,
@@ -613,11 +620,12 @@ pub fn vae_refused(name: &str, held: &[String]) -> ApiError {
 }
 
 /// The form fields read as numbers, as a JSON body states them.
-const NUMBERS: [&str; 9] = [
+const NUMBERS: [&str; 10] = [
     "n",
     "seed",
     "steps",
     "guidance",
+    "clip_skip",
     "strength",
     "width",
     "height",
@@ -698,6 +706,19 @@ pub fn sampler_refused(name: &str, offered: &[&str]) -> ApiError {
         ),
         "sampler",
     )
+}
+
+/// A 400 for a `clip_skip` the model reads no prompt at: it reads its by the
+/// layers `offered` of a CLIP, or by none (`None`).
+#[must_use]
+pub fn clip_skip_refused(asked: u32, offered: Option<(u32, u32)>) -> ApiError {
+    let why = match offered {
+        Some((least, most)) => {
+            format!("`clip_skip` must be {least} to {most} for this model, not {asked}")
+        }
+        None => "this model reads no prompt by a CLIP; leave `clip_skip` out".to_string(),
+    };
+    invalid(why, "clip_skip")
 }
 
 /// A 400 for a size whose denoising pass binds more rows than one fire of
@@ -926,6 +947,23 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_is_read_at_the_layer_asked() {
+        let skip = |body: Value| parse(&body).unwrap().clip_skip;
+        assert_eq!(skip(json!({"prompt": "x"})), None);
+        assert_eq!(skip(json!({"prompt": "x", "clip_skip": null})), None);
+        assert_eq!(skip(json!({"prompt": "x", "clip_skip": 2})), Some(2));
+        let said = |offered| clip_skip_refused(5, offered).body["error"].clone();
+        assert_eq!(said(Some((2, 4)))["param"], "clip_skip");
+        assert!(
+            said(Some((2, 4)))["message"]
+                .as_str()
+                .unwrap()
+                .contains("2 to 4")
+        );
+        assert!(said(None)["message"].as_str().unwrap().contains("CLIP"));
+    }
+
+    #[test]
     fn what_cannot_be_served_is_refused() {
         let param = |body: Value| parse(&body).unwrap_err().body["error"]["param"].clone();
         assert_eq!(param(json!({})), "prompt");
@@ -954,6 +992,7 @@ mod tests {
             "negative_prompt"
         );
         assert_eq!(param(json!({"prompt": "x", "sampler": 1})), "sampler");
+        assert_eq!(param(json!({"prompt": "x", "clip_skip": "2"})), "clip_skip");
     }
 
     #[test]

@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
+use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+use poem_ir::{Def, Dim, GeomKind, InputAxis, Platform, RowCount, RuntimeInput, Ty};
 
 /// What the driver binds of a denoiser's lanes.
 const BOUND: [&str; 10] = [
@@ -93,6 +94,8 @@ struct Encoding {
     reading: String,
     output: String,
     tokenizer: String,
+    /// The layers a request may have its CLIP read at (`clip_skip`), its own first.
+    skips: Vec<String>,
 }
 
 /// The program's meta (`program(..., meta = ...)`).
@@ -125,6 +128,9 @@ fn conditions(program: &Program) -> Vec<(String, Vec<Vec<Encoding>>)> {
                         reading: text(e, "reading"),
                         output: text(e, "output"),
                         tokenizer: text(e, "tokenizer"),
+                        skips: (e["clip_skip"].as_array().into_iter().flatten())
+                            .map(|layer| layer.as_u64().expect("a layer").to_string())
+                            .collect(),
                     })
                     .collect()
             });
@@ -291,6 +297,13 @@ fn stated_as_it_has(entry: &str, program: &Program) {
                 "{entry}: no output `{}`",
                 encoding.output
             );
+            if !encoding.skips.is_empty() {
+                // (a lane that names none is at a switch's first word)
+                let words = (trace.facts.switches.iter())
+                    .find(|switch| switch.name == "clip_skip")
+                    .map(|switch| &switch.values);
+                assert_eq!(words, Some(&encoding.skips), "{entry}");
+            }
             assert!(
                 program.tokenizers().contains_key(&encoding.tokenizer),
                 "{entry}: no tokenizer `{}`",
@@ -333,6 +346,58 @@ fn each_program_stating_conditions_names_what_it_has() {
             "sdxl.poem"
         ]
     );
+}
+
+/// The programs whose prompt a request may read at another layer of its CLIP: the layers each
+/// offers, counted from the last, the one it reads by itself first. SDXL
+/// was trained on the layer before the last, so nothing kept the last one whole: a checkpoint
+/// may hold no numbers there.
+#[test]
+fn a_clip_s_layers_are_offered_where_the_denoiser_reads_its_rows() {
+    let offers = |entry: &str| {
+        let mut offered: Vec<_> = (conditions(&opened(entry)).into_iter())
+            .flat_map(|(_, blocks)| blocks.into_iter().flatten())
+            .filter(|e| !e.skips.is_empty())
+            .map(|e| e.skips.join(" "))
+            .collect();
+        offered.dedup();
+        offered
+    };
+    assert_eq!(offers("sd15.poem"), ["1 2 3 4"]);
+    assert_eq!(offers("sdxl.poem"), ["2 3 4"]);
+    for entry in ["anima.poem", "krea2.poem", "moss_image.poem", "flux.poem"] {
+        assert!(offers(entry).is_empty(), "{entry}");
+    }
+}
+
+/// A CLIP's rows are one output, whichever layer a lane is read at: a load holds an output for
+/// every row a pass may carry, so one a layer would cost each request, those that name no layer
+/// too. The plans bake, with a schedule for the lanes that go on past each layer.
+#[test]
+fn a_clip_read_at_any_of_its_layers_reads_out_one_plane_and_bakes() {
+    for (entry, rows) in [
+        ("sd15.poem", &["hidden", "sigmas", "timesteps"][..]),
+        (
+            "sdxl.poem",
+            &["penultimate", "projected", "sigmas", "timesteps"][..],
+        ),
+    ] {
+        let trace = (opened(entry))
+            .trace(entry, Platform::Metal, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        // (the outputs over a pass's token rows: its prompt's, and its schedule's)
+        let read: BTreeSet<&str> = (trace.outputs.iter())
+            .filter(|o| match &trace.values[o.value.0 as usize].ty {
+                Ty::Tensor { shape, .. } => shape.first() == Some(&Dim::Tokens),
+                _ => false,
+            })
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(read, rows.iter().copied().collect(), "{entry}");
+        let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+        compile_axes(&trace, &budgets, &DeviceProfile::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+    }
 }
 
 /// Every program stating a latent space states how its release guides it (`latent.guidance`),

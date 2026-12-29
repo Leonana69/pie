@@ -106,8 +106,8 @@ pub mod vocoder;
 
 pub mod model {
     pub use crate::meta::{
-        AudioSpace, BlockDrafter, Condition, CutSpan, Encoding, Guidance, LatentSpace, Sampler,
-        ScheduleFact, ScheduleKind, Solver, Start, StreamShift, TextCut, TextPad, audio,
+        AudioSpace, BlockDrafter, ClipSkip, Condition, CutSpan, Encoding, Guidance, LatentSpace,
+        Sampler, ScheduleFact, ScheduleKind, Solver, Start, StreamShift, TextCut, TextPad, audio,
         conditions, draft_block, draft_depth, latent, meta_value, schedule, solver, start,
         text_cut, text_pad, text_tokenizer, text_tokenizer_of,
     };

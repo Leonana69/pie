@@ -697,6 +697,20 @@ fn asked_sampler(name: Option<&str>) -> std::result::Result<Option<Sampler>, Api
     }
 }
 
+/// Refuses the `clip_skip` a request names where the bound model reads its
+/// prompt at no such layer.
+fn check_clip_skip(asked: Option<u32>) -> std::result::Result<(), ApiError> {
+    let Some(asked) = asked else {
+        return Ok(());
+    };
+    let offered = model::conditions().map_err(ApiError::openai_server)?;
+    let offered = model::ClipSkip::of(&offered).map(|skip| (skip.least, skip.most));
+    match offered {
+        Some((least, most)) if (least..=most).contains(&asked) => Ok(()),
+        offered => Err(images::clip_skip_refused(asked, offered)),
+    }
+}
+
 /// The schedule a picture of `cells` latents is stepped over: the model's
 /// own, or Karras's over the sigmas it was trained at where its sampler
 /// (`asked`) names it.
@@ -929,6 +943,7 @@ async fn image_request(
     if let Some(line) = unread_line(&req.unread) {
         eprintln!("{line}");
     }
+    check_clip_skip(req.clip_skip)?;
     Ok((req, form))
 }
 
@@ -1335,7 +1350,7 @@ async fn generate(
             std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
         })
         .collect();
-    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    let made = sampler::prompted(&pipe, &streams, template, &texts, req.clip_skip, &mut trace)?;
     let (mut made, zeroed) = beside_zeros(made, zeros);
     // (the picture's `[height, width]`, where the denoiser reads it)
     let size = Channel::from_shaped([2], [height as f32, width as f32]);

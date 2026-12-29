@@ -1069,7 +1069,7 @@ pub async fn generate(
     if cfg {
         texts.push(negative);
     }
-    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
+    let made = sampler::prompted(&pipe, &streams, template, &texts, None, &mut None)?;
     // A stream conditioning on a value nothing here makes is left out.
     let kept = |mut streams: Vec<sampler::Stream>| {
         streams.retain(|stream| {

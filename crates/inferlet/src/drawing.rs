@@ -8,7 +8,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::meta::{AudioSpace, Guidance, LatentSpace, ScheduleFact, Solver};
+use crate::meta::{AudioSpace, ClipSkip, Condition, Guidance, LatentSpace, ScheduleFact, Solver};
 
 /// The size a picture whose request names none (or `auto`) gets, of a model
 /// that states none.
@@ -280,6 +280,9 @@ pub struct Drawing {
     /// The samplers a request may name, its own first; none where it states
     /// none beside its own.
     pub samplers: Vec<String>,
+    /// The layers its prompt may be read at; none of a model that reads it by
+    /// no CLIP.
+    pub clip_skip: Option<ClipSkip>,
     /// The sizes it draws a prompt's picture at; none where it makes anything
     /// else.
     pub sizes: Option<Sizes>,
@@ -321,6 +324,7 @@ impl Drawing {
             guidance: (space.guidance != Guidance::Unguided).then(|| stated.own_guidance()),
             negative: space.guidance == Guidance::Cfg,
             samplers,
+            clip_skip: ClipSkip::of(&Condition::all_of(meta)),
             sizes: (makes == Makes::Pictures).then_some(Sizes {
                 step: sc * size_grid(meta, sc)?,
                 own,
@@ -360,6 +364,7 @@ mod tests {
             guidance: Some(1.0),
             negative: true,
             samplers: Vec::new(),
+            clip_skip: None,
             sizes: Some(sizes),
         };
         assert_eq!(drawn(&latent("cfg", 8, 1)), expected);

@@ -128,15 +128,20 @@ pub fn streams(
 /// model states (`conditions`), each encoding reading the prompt as given;
 /// and, where a stream reads `context` and no condition makes it, its
 /// `text` reading's rows over the prompt in its format's `template` as
-/// `context` (and their count as `length`). Nothing where neither does.
+/// `context` (and their count as `length`). Nothing where neither does. A
+/// CLIP is read at its layer `clip_skip` ([`model::ClipSkip`]), where given.
 pub fn prompted(
     pipe: &Pipeline,
     streams: &[Stream],
     template: &PromptTemplate,
     texts: &[&str],
+    clip_skip: Option<u32>,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
-    let stated = model::conditions()?;
+    let mut stated = model::conditions()?;
+    if let Some(at) = clip_skip {
+        model::ClipSkip::read(&mut stated, at);
+    }
     let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
     let mut made = if stated.is_empty() {
         texts.iter().map(|_| BTreeMap::new()).collect()

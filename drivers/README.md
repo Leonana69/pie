@@ -48,7 +48,9 @@ async fn serve(
   for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read), a picture decoded by the VAE its `vae` names
-  where the model is served with more than its own (`-a vaes=...`), and drawn
+  where the model is served with more than its own (`-a vaes=...`), its prompt
+  read at the layer its `clip_skip` counts from the last (1) of a model's CLIP
+  (SD 1.5's own is 1, SDXL's 2, neither less, each up to 4), and drawn
   with the LoRAs its `loras` names (`[{"name": "ink", "weight": 0.8}]`), files
   `ztensor import` wrote into the folder `[runtime] loras_dir` names, read as
   each request asks (requests naming other LoRAs wait for one another),
