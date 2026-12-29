@@ -236,7 +236,7 @@ impl Weights {
             places: &places,
             index: &index,
             landed: (trace.params.iter())
-                .map(|param| param.placement == poem_ir::ParamPlacement::Slot)
+                .map(|param| param.placement.in_slot())
                 .collect(),
         };
         Execution::new(&landing, snapshot)
@@ -762,7 +762,7 @@ impl Weights {
         relabelled_convs(trace)?;
         for (at, param) in trace.params.iter().enumerate() {
             // (a slot's is laid so as it is filled)
-            if param.placement == poem_ir::ParamPlacement::Slot {
+            if param.placement.in_slot() {
                 continue;
             }
             let poem_ir::ParamLayout::ConvTapsMajor { c_in, taps } = param.layout else {
@@ -1295,9 +1295,9 @@ struct Place {
 /// from a file of its own later ([`crate::slots`]).
 pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
     (trace.params.iter())
-        .map(|param| match param.placement {
-            poem_ir::ParamPlacement::Slot => Ok(0),
-            _ => plane_len(param),
+        .map(|param| match param.placement.in_slot() {
+            true => Ok(0),
+            false => plane_len(param),
         })
         .collect()
 }
@@ -1626,7 +1626,7 @@ fn warm(
     let mut shares: BTreeMap<usize, (Share, u64)> = BTreeMap::new();
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
-        if param.placement == poem_ir::ParamPlacement::Slot {
+        if param.placement.in_slot() {
             seats.push(Seat::Slot);
             objects.push(param.name.as_str());
             continue;

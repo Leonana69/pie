@@ -827,8 +827,41 @@ fn a_control_by_itself_is_what_a_slot_holds() {
     for entry in ["sdxl.poem", "sd15.poem"] {
         for (makers, kept_at) in [(false, ""), (true, "control_model."), (true, "")] {
             let held = control_spelled(entry, makers, kept_at).written();
-            reads_slot(entry, &["controls=2"], &held, "control.0");
+            reads_slot(entry, &["controls=2"], &held, "control.0", false);
         }
+    }
+}
+
+/// A union ControlNet of SDXL, of six kinds of picture and of eight, as its makers write it: a
+/// plain one's weights by diffusers' names, and the part that reads which kind a picture is.
+#[test]
+fn a_union_control_holds_the_part_of_a_slot_others_leave_out() {
+    for kinds in [6, 8] {
+        let mut held = control_spelled("sdxl.poem", false, "");
+        let mut put = |name: &str, shape: &[u64]| {
+            held.put_as(name, shape, "BF16");
+        };
+        let layer = "transformer_layes.0";
+        put("task_embedding", &[kinds, 320]);
+        put(&format!("{layer}.attn.in_proj_weight"), &[960, 320]);
+        put(&format!("{layer}.attn.in_proj_bias"), &[960]);
+        for norm in ["ln_1", "ln_2"] {
+            put(&format!("{layer}.{norm}.weight"), &[320]);
+            put(&format!("{layer}.{norm}.bias"), &[320]);
+        }
+        for (stem, wide, from) in [
+            (format!("{layer}.attn.out_proj"), 320, 320),
+            (format!("{layer}.mlp.c_fc"), 1280, 320),
+            (format!("{layer}.mlp.c_proj"), 320, 1280),
+            ("spatial_ch_projs".into(), 320, 320),
+            ("control_add_embedding.linear_1".into(), 1280, kinds * 256),
+            ("control_add_embedding.linear_2".into(), 1280, 1280),
+        ] {
+            put(&format!("{stem}.weight"), &[wide, from]);
+            put(&format!("{stem}.bias"), &[wide]);
+        }
+        let held = held.written();
+        reads_slot("sdxl.poem", &["controls=2"], &held, "control.0", true);
     }
 }
 
@@ -895,6 +928,7 @@ fn control_spelled(entry: &str, makers: bool, kept_at: &str) -> Tensors {
     let stems = borrowed(&stems);
     let plain = by_names(&[], &stems);
     let own: Params = (crate::common::slotted(entry, &["controls=1"]).into_iter())
+        .filter(|param| param.placement == poem_ir::ParamPlacement::Slot)
         .map(|param| (param.name, (param.shape, param.dtype)))
         .collect();
     release(&own, |p, path, shape| {

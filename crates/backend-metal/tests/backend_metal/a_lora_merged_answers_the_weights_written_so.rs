@@ -29,7 +29,7 @@ const CHANNELS: usize = 6;
 const TAPS: usize = 9;
 
 /// The weights, `(name, rows, columns)`.
-const WEIGHTS: [(&str, usize, usize); 8] = [
+const WEIGHTS: [(&str, usize, usize); 9] = [
     ("mid", WIDTH, WIDTH),
     ("proj", OUT, WIDTH),
     ("conv", CHANNELS, CHANNELS * TAPS),
@@ -38,6 +38,7 @@ const WEIGHTS: [(&str, usize, usize); 8] = [
     ("wide.1", WIDE, WIDE),
     ("wide.2", WIDE, WIDE),
     ("wide.table", VOCAB, WIDE),
+    ("more", WIDTH, WIDTH),
 ];
 /// (a weight of many pages)
 const WIDE: usize = 768;
@@ -78,6 +79,33 @@ impl ForwardHybrid for Under {
         let x = poem::switch(&x)
             .case(poem::fact::switch_is("net", "on"), |x| {
                 ops::linear::matmul(x, &sym(0))
+            })
+            .otherwise(poem::Value::clone);
+        let x = ops::linear::matmul(&x, &sym(1));
+        let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
+        poem::output("logits", &x, None);
+    }
+}
+
+/// [`Under`], its net read by the lanes that turn it `on` or to `more`, and a
+/// second weight of it by the latter alone.
+struct Parted;
+
+impl ForwardHybrid for Parted {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        inputs
+            .recorder()
+            .declare_switch("net", &["off", "on", "more"]);
+        let is = |case| poem::fact::switch_is("net", case);
+        let x = ops::gather::embed(&inputs.tokens(), &sym(3), VOCAB as u32);
+        let x = poem::switch(&x)
+            .case(is("on"), |x| ops::linear::matmul(x, &sym(0)))
+            .case(is("more"), |x| {
+                ops::linear::matmul(&ops::linear::matmul(x, &sym(0)), &sym(8))
             })
             .otherwise(poem::Value::clone);
         let x = ops::linear::matmul(&x, &sym(1));
@@ -541,6 +569,70 @@ fn a_slot_laid_from_a_file_answers_the_weights_written_so() {
     }
     hold(&mut engine, &[]).expect("the slot is let go of");
     vacant(&mut engine);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that leaves out the part of a slot stated below it answers the lanes that do not read
+/// that part, bit for bit as the one that holds it; those that do are refused while it is laid. A
+/// file that holds some of the part is none of the slot's.
+#[test]
+fn a_part_of_a_slot_a_file_leaves_out_is_refused_to_the_lanes_that_read_it() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-slot-part-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let trace = poem::trace_hybrid("slot-parts", &Parted, Platform::Metal);
+    let asks = |case| Request::new(1, false).switched("net", case);
+    let square = |name: &str, seed| {
+        let shape = [WIDTH, WIDTH];
+        (name.to_string(), shape, vals(WIDTH * WIDTH, seed))
+    };
+    let mut planes = sums(&[1, 3], &[]);
+    planes.extend([square("mid", 700), square("more", 900)]);
+    write(&at("whole"), &planes);
+    let mut whole = load(at("whole"), &trace);
+    let [on, more] = ["on", "more"].map(|case| rows(&mut whole, &trace, &asks(case)).unwrap());
+    assert_ne!(on, more);
+    drop(whole);
+
+    let mut trace = slotted(trace, "mid");
+    let part = (trace.params.iter_mut()).find(|param| param.name == "more");
+    let part = part.expect("it is read");
+    part.name = "net.0.more".to_string();
+    part.placement = poem_ir::ParamPlacement::SlotPart;
+    write(&at("apart"), &sums(&[1, 3], &[]));
+    write(&at("plain"), &[square("mid", 700)]);
+    write(&at("both"), &[square("mid", 700), square("more", 900)]);
+    write(&at("part"), &[square("more", 900)]);
+    let mut engine = load(at("apart"), &trace);
+    let lay = |engine: &mut backend_metal::Metal, name: &str| {
+        let fills = vec![Fill {
+            slot: "net.0".to_string(),
+            artifact: at(name),
+        }];
+        let weights = engine.weights().expect("a loaded engine's weights");
+        weights.merge(&Merge {
+            loras: Vec::new(),
+            fills,
+        })
+    };
+    // (either way round: what the file before held is let go of)
+    for _ in 0..2 {
+        lay(&mut engine, "plain").expect("a file without the part is laid");
+        assert_eq!(rows(&mut engine, &trace, &asks("on")).unwrap(), on);
+        let refused = rows(&mut engine, &trace, &asks("more")).expect_err("the part is left out");
+        assert!(refused.to_string().contains("nothing is laid in"));
+        lay(&mut engine, "both").expect("a file with it is laid");
+        assert_eq!(rows(&mut engine, &trace, &asks("on")).unwrap(), on);
+        assert_eq!(rows(&mut engine, &trace, &asks("more")).unwrap(), more);
+    }
+    let refused = lay(&mut engine, "part").expect_err("it lacks the rest");
+    assert!(refused.to_string().contains("holds no `mid`"), "{refused}");
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);

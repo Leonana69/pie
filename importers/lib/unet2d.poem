@@ -168,6 +168,37 @@ def read_unet(reads, u, names):
     _biased(reads, u.conv_norm_out, names.norm_out)
     _conv(reads, u.conv_out, names.conv_out)
 
+def _union(reads, u, p):
+    """What a union ControlNet reads which kind of picture it is given by. A
+    file of fewer kinds than the program counts is one of as many whose last
+    are never given: zeros."""
+    def as_many(name, axis, wanted):
+        held = shape(name)[axis]
+        if held == wanted[axis]:
+            return src(name)
+        beside = list(wanted)
+        beside[axis] -= held
+        return concat(axis, [src(name), fill(0.0, beside, stored(name))])
+
+    given = p + "control_add_embedding.linear_1"
+    reads.read_expr(u.given.linear_1.w, as_many(given + ".weight", 1, u.given.linear_1.w.shape), names = given + ".weight")
+    reads.read(u.given.linear_1.bias, given + ".bias")
+    _biased(reads, u.given.linear_2, p + "control_add_embedding.linear_2")
+    kinds = p + "task_embedding"
+    reads.read_expr(u.kinds, as_many(kinds, 0, u.kinds.shape), names = kinds)
+    # (one layer, its attention's query, key and value in one weight, of which
+    # the last is read: `_union`)
+    at = p + "transformer_layes.0."
+    _biased(reads, u.norm1, at + "ln_1")
+    width = u.v.w.shape[0]
+    for w, name in [(u.v.w, at + "attn.in_proj_weight"), (u.v.bias, at + "attn.in_proj_bias")]:
+        reads.read_expr(w, src(name).slice(0, 2 * width, width), names = name)
+    _biased(reads, u.out, at + "attn.out_proj")
+    _biased(reads, u.norm2, at + "ln_2")
+    _biased(reads, u.ff_in, at + "mlp.c_fc")
+    _biased(reads, u.ff_out, at + "mlp.c_proj")
+    _biased(reads, u.shift, p + "spatial_ch_projs")
+
 def read_control(reads, net):
     """The ControlNet `net`'s weights: by diffusers' names, or by those of its
     makers' code, whose file keeps them under `control_model.` or under
@@ -181,6 +212,9 @@ def read_control(reads, net):
         between = lambda i: "{}blocks.{}".format(at, i)
         down = lambda i: "{}controlnet_down_blocks.{}".format(p, i)
         mid = p + "controlnet_mid_block"
+        # (a union, which its makers write by diffusers' names alone)
+        if hasattr(net, "union") and has(p + "task_embedding"):
+            _union(reads, net.union, p)
     else:
         # (its convolutions stand among their SiLUs, two places each)
         at = lambda i: "{}input_hint_block.{}".format(p, 2 * i)

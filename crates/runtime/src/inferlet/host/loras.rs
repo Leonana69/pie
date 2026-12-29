@@ -36,8 +36,8 @@ impl pie::inferlet::loras::Host for ProcessCtx {
         let asked: Vec<(String, f32)> = (loras.into_iter())
             .map(|lora| (lora.name, lora.strength))
             .collect();
-        let fills: Vec<(String, String)> = (fills.into_iter())
-            .map(|fill| (fill.slot, fill.name))
+        let fills: Vec<_> = (fills.into_iter())
+            .map(|fill| (fill.slot, fill.name, fill.kind))
             .collect();
         let set = match Set::asked(&asked, &fills) {
             Ok(set) => set,

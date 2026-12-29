@@ -11,7 +11,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use checkpoint::contract::ModelContract;
 use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::emit::{self, Object};
-use checkpoint::file::serve::{CONTROL_KEY, SOURCE_KEY, VERSION_KEY, is_artifact};
+use checkpoint::file::serve::{
+    CONTROL_KEY, CONTROL_KINDS_KEY, SOURCE_KEY, VERSION_KEY, is_artifact,
+};
 use checkpoint::file::zt::read_attributes;
 use checkpoint::file::{Metadata, RawTensor};
 use checkpoint::types::{DType, Encoding};
@@ -37,10 +39,6 @@ const FIRST: &[&str] = &[
 /// plain ControlNet, and what it is.
 const OTHER_KINDS: &[(&str, &str)] = &[
     (
-        "task_embedding",
-        "a union ControlNet, one of many kinds of picture",
-    ),
-    (
         "lora_controlnet",
         "a Control-LoRA, what a ControlNet adds to the U-Net's own weights",
     ),
@@ -48,6 +46,14 @@ const OTHER_KINDS: &[(&str, &str)] = &[
     ("body.0.resnets.0.block1.weight", "a T2I-Adapter"),
     ("adapter.body.0.resnets.0.block1.weight", "a T2I-Adapter"),
 ];
+
+/// What a union ControlNet, one that draws by many kinds of picture, tells
+/// them apart by: a row a kind.
+const KINDS: &str = "task_embedding";
+
+/// The one layer a union reads its picture's kind by, and the second that pie
+/// reads none of.
+const SECOND_LAYER: &str = "transformer_layes.1.";
 
 fn bare(name: &str) -> &str {
     name.strip_prefix(KEPT_AT).unwrap_or(name)
@@ -111,7 +117,13 @@ fn made_for(metadata: &Metadata) -> Option<String> {
 /// Refuses one pie draws under no model by, whatever it was made for.
 fn plain(metadata: &Metadata) -> Result<()> {
     if let Some(what) = other_kind(metadata) {
-        bail!("it is {what}: pie draws under a ControlNet of one kind of picture");
+        bail!("it is {what}: pie draws under a ControlNet alone, a plain one or a union");
+    }
+    if metadata
+        .weights()
+        .any(|raw| bare(&raw.name).starts_with(SECOND_LAYER))
+    {
+        bail!("it is a union ControlNet of several layers, and pie reads one of one");
     }
     if let Some(channels) = first(metadata).and_then(|raw| raw.shape.get(1))
         && *channels != 3
@@ -121,23 +133,51 @@ fn plain(metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
+/// The kinds of picture the ControlNet `metadata` describes draws by, by the
+/// names `program` gives them: none of a plain one.
+fn kinds(program: &Program, metadata: &Metadata) -> Result<Vec<String>> {
+    let table = metadata.weights().find(|raw| bare(&raw.name) == KINDS);
+    let Some(held) = table.and_then(|raw| raw.shape.first()) else {
+        return Ok(Vec::new());
+    };
+    let meta: serde_json::Value = serde_json::from_str(&program.meta())?;
+    let Some(named) = meta["control"]["kinds"].as_object() else {
+        bail!("it is a union ControlNet, and this model is drawn under none");
+    };
+    let mut kinds: Vec<(i64, &String)> = (named.iter())
+        .filter_map(|(kind, at)| Some((at.as_i64()?, kind)))
+        .filter(|(at, _)| at < held)
+        .collect();
+    kinds.sort();
+    Ok(kinds.into_iter().map(|(_, kind)| kind.clone()).collect())
+}
+
+/// A ControlNet as an import reads it.
+struct Read {
+    /// The program it is of, by its stem.
+    arch: String,
+    slot: String,
+    contract: ModelContract,
+    /// The kinds of picture a union draws by; none of a plain one.
+    kinds: Vec<String>,
+}
+
 /// What the ControlNet `opened`, described by `metadata`, is: the family it
-/// was made for, and the entry an import takes it for, or why it takes it for
-/// none.
-pub fn told(opened: &ztensor::Source, metadata: &Metadata) -> (Option<String>, Result<String>) {
+/// was made for, and the entry an import takes it for and the kinds of picture
+/// a union draws by, or why it takes it for none.
+pub fn told(
+    opened: &ztensor::Source,
+    metadata: &Metadata,
+) -> (Option<String>, Result<(String, Vec<String>)>) {
     let fits = plain(metadata)
         .and_then(|()| read(None, opened, metadata))
-        .map(|(stem, ..)| format!("{stem}.poem"));
+        .map(|read| (format!("{}.poem", read.arch), read.kinds));
     (made_for(metadata), fits)
 }
 
 /// The program `source` is a ControlNet of, by its stem, and how it is read:
 /// the one `spec` names, else the one installed that reads all of it.
-fn read(
-    spec: Option<&SpecTarget>,
-    source: &ztensor::Source,
-    metadata: &Metadata,
-) -> Result<(String, String, ModelContract)> {
+fn read(spec: Option<&SpecTarget>, source: &ztensor::Source, metadata: &Metadata) -> Result<Read> {
     let made_for = made_for(metadata).unwrap_or_else(|| "another model".to_string());
     let named = |program: &Program| {
         let stem = std::path::Path::new(program.entry()).file_stem();
@@ -145,18 +185,26 @@ fn read(
             .unwrap_or(program.entry())
             .to_string()
     };
-    let of = |program: &Program| -> Result<Option<(String, ModelContract)>> {
+    let of = |program: &Program| -> Result<Option<Read>> {
         let contract = program
             .import_slot(source, &Knobs::default())
             .map_err(|why| anyhow!("{why}"))?;
-        Ok((program.slots().into_iter().next()).zip(contract))
+        let Some((slot, contract)) = (program.slots().into_iter().next()).zip(contract) else {
+            return Ok(None);
+        };
+        Ok(Some(Read {
+            arch: named(program),
+            slot,
+            contract,
+            kinds: kinds(program, metadata)?,
+        }))
     };
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     let entries = runtime::catalog::control_entries();
     if let Some(spec) = spec {
         let program = opened(&spec.arch.file, &spec.arch.args, spec.importer.as_deref())
             .with_context(|| format!("it is a ControlNet, and `{}` takes none", spec.arch.file))?;
-        let (slot, contract) = of(&program)
+        return of(&program)
             .with_context(|| format!("it is made for {made_for}"))?
             .ok_or_else(|| {
                 anyhow!(
@@ -164,14 +212,13 @@ fn read(
                     spec.arch.file,
                     entries.join(", ")
                 )
-            })?;
-        return Ok((named(&program), slot, contract));
+            });
     }
     let mut misread = Vec::new();
     for entry in &entries {
         let program = opened(entry, &Args::new(), None)?;
         match of(&program) {
-            Ok(Some((slot, contract))) => return Ok((named(&program), slot, contract)),
+            Ok(Some(read)) => return Ok(read),
             Ok(None) => {}
             Err(why) => misread.push(format!("`{entry}`: {why:#}")),
         }
@@ -205,7 +252,12 @@ pub fn import(
     }
     plain(metadata).with_context(|| at.clone())?;
     let started = std::time::Instant::now();
-    let (arch, slot, contract) = read(spec, opened, metadata).with_context(|| at.clone())?;
+    let Read {
+        arch,
+        slot,
+        contract,
+        kinds,
+    } = read(spec, opened, metadata).with_context(|| at.clone())?;
 
     let out = match &args.out {
         Some(out) => artifact_path(out, &source.name),
@@ -224,7 +276,14 @@ pub fn import(
             );
         }
     }
-    let what = format!("{} — a ControlNet of `{arch}`", source.name);
+    let what = match kinds.is_empty() {
+        true => format!("{} — a ControlNet of `{arch}`", source.name),
+        false => format!(
+            "{} — a union ControlNet of `{arch}` (its `kind` {})",
+            source.name,
+            kinds.join(", ")
+        ),
+    };
     if args.dry_run {
         return Ok(Outcome::noop(format!(
             "dry run: would import {what} to {to}"
@@ -263,11 +322,14 @@ pub fn import(
     }
     let objects: Vec<Object<'_>> = objects.into_values().collect();
     let bytes: u64 = landed.tensors.values().map(|held| held.len() as u64).sum();
-    let provenance = BTreeMap::from([
+    let mut provenance = BTreeMap::from([
         (VERSION_KEY.to_string(), pie_version().to_string()),
         (SOURCE_KEY.to_string(), source.origin.clone()),
         (CONTROL_KEY.to_string(), arch),
     ]);
+    if !kinds.is_empty() {
+        provenance.insert(CONTROL_KINDS_KEY.to_string(), kinds.join(","));
+    }
     emit::write(
         &out,
         &checkpoint::layout::Records::canonical(),

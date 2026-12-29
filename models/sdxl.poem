@@ -29,7 +29,7 @@ load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solver
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
-load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "look_blocks", "unet", "unet_grid")
+load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "control_unions", "look_blocks", "unet", "unet_grid")
 load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
 
 def sdxl(c, kv = dtype.bf16):
@@ -68,7 +68,7 @@ def sdxl(c, kv = dtype.bf16):
     s = struct(
         unet = unet(c, head_dims, c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents, context = c.te1_max_pos, pair = True, latents_default = at_default, look = seen.rows * MOST_LOOKS if seen else None),
         look = look_encoder(seen, c.context_dim) if seen else None,
-        control = [control_net(c, head_dims, c.transformer_depths[-1], add_embed_in = c.add_embed_in) for _ in range(c.controls)],
+        control = [control_net(c, head_dims, c.transformer_depths[-1], add_embed_in = c.add_embed_in, union = True) for _ in range(c.controls)],
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,
@@ -105,7 +105,7 @@ def sdxl(c, kv = dtype.bf16):
 
     def forward(s, inputs):
         looks = ["look"] if seen else []
-        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []))
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control", "control_union"] if c.controls else []))
         switch("stream", ["context", "latents"] + looks)
         clip_skip_switch(clip_skips("split"))
         for n in range(c.controls):
@@ -119,17 +119,18 @@ def sdxl(c, kv = dtype.bf16):
             s.look(reading("look"))
         if c.controls:
             control_hints(s.control, reading("control"), made_for(c.largest * c.largest))
+            control_unions(s.control, reading("control_union"), latents)
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     # (the block that reads a picture's style and little of what it shows:
     # InstantStyle, arXiv 2404.02733, section 3.2)
     beside = {"look": look_meta(seen, c.context_dim, look_blocks(c), ["up_blocks.0.attentions.1"])} if seen else {}
     if c.controls:
-        beside["control"] = control_meta(c, c.controls)
+        beside["control"] = control_meta(c, c.controls, union = True)
     return program(
         s,
         forward,
-        slots = control_slots(c.controls),
+        slots = control_slots(c.controls, union = True),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it

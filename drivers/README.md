@@ -65,8 +65,10 @@ async fn serve(
   and told what to draw by the pictures its `control` names, their lines, a pose
   or a depth (`[{"name": ..., "image_url": ..., "strength": 1, "start": 0,
   "end": 1}]`, `name` the ControlNet that reads it, a file of `[runtime]
-  loras_dir` that `ztensor import` of one writes, and the last two the part of
-  the steps it counts in) where the model is served for as many
+  loras_dir` that `ztensor import` of one writes, the last two the part of
+  the steps it counts in, and beside them, for a ControlNet that reads many
+  kinds of picture (a union), the `kind` this one is, `"pose"`, `"depth"`,
+  `"lines"` or another its import names) where the model is served for as many
   (`-a controls=1`),
   and answered in OpenAI's events where it asks for a `stream`
   (`image_generation.partial_image`, then `image_generation.completed`; an

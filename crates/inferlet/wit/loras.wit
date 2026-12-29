@@ -17,8 +17,10 @@ interface loras {
     merge: func(loras: list<lora>) -> result<_, error>;
 
     /// `slot` is a slot of the model's (`control.0`, as its meta names them),
-    /// laid from the file `name` of the folder.
-    record fill { slot: string, name: string }
+    /// laid from the file `name` of the folder. `kind` is the kind of picture
+    /// it is given, for a ControlNet that reads many (a union), which is
+    /// refused without one of its own, as any other is with one.
+    record fill { slot: string, name: string, kind: option<string> }
 
     /// `merge`, and each slot of `fills` laid from its file as long: a pass
     /// that reads one not laid is refused.

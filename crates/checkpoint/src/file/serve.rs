@@ -36,6 +36,12 @@ pub const LORA_KEY: &str = "pie_lora";
 /// its name within it, and no more of the model.
 pub const CONTROL_KEY: &str = "pie_control";
 
+/// The artifact attribute of a union ControlNet, one that draws by many kinds
+/// of picture: those it does, each by the name a request gives it, a `,`
+/// between two (`pose,depth`). Any other draws by the one it was trained on,
+/// and states none.
+pub const CONTROL_KINDS_KEY: &str = "pie_control_kinds";
+
 /// The attribute of a stored weight an import joined from several of its
 /// program's: their names (`legs`), in the order their rows lie, and the
 /// `axis` those rows run along.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use checkpoint::file::pieces::Pieces;
-use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY};
+use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY, LORA_KEY};
 use runtime::engine::load::Platform;
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +97,9 @@ pub struct Checked {
     pub fits: Vec<String>,
     /// The channels of the latents a VAE decodes.
     pub channels: Option<u64>,
+    /// The kinds of picture a union ControlNet draws by, each by the name a
+    /// request gives it; none of one that draws by a single kind.
+    pub kinds: Vec<String>,
     /// The image encoder of a look, as the argument `look` names it.
     pub look: Option<String>,
     /// What the model is read with, where the source is only what draws in it.
@@ -299,12 +302,17 @@ fn beside_a_model(source: &str, path: &Path) -> Option<Checked> {
         return Some(taken(checked, told.fits));
     }
     if crate::control::is_control(&metadata) {
-        let (base, fits) = crate::control::told(&opened()?, &metadata);
+        let (base, told) = crate::control::told(&opened()?, &metadata);
+        let (fits, kinds) = match told {
+            Ok((entry, kinds)) => (Ok(vec![entry]), kinds),
+            Err(why) => (Err(why), Vec::new()),
+        };
         let checked = Checked {
             base,
+            kinds,
             ..blank(source, Kind::ControlNet)
         };
-        return Some(taken(checked, fits.map(|entry| vec![entry])));
+        return Some(taken(checked, fits));
     }
     let some = |fits: Vec<String>, what: &str| match fits.is_empty() {
         true => Err(anyhow::anyhow!(
@@ -356,6 +364,9 @@ fn imported(source: &str, path: &Path) -> Option<Checked> {
     Some(Checked {
         verdict: Verdict::Ready,
         fits: vec![format!("{stem}.poem")],
+        kinds: (held.get(CONTROL_KINDS_KEY))
+            .map(|kinds| kinds.split(',').map(str::to_string).collect())
+            .unwrap_or_default(),
         ..blank(source, kind)
     })
 }
@@ -522,6 +533,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         adapter: None,
         fits: Vec::new(),
         channels: None,
+        kinds: Vec::new(),
         look: None,
         parts: Vec::new(),
         draws: false,
@@ -952,9 +964,10 @@ mod kind_tests {
                 &[
                     ("controlnet_cond_embedding.conv_in.weight", &[16, 3, 3, 3]),
                     ("task_embedding", &[6, 320]),
+                    ("transformer_layes.1.ln_1.bias", &[320]),
                 ],
                 Kind::ControlNet,
-                "union",
+                "several layers",
             ),
             (
                 &[

@@ -174,7 +174,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// one below a field, as a part's) its drafting heads are (`["mtp"]`),
     /// whose weights and states no trunk layer reads; `slots`, the fields of
     /// its state no artifact of the model holds (`["control.0"]`), each laid
-    /// while it is served from a file of its own; `acts`,
+    /// while it is served from a file of its own, which may leave out whole
+    /// what one stated below it holds (`["control.0", "control.0.union"]`);
+    /// `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
     /// blocks), which a checkpoint served as stored takes; `meta`, what it
@@ -1495,9 +1497,13 @@ impl Program {
             unstretched(&self.entry, knobs.yarn)?;
             let slots = slots_of(model_in(model).slots.to_value())?;
             for param in &mut traced.params {
-                if in_slot(&slots, &param.name) {
-                    param.placement = poem_ir::ParamPlacement::Slot;
-                }
+                // (one stated below another is the part of it a file may lack)
+                param.placement = match slots.iter().filter(|s| lies_below(s, &param.name)).count()
+                {
+                    0 => continue,
+                    1 => poem_ir::ParamPlacement::Slot,
+                    _ => poem_ir::ParamPlacement::SlotPart,
+                };
             }
             Ok(traced)
         })
@@ -4169,10 +4175,13 @@ fn slots_of(v: Value<'_>) -> anyhow::Result<Vec<String>> {
 
 /// Whether the weight `name` is one of a slot of `slots`.
 fn in_slot(slots: &[String], name: &str) -> bool {
-    (slots.iter()).any(|slot| {
-        name.strip_prefix(slot.as_str())
-            .is_some_and(|rest| rest.starts_with('.'))
-    })
+    slots.iter().any(|slot| lies_below(slot, name))
+}
+
+/// Whether the field `name` is one below the field `path`.
+fn lies_below(path: &str, name: &str) -> bool {
+    name.strip_prefix(path)
+        .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// The names of the weights and states the drafting heads at `paths` of the

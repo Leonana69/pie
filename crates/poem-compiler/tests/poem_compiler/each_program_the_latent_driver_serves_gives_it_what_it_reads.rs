@@ -1076,7 +1076,13 @@ fn a_program_of_controls_is_told_what_to_draw_by_a_picture() {
         let control = &meta(&opened(&two))["control"];
         let slots = ["control.0", "control.1"];
         assert_eq!(control["slots"], serde_json::json!(slots));
-        assert_eq!(opened(&two).slots(), slots);
+        // (SDXL's may be a union, whose file holds a part no other does)
+        let sdxl = size.starts_with("sdxl");
+        let parts = ["control.0.union", "control.1.union"];
+        let laid = [&slots[..], if sdxl { &parts } else { &[] }].concat();
+        assert_eq!(opened(&two).slots(), laid);
+        assert_eq!(controlled.check("reading", "control_union").is_ok(), sdxl);
+        assert_eq!(control.get("kinds").is_some(), sdxl);
         assert_eq!(control["hint"]["channels"], 320);
         assert_eq!(control["hint"]["compression"], 8);
     }

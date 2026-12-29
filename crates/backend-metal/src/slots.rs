@@ -3,7 +3,9 @@
 //! diffusion model's ControlNets. One not laid binds no memory, and a fire
 //! that would read it is refused. A file is read into one buffer, a
 //! convolution's taps first as the load lays the model's own, and let go of
-//! once no slot is laid from it.
+//! once no slot is laid from it. One that leaves out a part of its slot
+//! ([`ParamPlacement::SlotPart`]) is read as if the slot had none, and only a
+//! fire that would read that part is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -40,6 +42,8 @@ struct Net {
 #[derive(Debug, Default)]
 pub struct Slots {
     laid: BTreeMap<String, Stamp>,
+    /// The parts of the slots laid that their files leave out, by name.
+    left_out: BTreeSet<String>,
     nets: BTreeMap<Stamp, Net>,
     /// The files read before, which were checked against their digests.
     checked: BTreeSet<Stamp>,
@@ -55,7 +59,7 @@ fn refused(path: &Path, why: impl std::fmt::Display) -> Fault {
 /// The weights of `trace` in the slot `slot`, each by its name within it.
 fn of_slot<'a>(trace: &'a Trace, slot: &str) -> BTreeMap<&'a str, usize> {
     (trace.params.iter().enumerate())
-        .filter(|(_, param)| param.placement == ParamPlacement::Slot)
+        .filter(|(_, param)| param.placement.in_slot())
         .filter_map(|(at, param)| {
             let name = param.name.strip_prefix(slot)?.strip_prefix('.')?;
             Some((name, at))
@@ -63,12 +67,16 @@ fn of_slot<'a>(trace: &'a Trace, slot: &str) -> BTreeMap<&'a str, usize> {
         .collect()
 }
 
-/// The slot `slot`'s weights as a file of it is read, one after another.
-fn seats(trace: &Trace, slot: &str) -> Result<BTreeMap<String, Laid>> {
+/// The slot `slot`'s weights as a file of it is read, one after another; those
+/// of a part of it only where the file holds them (`whole`).
+fn seats(trace: &Trace, slot: &str, whole: bool) -> Result<BTreeMap<String, Laid>> {
     let mut at = 0;
     let mut seats = BTreeMap::new();
     for (name, param) in of_slot(trace, slot) {
         let param = &trace.params[param];
+        if param.placement == ParamPlacement::SlotPart && !whole {
+            continue;
+        }
         let bytes = plane_len(param)?;
         let laid = Laid {
             shape: param.shape.clone(),
@@ -81,6 +89,19 @@ fn seats(trace: &Trace, slot: &str) -> Result<BTreeMap<String, Laid>> {
         seats.insert(name.to_string(), laid);
     }
     Ok(seats)
+}
+
+/// Whether the file at `path` holds any weight of a part of the slot `slot`.
+fn holds_part(trace: &Trace, slot: &str, path: &Path) -> bool {
+    let parts: Vec<&str> = (of_slot(trace, slot).into_iter())
+        .filter(|(_, param)| trace.params[*param].placement == ParamPlacement::SlotPart)
+        .map(|(name, _)| name)
+        .collect();
+    if parts.is_empty() || !is_artifact(path) {
+        return false;
+    }
+    let source = ztensor::Source::open(path);
+    source.is_ok_and(|source| parts.iter().any(|name| source.tensor(name).is_ok()))
 }
 
 /// The artifact at `path`, holding the weights `seats` names and no other.
@@ -220,10 +241,11 @@ impl Slots {
     /// Whether the weight `name` of `trace` is in a slot laid from no file.
     #[must_use]
     pub fn vacant(&self, param: &poem_ir::Param) -> bool {
-        param.placement == ParamPlacement::Slot
-            && !(self.laid.keys()).any(|slot| {
-                (param.name.strip_prefix(slot.as_str())).is_some_and(|rest| rest.starts_with('.'))
-            })
+        let laid = |slot: &String| {
+            (param.name.strip_prefix(slot.as_str())).is_some_and(|rest| rest.starts_with('.'))
+        };
+        param.placement.in_slot()
+            && (!self.laid.keys().any(laid) || self.left_out.contains(&param.name))
     }
 }
 
@@ -255,7 +277,7 @@ impl Weights {
         let mut opened: BTreeMap<Stamp, (Artifact, BTreeMap<String, Laid>)> = BTreeMap::new();
         for (slot, stamp) in &laid {
             let path = stamp.path();
-            let seats = seats(trace, slot)?;
+            let seats = seats(trace, slot, holds_part(trace, slot, path))?;
             if seats.is_empty() {
                 let why = format!("is asked for in `{slot}`, which this model has no slot of");
                 return Err(refused(path, why));
@@ -298,6 +320,7 @@ impl Weights {
             handles.rewind();
         }
         let nowhere = Buffer::zeroed(device, 0)?;
+        self.slots.left_out.clear();
         for slot in std::mem::take(&mut self.slots.laid).into_keys() {
             for param in of_slot(trace, &slot).into_values() {
                 handles.rebind(self.handle(trace, param)?, &nowhere)?;
@@ -317,7 +340,10 @@ impl Weights {
         for (slot, stamp) in laid {
             let net = &self.slots.nets[&stamp];
             for (name, param) in of_slot(trace, &slot) {
-                let Laid { at, bytes, .. } = net.weights[name];
+                let Some(&Laid { at, bytes, .. }) = net.weights.get(name) else {
+                    (self.slots.left_out).insert(trace.params[param].name.clone());
+                    continue;
+                };
                 handles.point(
                     self.handle(trace, param)?,
                     Binding::cut(&net.buffer, at, bytes),

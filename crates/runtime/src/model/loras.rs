@@ -69,6 +69,36 @@ impl Kind {
     }
 }
 
+/// Why the ControlNet `name`, imported to `file`, is not given a picture of
+/// the kind `asked`; `None` where it is.
+fn other_kind(name: &str, file: &Path, asked: Option<&str>) -> Option<String> {
+    let held = checkpoint::file::zt::read_attributes(file).ok()?;
+    let kinds: Option<Vec<&str>> = held
+        .get(checkpoint::file::serve::CONTROL_KINDS_KEY)
+        .map(|kinds| kinds.split(',').collect());
+    match (kinds, asked) {
+        (None, None) => None,
+        (None, Some(kind)) => Some(format!(
+            "the ControlNet `{name}` draws by one kind of picture, the one it was made for: give \
+             it no `kind` (`{kind}`)"
+        )),
+        (Some(kinds), Some(kind)) if kinds.contains(&kind) => None,
+        (Some(kinds), asked) => {
+            let kinds: Vec<_> = kinds.iter().map(|kind| format!("`{kind}`")).collect();
+            let kinds = kinds.join(", ");
+            Some(match asked {
+                Some(kind) => {
+                    format!("the ControlNet `{name}` draws by no `{kind}`: its kinds are {kinds}")
+                }
+                None => format!(
+                    "the ControlNet `{name}` draws by many kinds of picture: say which its \
+                     picture is (`kind`), one of {kinds}"
+                ),
+            })
+        }
+    }
+}
+
 /// One file of a set: its name, the file it was when asked for, and how
 /// strongly a LoRA is added.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +159,7 @@ pub(crate) struct Set {
 
 impl Set {
     /// The set `asked` names, `(name, strength)` each, and `fills`, `(slot,
-    /// name)` each, as the folder holds them now: a file laid there since the
+    /// name, kind)` each, as the folder holds them now: a file laid there since the
     /// boot is found.
     ///
     /// # Errors
@@ -137,7 +167,7 @@ impl Set {
     /// What the request is to change, in words for its client.
     pub(crate) fn asked(
         asked: &[(String, f32)],
-        fills: &[(String, String)],
+        fills: &[(String, String, Option<String>)],
     ) -> Result<Set, String> {
         if asked.is_empty() && fills.is_empty() {
             return Ok(Set::default());
@@ -152,15 +182,19 @@ impl Set {
     fn among(
         dir: &Path,
         asked: &[(String, f32)],
-        fills: &[(String, String)],
+        fills: &[(String, String, Option<String>)],
     ) -> Result<Set, String> {
         let files = files(dir);
         let mut laid: Vec<(String, One)> = Vec::with_capacity(fills.len());
-        for (slot, name) in fills {
+        for (slot, name, kind) in fills {
             if laid.iter().any(|(other, _)| other == slot) {
                 return Err(format!("`{slot}` is asked to hold two ControlNets"));
             }
-            laid.push((slot.clone(), One::among(&files, Kind::Control, name, 1.0)?));
+            let one = One::among(&files, Kind::Control, name, 1.0)?;
+            if let Some(why) = other_kind(name, &one.file, kind.as_deref()) {
+                return Err(why);
+            }
+            laid.push((slot.clone(), one));
         }
         laid.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut set: Vec<One> = Vec::with_capacity(asked.len());
@@ -505,6 +539,9 @@ mod tests {
             if let Some(mark) = mark {
                 says.insert(mark.to_string(), "sdxl".to_string());
             }
+            if name == "union" {
+                says.insert(CONTROL_KINDS_KEY.to_string(), "pose,depth".to_string());
+            }
             let file = dir.join(format!("{name}.zt"));
             let writer = checkpoint::file::write::Writer::create(&file, &says).unwrap();
             writer.finish().unwrap();
@@ -513,7 +550,7 @@ mod tests {
             let asked: Vec<_> = asked.iter().map(|(n, s)| (n.to_string(), *s)).collect();
             Set::among(&dir, &asked, &[])
         };
-        use checkpoint::file::serve::{CONTROL_KEY, LORA_KEY};
+        use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY, LORA_KEY};
         assert!(of(&[("ink", 1.0)]).unwrap_err().contains("holds none"));
         laid("model", None);
         laid("ink", Some(LORA_KEY));
@@ -540,7 +577,7 @@ mod tests {
         // A slot is laid from a ControlNet alone, and from one.
         let filled = |fills: &[(&str, &str)]| {
             let fills: Vec<_> = (fills.iter())
-                .map(|(slot, name)| (slot.to_string(), name.to_string()))
+                .map(|(slot, name)| (slot.to_string(), name.to_string(), None))
                 .collect();
             Set::among(&dir, &[], &fills)
         };
@@ -554,6 +591,22 @@ mod tests {
         assert!(why.contains("no ControlNet `ink`") && why.contains("holds `pose`"));
         let twice = filled(&[("control.0", "pose"), ("control.0", "pose")]);
         assert!(twice.unwrap_err().contains("two ControlNets"));
+        // One of many kinds is told its picture's, and any other none.
+        laid("union", Some(CONTROL_KEY));
+        let kind = |name: &str, kind: Option<&str>| {
+            let fill = (
+                "control.0".to_string(),
+                name.to_string(),
+                kind.map(Into::into),
+            );
+            Set::among(&dir, &[], &[fill])
+        };
+        assert!(kind("union", Some("depth")).is_ok() && kind("pose", None).is_ok());
+        let why = kind("union", None).unwrap_err();
+        assert!(why.contains("one of `pose`, `depth`"), "{why}");
+        let why = kind("union", Some("tile")).unwrap_err();
+        assert!(why.contains("no `tile`"), "{why}");
+        assert!(kind("pose", Some("pose")).unwrap_err().contains("one kind"));
         assert!(
             of(&[("ink", 1.0), ("ink", 0.5)])
                 .unwrap_err()

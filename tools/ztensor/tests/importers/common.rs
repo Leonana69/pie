@@ -339,13 +339,14 @@ pub fn slotted(arch: &str, args: &[&str]) -> Vec<poem_ir::Param> {
         .trace(arch, poem::Platform::Metal, &Knobs::default())
         .unwrap_or_else(|why| panic!("{arch} {args:?}: {why:#}"));
     (trace.params.into_iter())
-        .filter(|param| param.placement == poem_ir::ParamPlacement::Slot)
+        .filter(|param| param.placement.in_slot())
         .collect()
 }
 
 /// Reads `release`, a file of what the first slot of the program `models/<arch>` makes of `args`
-/// holds, and asserts each of its weights is read, once, onto all those of `slot` and no other.
-pub fn reads_slot(arch: &str, args: &[&str], release: &Release, slot: &str) {
+/// holds, and asserts each of its weights is read, once, onto all those of `slot` and no other:
+/// where it is `whole`, those of the part a file may leave out among them.
+pub fn reads_slot(arch: &str, args: &[&str], release: &Release, slot: &str, whole: bool) {
     let program = program(arch, args);
     assert_eq!(program.slots().first().map(String::as_str), Some(slot));
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
@@ -356,6 +357,7 @@ pub fn reads_slot(arch: &str, args: &[&str], release: &Release, slot: &str) {
     let slots = slotted(arch, args);
     let first = slots
         .iter()
+        .filter(|param| whole || param.placement == poem_ir::ParamPlacement::Slot)
         .map(|param| param.name.as_str())
         .filter(|name| {
             name.strip_prefix(slot)
