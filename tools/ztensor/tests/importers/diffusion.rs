@@ -2152,6 +2152,98 @@ fn qwen_image_vae(t: &mut crate::common::Tensors) {
     }
 }
 
+/// Krea 2 as ComfyUI's three files store it: its denoiser one file, under ComfyUI's own prefix or
+/// none. The last layer of its text encoder, and the norm after it, are past what it reads.
+#[test]
+fn krea2() {
+    let past = |name: &str| {
+        let text = name.strip_prefix("te.model.language_model.");
+        text.is_some_and(|name| name.starts_with("layers.35.") || name == "norm.weight")
+            || name.contains(".time_conv.")
+    };
+    for prefix in ["model.diffusion_model.", ""] {
+        reads_whole_but("krea2.poem", &["size=12b"], &krea2_release(prefix), past);
+    }
+}
+
+/// A release of Krea 2, its denoiser's names after `prefix`.
+fn krea2_release(prefix: &str) -> Release {
+    let (dim, text) = (6144, 2560);
+    let mut t = crate::common::Tensors::new(&format!("dit.{prefix}"));
+    let block = |t: &mut crate::common::Tensors, s: String, dim, over, inter| {
+        for (leg, out) in [
+            ("wq", dim),
+            ("wk", over),
+            ("wv", over),
+            ("gate", dim),
+            ("wo", dim),
+        ] {
+            t.linear(format!("{s}.attn.{leg}"), out, dim);
+        }
+        for (leg, out, inp) in [
+            ("gate", inter, dim),
+            ("up", inter, dim),
+            ("down", dim, inter),
+        ] {
+            t.linear(format!("{s}.mlp.{leg}"), out, inp);
+        }
+        for norm in ["qnorm", "knorm"] {
+            t.put(format!("{s}.attn.qknorm.{norm}.scale"), &[128]);
+        }
+        for norm in ["prenorm", "postnorm"] {
+            t.put(format!("{s}.{norm}.scale"), &[dim]);
+        }
+    };
+    for i in 0..28 {
+        block(&mut t, format!("blocks.{i}"), dim, 1536, 16384);
+        t.put(format!("blocks.{i}.mod.lin"), &[6 * dim]);
+    }
+    for i in 0..2 {
+        for blocks in ["layerwise_blocks", "refiner_blocks"] {
+            block(&mut t, format!("txtfusion.{blocks}.{i}"), text, text, 6912);
+        }
+    }
+    t.linear("txtfusion.projector", 1, 12);
+    t.put("txtmlp.0.scale", &[text]);
+    t.biased("txtmlp.1", dim, text);
+    t.biased("txtmlp.3", dim, dim);
+    t.biased("first", dim, 64);
+    t.biased("tmlp.0", dim, 256);
+    t.biased("tmlp.2", dim, dim);
+    t.biased("tproj.1", 6 * dim, dim);
+    t.put("last.norm.scale", &[dim]);
+    t.put("last.modulation.lin", &[2, dim]);
+    t.biased("last.linear", 64, dim);
+
+    t.under("te.model.language_model.");
+    t.linear("embed_tokens", 151_936, text);
+    t.put("norm.weight", &[text]);
+    for l in 0..36 {
+        let s = format!("layers.{l}.");
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            t.put(format!("{s}{norm}.weight"), &[text]);
+        }
+        for (leg, out, inp) in [
+            ("q", 4096, text),
+            ("k", 1024, text),
+            ("v", 1024, text),
+            ("o", text, 4096),
+        ] {
+            t.linear(format!("{s}self_attn.{leg}_proj"), out, inp);
+        }
+        for norm in ["q_norm", "k_norm"] {
+            t.put(format!("{s}self_attn.{norm}.weight"), &[128]);
+        }
+        t.linear(format!("{s}mlp.gate_proj"), 9728, text);
+        t.linear(format!("{s}mlp.up_proj"), 9728, text);
+        t.linear(format!("{s}mlp.down_proj"), text, 9728);
+    }
+
+    t.under("vae.");
+    qwen_image_vae(&mut t);
+    t.release()
+}
+
 /// A LoRA of Krea 2 names every layer of its transformer as either codebase
 /// does, whatever the tool puts before them; the projector over the encoder's
 /// taps, one row there, is a weight a tap here.

@@ -97,6 +97,21 @@ def read_te(reads, te, prefix):
         reads.read(w.mlp.up, n("mlp.up_proj.weight"))
         reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
+# What stands before the DiT's names: ComfyUI's, or nothing.
+PREFIXES = ["model.diffusion_model.", ""]
+
+# A tensor only a Krea 2 has, among the DiT's.
+TOLD_BY = "txtfusion.projector.weight"
+
+def prefix_of():
+    """What stands before the DiT's names in the checkpoint read, `None` in
+    one that holds no Krea 2."""
+    for p in PREFIXES:
+        for part in ["dit.", ""]:
+            if has(part + p + TOLD_BY):
+                return part + p
+    return None
+
 def checkpoints_of(c):
 
     def read_b(reads, proj, stem):
@@ -166,8 +181,8 @@ def checkpoints_of(c):
         checkpoint(
             "hf",
             told = told,
-            recognizes = lambda chk: has("dit.txtfusion.projector.weight") or has("txtfusion.projector.weight"),
-            extra = lambda b, m: read_all(b, m, "dit." if has("dit.txtfusion.projector.weight") else ""),
+            recognizes = lambda chk: prefix_of() != None,
+            extra = lambda b, m: read_all(b, m, prefix_of()),
         ),
     ]
 
@@ -175,7 +190,7 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
-    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     return checkpoints_of(c)
 
 def upscalers(b, s, m):

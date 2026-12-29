@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 use crate::file::{Metadata, diffusers, snapshot, zt};
+use crate::types::{DType, Encoding};
 
 /// The models whose tunes come so.
 #[derive(Debug)]
@@ -16,6 +17,8 @@ pub struct Family {
     /// Weights only its denoiser has, by the names the tools that save one
     /// give them: any of them tells it.
     told_by: &'static [&'static str],
+    /// Whether an import reads one that was made smaller, by its codes (`int8`).
+    codes: bool,
     rest: Rest,
 }
 
@@ -30,20 +33,32 @@ enum Rest {
 
 /// A file every tune of a family is read with.
 #[derive(Debug)]
-struct Piece {
+pub struct Piece {
     /// The component it is.
-    folder: &'static str,
+    pub folder: &'static str,
     /// What its release calls it.
-    name: &'static str,
+    pub name: &'static str,
     /// Tensors it holds, and one that a larger model of its kind holds too.
     holds: &'static [(&'static str, &'static [i64])],
     lacks: Option<&'static str>,
 }
 
-const FAMILIES: [Family; 2] = [
+/// Qwen-Image's VAE, which others draw by too.
+const QWEN_IMAGE_VAE: Piece = Piece {
+    folder: "vae",
+    name: "qwen_image_vae.safetensors",
+    holds: &[
+        ("decoder.conv1.weight", &[384, 16, 3, 3, 3]),
+        ("decoder.middle.0.residual.0.gamma", &[384, 1, 1, 1]),
+    ],
+    lacks: None,
+};
+
+static FAMILIES: [Family; 3] = [
     Family {
         entry: "moss_image.poem",
         told_by: &["model.diffusion_model.layers.0.proj.ffn_up_gate.weight"],
+        codes: true,
         rest: Rest::Release("MOSSImagePipeline"),
     },
     Family {
@@ -54,6 +69,7 @@ const FAMILIES: [Family; 2] = [
             "model.diffusion_model.llm_adapter.blocks.0.cross_attn.q_proj.weight",
             "llm_adapter.blocks.0.cross_attn.q_proj.weight",
         ],
+        codes: false,
         rest: Rest::Files(&[
             Piece {
                 folder: "text_encoder",
@@ -65,15 +81,33 @@ const FAMILIES: [Family; 2] = [
                 ],
                 lacks: Some("model.layers.28.self_attn.q_norm.weight"),
             },
+            QWEN_IMAGE_VAE,
+        ]),
+    },
+    Family {
+        entry: "krea2.poem",
+        // (as `importers/krea2.poem` reads it: ComfyUI's name, and none before it)
+        told_by: &[
+            "model.diffusion_model.txtfusion.projector.weight",
+            "txtfusion.projector.weight",
+        ],
+        codes: false,
+        rest: Rest::Files(&[
             Piece {
-                folder: "vae",
-                name: "qwen_image_vae.safetensors",
+                folder: "text_encoder",
+                name: "qwen3vl_4b_bf16.safetensors",
+                // Qwen3-VL 4B: 2B is narrower and 8B wider.
                 holds: &[
-                    ("decoder.conv1.weight", &[384, 16, 3, 3, 3]),
-                    ("decoder.middle.0.residual.0.gamma", &[384, 1, 1, 1]),
+                    ("model.language_model.embed_tokens.weight", &[151_936, 2560]),
+                    (
+                        "model.language_model.layers.35.self_attn.q_norm.weight",
+                        &[128],
+                    ),
+                    ("model.visual.pos_embed.weight", &[2304, 1024]),
                 ],
                 lacks: None,
             },
+            QWEN_IMAGE_VAE,
         ]),
     },
 ];
@@ -96,6 +130,28 @@ impl Family {
                     .iter()
                     .any(|name| shape(&held, name).is_some())
         })
+    }
+
+    /// What the tools call the format of the denoiser at `file`, where that is one no import of
+    /// the family reads (`fp8`).
+    #[must_use]
+    pub fn unread(&self, file: &Path) -> Option<&'static str> {
+        (!self.codes).then(|| codes(&held(file)?))?
+    }
+
+    /// Every family whose tunes come so.
+    #[must_use]
+    pub fn all() -> &'static [Family] {
+        &FAMILIES
+    }
+
+    /// The files a tune of it is read with, where they are files of their own.
+    #[must_use]
+    pub fn pieces(&self) -> &'static [Piece] {
+        match self.rest {
+            Rest::Release(_) => &[],
+            Rest::Files(pieces) => pieces,
+        }
     }
 
     /// Whether the rest is a full release's, rather than files of their own.
@@ -127,10 +183,32 @@ fn shape<'a>(held: &'a Metadata, name: &str) -> Option<&'a [i64]> {
     Some(&held.tensor_by_name(name)?.shape)
 }
 
+/// What the tools call the format of the codes that `held`, a file made smaller, keeps its layers
+/// in. `None` where they are floats as they were trained.
+fn codes(held: &Metadata) -> Option<&'static str> {
+    let wide = [DType::Bf16, DType::F16, DType::F32].map(Encoding::Raw);
+    let mut layers = held.weights().filter(|raw| raw.shape.len() > 1);
+    let coded = layers.find(|raw| !wide.contains(&raw.encoding))?;
+    let scaled = |by: &str| shape(held, &format!("{}{by}", coded.name)).is_some();
+    Some(match coded.encoding.dtype() {
+        DType::I8 => "int8",
+        _ if scaled("_scale_2") => "nvfp4",
+        _ => "fp8",
+    })
+}
+
 impl Piece {
     fn is(&self, held: &Metadata) -> bool {
         let holds = |(name, of): &(&str, &[i64])| shape(held, name) == Some(*of);
-        self.holds.iter().all(holds) && self.lacks.is_none_or(|name| shape(held, name).is_none())
+        self.holds.iter().all(holds)
+            && self.lacks.is_none_or(|name| shape(held, name).is_none())
+            && codes(held).is_none()
+    }
+
+    /// Whether the file at `file` is one.
+    #[must_use]
+    pub fn is_at(&self, file: &Path) -> bool {
+        held(file).is_some_and(|held| self.is(&held))
     }
 }
 
@@ -149,6 +227,8 @@ pub struct Lacking {
     pub family: &'static Family,
     /// What of it, in words.
     what: String,
+    /// Each file of its own it is read with, and where that is, if it was found.
+    pub pieces: Vec<(&'static Piece, Option<PathBuf>)>,
 }
 
 impl std::fmt::Display for Lacking {
@@ -239,6 +319,7 @@ impl Pieces {
                 let (rest, folder) = found.ok_or_else(|| Lacking {
                     family,
                     what: format!("the rest, in the folder of a full release (`{class}`), was"),
+                    pieces: Vec::new(),
                 })?;
                 (rest, Some(folder))
             }
@@ -261,7 +342,12 @@ impl Pieces {
                 if !lacks.is_empty() {
                     let was = if lacks.len() == 1 { "was" } else { "were" };
                     let what = format!("{} {was}", lacks.join(" and "));
-                    return Err(Lacking { family, what });
+                    let pieces = pieces.iter().zip(found).collect();
+                    return Err(Lacking {
+                        family,
+                        what,
+                        pieces,
+                    });
                 }
                 let rest = pieces.iter().zip(found.into_iter().flatten());
                 let rest = rest.map(|(piece, path)| component(piece.folder, &path, None));
@@ -298,6 +384,17 @@ impl Pieces {
                 .flat_map(|component| component.weights.iter().cloned())
                 .collect(),
         }
+    }
+
+    /// Each file of its own the denoiser is read with, and where that is: none where the rest
+    /// is a release's.
+    #[must_use]
+    pub fn pieces(&self) -> Vec<(&'static Piece, &Path)> {
+        let files = self.components[1..]
+            .iter()
+            .flat_map(|component| &component.weights);
+        let files = files.map(PathBuf::as_path);
+        self.family.pieces().iter().zip(files).collect()
     }
 
     /// The bytes of all the files it is read from.

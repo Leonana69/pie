@@ -10,12 +10,17 @@ const LAYER: &str = "model.layers.27.self_attn.q_norm.weight";
 
 /// A safetensors file of `tensors`, its weights a hole.
 fn file(at: PathBuf, tensors: &[(&str, &[u64])]) -> PathBuf {
+    coded(at, tensors, "BF16", 2)
+}
+
+/// One whose weights are of `dtype`, `wide` bytes each.
+fn coded(at: PathBuf, tensors: &[(&str, &[u64])], dtype: &str, wide: u64) -> PathBuf {
     let mut end = 0;
     let mut header = serde_json::Map::new();
     for (name, shape) in tensors {
         let from = end;
-        end += shape.iter().product::<u64>() * 2;
-        let row = serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [from, end]});
+        end += shape.iter().product::<u64>() * wide;
+        let row = serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [from, end]});
         header.insert((*name).to_string(), row);
     }
     let header = serde_json::to_vec(&header).unwrap();
@@ -159,6 +164,72 @@ fn an_anima_reads_with_the_text_encoder_and_vae_near_it() {
     vae(at("draws/Anima/a.safetensors"));
     let found = Pieces::find(&tune, &named, &near).unwrap().unwrap();
     assert_eq!(found.rest(), named);
+}
+
+#[test]
+fn a_krea_2_reads_with_the_text_encoder_and_vae_near_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let qwen: [(&str, &[u64]); 3] = [
+        ("model.language_model.embed_tokens.weight", &[151_936, 2560]),
+        (
+            "model.language_model.layers.35.self_attn.q_norm.weight",
+            &[128],
+        ),
+        ("model.visual.pos_embed.weight", &[2304, 1024]),
+    ];
+    // One made smaller is not read, so it is not taken for the one that is.
+    coded(at("a/text_encoders/fp8.safetensors"), &qwen, "F8_E4M3", 1);
+    let decodes = vae(at("a/vae/diffusion_pytorch_model.safetensors"));
+    // As ComfyUI names what draws, and as its release does.
+    for (nth, prefix) in ["model.diffusion_model.", ""].into_iter().enumerate() {
+        let name = format!("{prefix}txtfusion.projector.weight");
+        let tune = file(at(&format!("b/{nth}.safetensors")), &[(&name, &[12, 1])]);
+        let lacking = Pieces::find(&tune, &[], &[at("a")]).unwrap_err();
+        assert_eq!(lacking.family.entry, "krea2.poem");
+        let found: Vec<_> = (lacking.pieces.iter())
+            .map(|(piece, file)| (piece.name, file.clone()))
+            .collect();
+        let lacks = ("qwen3vl_4b_bf16.safetensors", None);
+        let has = ("qwen_image_vae.safetensors", Some(decodes.clone()));
+        assert_eq!(found, [lacks, has]);
+
+        let reads = file(at("c/text_encoder/model.safetensors"), &qwen);
+        let whole = Pieces::find(&tune, &[], &[at("a"), at("c")]).unwrap();
+        let whole = whole.unwrap();
+        let files: Vec<_> = whole.pieces().iter().map(|(_, file)| *file).collect();
+        assert_eq!(files, [&reads, &decodes]);
+        let named = whole.metadata().unwrap();
+        assert!(named.tensor_by_name(&format!("dit.{name}")).is_some());
+        std::fs::remove_file(reads).unwrap();
+    }
+    // An Anima draws by the same VAE.
+    let vaes = Family::all().iter().filter(|family| {
+        let mut pieces = family.pieces().iter();
+        pieces.any(|piece| piece.is_at(&decodes))
+    });
+    let vaes: Vec<_> = vaes.map(|family| family.entry).collect();
+    assert_eq!(vaes, ["anima.poem", "krea2.poem"]);
+}
+
+/// A file made smaller says so before the rest of its model is looked for.
+#[test]
+fn a_denoiser_made_smaller_is_named_where_no_import_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let unread = |name: &str, dtype: &str, more: &[(&str, &[u64])]| {
+        let wide = if dtype == "BF16" { 2 } else { 1 };
+        let tensors = [&[(name, &[8, 4][..])], more].concat();
+        let file = coded(dir.path().join("tune.safetensors"), &tensors, dtype, wide);
+        Family::of(&file).unwrap().unread(&file)
+    };
+    let krea = "txtfusion.projector.weight";
+    let second: (&str, &[u64]) = ("txtfusion.projector.weight_scale_2", &[1]);
+    assert_eq!(unread(krea, "BF16", &[]), None);
+    assert_eq!(unread(krea, "F8_E4M3", &[]), Some("fp8"));
+    assert_eq!(unread(krea, "F8_E4M3", &[second]), Some("nvfp4"));
+    assert_eq!(unread(krea, "I8", &[]), Some("int8"));
+    assert_eq!(unread(ANIMA, "I8", &[]), Some("int8"));
+    assert_eq!(unread(MOSS, "I8", &[]), None);
 }
 
 #[test]
