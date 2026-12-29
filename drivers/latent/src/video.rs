@@ -1230,6 +1230,7 @@ pub async fn generate(
             controls: &[],
             zeroed: Vec::new(),
         },
+        None,
     )
     .await?;
 

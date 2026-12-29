@@ -40,6 +40,7 @@
 
 use std::collections::BTreeMap;
 
+use compat::partial::Events;
 use compat::{ApiError, Incoming, images};
 use inferlet::drawing::{self, Modality, Sampling, guidance_by_expert};
 use inferlet::frames::ImageFormat;
@@ -52,6 +53,7 @@ mod audio;
 mod compose;
 mod control;
 mod look;
+mod preview;
 mod reference;
 mod restore;
 mod sampler;
@@ -966,6 +968,10 @@ async fn serve_restore(
         let why = "this model draws its `images` larger, and is told nothing by another";
         return Err(ApiError::openai(why, Some("control")).into());
     }
+    if req.stream.is_some() {
+        let why = "this model draws its `images` larger in one step, and has nothing to stream";
+        return Err(ApiError::openai(why, Some("stream")).into());
+    }
     let (png, size) = restore::draw(&req, &form, restorer)
         .await
         .map_err(Failed::into_error)?;
@@ -1018,15 +1024,29 @@ async fn serve_image(
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
+    let mut stream = req.stream.map(|asked| {
+        let events = Events {
+            edit: incoming.path.trim_end_matches('/').ends_with("/edits"),
+            created: incoming.time,
+            pictures: req.n,
+        };
+        preview::Stream::new(asked, events)
+    });
     let drawn = generate(
         &req,
         (&pictures, start, looks, controls),
         template,
         steps,
         guidance,
+        stream.as_mut(),
     )
-    .await
-    .map_err(Failed::into_error)?;
+    .await;
+    let drawn = match (drawn, stream.take()) {
+        (Ok(drawn), None) => drawn,
+        (Ok(drawn), Some(stream)) => return stream.finish(&drawn.pngs, drawn.size, drawn.trace),
+        (Err(failed), Some(stream)) => return stream.fail(failed.into_error()),
+        (Err(failed), None) => return Err(failed.into_error().into()),
+    };
     let trace = (drawn.trace)
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
@@ -1172,6 +1192,7 @@ async fn generate(
     template: &PromptTemplate,
     steps: u32,
     guidance: f32,
+    mut stream: Option<&mut preview::Stream>,
 ) -> std::result::Result<Drawn, Failed> {
     let asked_sampler = asked_sampler(req.sampler.as_deref())?;
     let solver = asked_sampler.map(|sampler| sampler.solver);
@@ -1550,6 +1571,9 @@ async fn generate(
     if let (Some(trace), Some(_)) = (&mut trace, &begun) {
         trace.passes.push("vae.encode".into());
     }
+    if let Some(stream) = &mut stream {
+        stream.size = window.map_or((width, height), |(_, _, w, h)| (w, h));
+    }
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1568,6 +1592,7 @@ async fn generate(
             controls: &told,
             zeroed,
         },
+        stream,
     )
     .await?;
     if let Some(trace) = &mut trace {

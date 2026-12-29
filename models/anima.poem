@@ -22,6 +22,7 @@ load("./krea2.poem", "vae", KREA2 = "SIZES")
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "published", "sized")
 load("./lib/text_encoders.poem", "encoding")
@@ -343,6 +344,7 @@ def anima(c):
                 # (a picture's side in pixels is a multiple of this: 8 pixels
                 # a latent, a token's square of them)
                 "size_multiple": 8 * PATCH,
+                "preview": PREVIEWS["qwen_image"],
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`cfg`: it is guided beside the unconditional where

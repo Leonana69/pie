@@ -27,6 +27,7 @@ use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
 use crate::control::Control;
+use crate::preview::{self, Shown};
 use crate::start::Start;
 use crate::{Failed, encode, lane, on};
 
@@ -655,11 +656,17 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
 
 /// Runs `d`'s loop on `pipe`: every step's pass submitted, the samples left
 /// in their channels.
+/// `stream`, where a request has one, is shown the first sample of each item
+/// as it goes ([`crate::preview`]).
 #[expect(
     clippy::too_many_lines,
     reason = "one loop: its bindings, its prologue and epilogue, its passes"
 )]
-pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Denoised, Failed> {
+pub async fn denoise(
+    pipe: &Pipeline,
+    d: Denoise<'_>,
+    mut stream: Option<&mut preview::Stream>,
+) -> std::result::Result<Denoised, Failed> {
     let solver = d.solver.map_or_else(model::solver, Ok)?;
     let start = model::start()?;
     let causal_context = model::latent()?.is_some_and(|space| space.causal_context);
@@ -879,7 +886,16 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         .collect();
     // (`guided`: the scale the step's velocity is guided at beside its
     // unconditional; none where it runs its conditional alone)
-    let epilogue_of = |part: Vec<u32>, last: bool, guided: Option<f32>| {
+    // What each step keeps for a stream of the clips (`j` 0, one frame).
+    let shown = match (&stream, samples.first().map(|sample| sample.shape)) {
+        (Some(stream), Some(Shape::Clip([1, h, w, c]))) => {
+            stream.shown([h, w, c], d.items, d.sched.steps(), num_steps)?
+        }
+        _ => None,
+    };
+    // (`seen`: how many steps the pass is sent for)
+    let epilogue_of = |part: Vec<u32>, last: bool, guided: Option<f32>, seen: u32| {
+        let see = (shown.as_ref().filter(|_| last)).map(|shown| shown.keep(seen));
         let (stepped, grids_ep, velocities, kept, step_seeds) = (
             samples.clone(),
             grids.clone(),
@@ -940,6 +956,15 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     _ => v,
                 };
                 let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
+                if let Some(see) = see.as_ref().filter(|_| sample.j == 0) {
+                    let denoised = match grid.tables {
+                        Tables::Dpm([_, skip, out, ..], _) => {
+                            &(&by(&skip, &step) * &xs) + &(&by(&out, &step) * &v)
+                        }
+                        _ => &xs - &(&by(&grid.sigmas, &step) * &v),
+                    };
+                    see(sample.item, &denoised);
+                }
                 // The unit noise of the evaluation that lands at `i`.
                 let noise_at = |i: &Tensor| {
                     let key = scatter_set(
@@ -1069,7 +1094,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                    part: &[u32],
                    last: bool,
                    guided: Option<f32>,
-                   under: &[&Control]|
+                   under: &[&Control],
+                   seen: u32|
      -> std::result::Result<(Built, (u32, u32), u32), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
@@ -1109,7 +1135,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         if first {
             pass.prologue(prologue.clone());
         }
-        let step = epilogue_of(part.to_vec(), last, guided);
+        let step = epilogue_of(part.to_vec(), last, guided, seen);
         let landed = stateful.then(|| Channel::new([1], dtype::u32));
         pass.epilogue(move || {
             step();
@@ -1126,7 +1152,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let parts_of = |reading: &str,
                     first: bool,
                     guided: Option<f32>,
-                    under: &[&Control]|
+                    under: &[&Control],
+                    seen: u32|
      -> std::result::Result<Vec<Built>, Failed> {
         let groups = if guided.is_some() {
             &groups
@@ -1134,7 +1161,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             &conditional
         };
         Ok(split(groups, &fits, |part, at| match at {
-            None => pass_of(reading, first, part, true, guided, under),
+            None => pass_of(reading, first, part, true, guided, under, seen),
             Some(i) => pass_of(
                 reading,
                 first && i == 0,
@@ -1142,34 +1169,38 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 i + 1 == groups.len(),
                 guided,
                 under,
+                seen,
             ),
         })??)
     };
     // (a step's passes, by its reading, whether it is the first, the scale it
     // is guided at, and which controls it is drawn under)
     type Key = (String, bool, Option<u32>, Vec<bool>);
-    let mut passes: Vec<(Key, Vec<Built>)> = Vec::new();
+    let key_of = |step: u32| -> Key {
+        (
+            sched.reading(step),
+            step == 0,
+            guided(cfg, guidance[step as usize]).map(f32::to_bits),
+            (d.controls.iter())
+                .map(|control| control.counts(step, num_steps))
+                .collect(),
+        )
+    };
+    let newest = || shown.as_ref().map_or(0, Shown::newest);
+    let mut passes: Vec<(Key, Vec<Built>, usize)> = Vec::new();
     let mut flying = VecDeque::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
     for step in 0..num_steps {
         let guided = guided(cfg, guidance[step as usize]);
-        let counts: Vec<bool> = (d.controls.iter())
-            .map(|control| control.counts(step, num_steps))
-            .collect();
-        let under: Vec<&Control> = (d.controls.iter().zip(&counts))
+        let key = key_of(step);
+        let under: Vec<&Control> = (d.controls.iter().zip(&key.3))
             .filter_map(|(control, counts)| counts.then_some(control))
             .collect();
-        let key = (
-            sched.reading(step),
-            step == 0,
-            guided.map(f32::to_bits),
-            counts,
-        );
         if stateful {
             // A lane that keeps a state (a recurrence over its rows) reads
             // each evaluation's rows from none: a pass and sets of its own,
             // held till it lands, two in flight.
-            let parts = parts_of(&key.0, key.1, guided, &under)?;
+            let parts = parts_of(&key.0, key.1, guided, &under, 1)?;
             let run = if guided.is_some() {
                 &groups
             } else {
@@ -1187,20 +1218,43 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     landed.take_host::<Vec<u32>>().await?;
                 }
             }
+            if let (Some(stream), Some(shown)) = (&mut stream, &shown) {
+                shown.sent(newest());
+                if let Some(landed) = step.checked_sub(2) {
+                    stream.show(shown, landed as usize).await?;
+                }
+            }
             readings.push(key.0);
             continue;
         }
-        let i = match passes.iter().position(|(k, _)| *k == key) {
+        let i = match passes.iter().position(|(k, ..)| *k == key) {
             Some(i) => i,
             None => {
-                passes.push((key.clone(), parts_of(&key.0, key.1, guided, &under)?));
+                let sends = (step..num_steps).filter(|&s| key_of(s) == key);
+                let parts = parts_of(&key.0, key.1, guided, &under, sends.count() as u32)?;
+                passes.push((key.clone(), parts, newest()));
                 passes.len() - 1
             }
         };
         for (pass, _) in &passes[i].1 {
             pass.submit(pipe)?;
         }
+        if let Some(shown) = &shown {
+            shown.sent(passes[i].2);
+        }
         readings.push(key.0);
+    }
+    if let (Some(stream), Some(shown)) = (stream, &shown) {
+        // (every pass is sent by now; a stateful loop has shown all but its
+        // last two)
+        let from = if stateful {
+            num_steps.saturating_sub(2)
+        } else {
+            0
+        };
+        for step in from..num_steps {
+            stream.show(shown, step as usize).await?;
+        }
     }
     let mut out = vec![vec![None; d.streams.len()]; d.items as usize];
     for sample in &samples {

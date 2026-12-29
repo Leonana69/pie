@@ -68,6 +68,13 @@ async fn serve(
   loras_dir` that `ztensor import` of one writes, and the last two the part of
   the steps it counts in) where the model is served for as many
   (`-a controls=1`),
+  and answered in OpenAI's events where it asks for a `stream`
+  (`image_generation.partial_image`, then `image_generation.completed`; an
+  edit's are `image_edit`'s; an `error` event where it fails on the way), shown
+  `partial_images` of them, 0 to 3, or one as often as `partial_every` seconds
+  (0: each step), each a small PNG, a pixel a latent, of what the denoiser
+  makes of the picture at `step` of `steps`, in the colours the model states
+  (`latent.preview`; a model that states none sends the last event alone),
   `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
   where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip.

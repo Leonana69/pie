@@ -17,6 +17,7 @@ load("./flux2.poem", "PACK", "vae")
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "trained_range_flow_sigmas")
 load("./lib/sizes.poem", "default_voxels", "published", "sized")
 load("./lib/text_tokenizers.poem", "MOSS_IMAGE_TOKENIZER")
@@ -268,6 +269,7 @@ def moss_image(c, kv = dtype.bf16):
                 # (a picture's side in pixels is a multiple of this: 8 pixels
                 # a latent, a token's square of them)
                 "size_multiple": 8 * PACK,
+                "preview": PREVIEWS["flux2"],
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`cfg`: it is guided beside the unconditional where

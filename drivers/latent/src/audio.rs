@@ -296,6 +296,7 @@ pub async fn generate(
             controls: &[],
             zeroed,
         },
+        None,
     )
     .await?;
     let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;

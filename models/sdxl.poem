@@ -24,6 +24,7 @@
 # under one reads it.
 
 load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
@@ -141,6 +142,7 @@ def sdxl(c, kv = dtype.bf16):
                 # (a picture's side in pixels is a multiple of this: 8 pixels
                 # a latent, its UNet's grid of latents)
                 "size_multiple": 8 * unet_grid(c.channels),
+                "preview": PREVIEWS["sdxl"],
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
