@@ -161,22 +161,26 @@ fn layers(source: &ztensor::Source) -> Result<BTreeMap<&str, Layer<'_>>> {
     Ok(layers)
 }
 
+/// Rows or columns of a layer, from the first to before the second.
+type Run = (u64, u64);
+
 /// A part of a LoRA's layer a program holds as a weight of its own: its rows
-/// and columns there.
+/// there, the runs of them in the weight's order, and its columns.
 #[derive(Debug)]
 struct Part {
     weight: poem::Weight,
-    rows: (u64, u64),
-    columns: (u64, u64),
+    rows: Vec<Run>,
+    columns: Run,
 }
 
 /// The rows and the columns a weight is of a layer, `None` for all of them.
-type Cut = [Option<(u64, u64)>; 2];
+type Cut = (Option<Vec<Run>>, Option<Run>);
 
 /// What an importer states a weight by, read: its layer, and the rows and
 /// columns of it that the weight is, `None` for all.
 ///
 /// `layer.weight` is the whole, `layer.weight[0:8]` eight of its rows,
+/// `layer.weight[8:16+0:8]` sixteen, the first eight after the others,
 /// `layer.weight[:, 0:8]` eight of its columns, `layer.weight[:, 3]` the one.
 fn stated_part(name: &str) -> Result<Option<(&str, Cut)>> {
     let (whole, cut) = match name
@@ -201,10 +205,13 @@ fn stated_part(name: &str) -> Result<Option<(&str, Cut)>> {
         (from < to).then_some((from, to))
     };
     let cut = match cut {
-        None => Some([None, None]),
+        None => Some((None, None)),
         Some(cut) => match cut.strip_prefix(":, ") {
-            Some(columns) => run(columns).map(|columns| [None, Some(columns)]),
-            None => run(cut).map(|rows| [Some(rows), None]),
+            Some(columns) => run(columns).map(|columns| (None, Some(columns))),
+            None => {
+                let rows: Option<Vec<Run>> = cut.split('+').map(run).collect();
+                rows.map(|rows| (Some(rows), None))
+            }
         },
     };
     let cut = cut.ok_or_else(|| anyhow!("`{name}` is no part of a layer"))?;
@@ -214,40 +221,46 @@ fn stated_part(name: &str) -> Result<Option<(&str, Cut)>> {
 impl Part {
     /// The part `[rows, columns]` of a layer that `weight` is; `None` for one
     /// of another shape, which no product of factors adds to.
-    fn of(weight: poem::Weight, cut: Cut) -> Option<Part> {
-        let [rows, columns] = match (&weight.shape[..], cut) {
+    fn of(weight: poem::Weight, (rows, columns): Cut) -> Option<Part> {
+        let held = match (&weight.shape[..], columns) {
             (&[rows, columns], _) => [rows, columns],
             // (one column of a layer is a weight of one axis)
-            (&[rows], [_, Some((from, to))]) if to - from == 1 => [rows, 1],
+            (&[rows], Some((from, to))) if to - from == 1 => [rows, 1],
             _ => return None,
         };
-        let [rows, columns] =
-            [(cut[0], rows), (cut[1], columns)].map(|(cut, held)| cut.unwrap_or((0, held)));
         Some(Part {
             weight,
-            rows,
-            columns,
+            rows: rows.unwrap_or_else(|| vec![(0, held[0])]),
+            columns: columns.unwrap_or((0, held[1])),
         })
     }
 
     fn sides(&self) -> [u64; 2] {
-        [self.rows, self.columns].map(|(from, to)| to - from)
+        let long = |&(from, to): &Run| to - from;
+        [self.rows.iter().map(long).sum(), long(&self.columns)]
     }
 
     fn meets(&self, other: &Part) -> bool {
-        let over = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
-        over(self.rows, other.rows) && over(self.columns, other.columns)
+        let over = |a: &Run, b: &Run| a.0 < b.1 && b.0 < a.1;
+        let rows = |run| other.rows.iter().any(|held| over(run, held));
+        self.rows.iter().any(rows) && over(&self.columns, &other.columns)
     }
 }
 
 /// The rows and columns of the layer `parts` are, where they are it whole:
 /// each of its places in one of them, and each part as large as its weight.
 fn sides_of(parts: &[Part]) -> Option<[u64; 2]> {
-    let rows = parts.iter().map(|part| part.rows.1).max()?;
+    let rows = (parts.iter().flat_map(|part| &part.rows)).map(|run| run.1);
+    let rows = rows.max()?;
     let columns = parts.iter().map(|part| part.columns.1).max()?;
     let area = |[rows, columns]: [u64; 2]| rows * columns;
     let whole = (parts.iter().enumerate()).all(|(at, part)| {
+        let runs = &part.rows;
+        let once = |(at, run): (usize, &Run)| {
+            (runs[..at].iter()).all(|other| run.0 >= other.1 || other.0 >= run.1)
+        };
         area(part.sides()) == part.weight.shape.iter().product::<u64>()
+            && runs.iter().enumerate().all(once)
             && parts[..at].iter().all(|other| !part.meets(other))
     });
     let held: u64 = parts.iter().map(|part| area(part.sides())).sum();
@@ -275,7 +288,7 @@ impl Names {
             // (several names are often spelled alike)
             let same = |held: &Part| {
                 held.weight.name == part.weight.name
-                    && (held.rows, held.columns) == (part.rows, part.columns)
+                    && (&held.rows, held.columns) == (&part.rows, part.columns)
             };
             if !parts.iter().any(same) {
                 parts.push(part);
@@ -342,6 +355,21 @@ fn unheld(
     )
 }
 
+/// `program`, an entry at the size it takes where none is named, and it at
+/// each other size its file names.
+fn at_each_size(program: poem::star::Program) -> Result<Vec<poem::star::Program>> {
+    let Some(default) = program.argument("size").cloned() else {
+        return Ok(vec![program]);
+    };
+    let others = program.sizes().into_iter().map(poem::Arg::Str);
+    let others = others.filter(|size| *size != default).map(|size| {
+        let args = program.args().clone().with("size", size);
+        program.with_args(&args)
+    });
+    let others = others.collect::<Result<Vec<_>>>()?;
+    Ok(std::iter::once(program).chain(others).collect())
+}
+
 /// The programs installed that hold every layer of `layers`, and why the one
 /// that holds the most of them is not one, where none does. Of several, those
 /// that hold them at the sizes of the LoRA `source`, at `path`: SDXL and SD 1.5
@@ -356,15 +384,21 @@ fn holders(
     for entry in runtime::catalog::lora_entries() {
         let program = runtime::catalog::open_entry(&entry, &poem::Args::new(), None)
             .map_err(|why| anyhow!("{}", why.0))?;
-        let Some(target) = Target::of(&program)? else {
-            continue;
-        };
-        match target.names.held(layers) {
-            (_, None) => whole.push(target),
-            (held, Some(missed)) => {
-                if nearest.as_ref().is_none_or(|(most, _)| held > *most) {
-                    let why = unheld(&target, source, (held, layers.len()), missed);
-                    nearest = Some((held, why));
+        for program in at_each_size(program)? {
+            let Some(target) = Target::of(&program)? else {
+                break;
+            };
+            match target.names.held(layers) {
+                (_, None) => whole.push(target),
+                (held, Some(missed)) => {
+                    if nearest.as_ref().is_none_or(|(most, _)| held > *most) {
+                        let why = unheld(&target, source, (held, layers.len()), missed);
+                        nearest = Some((held, why));
+                    }
+                    // (none of its names: no other size of it holds one)
+                    if held == 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -678,10 +712,18 @@ fn landed<'a>(
         // A part's rows are the second factor's, its columns the first's.
         let down = columns_of(&down, columns, part.columns, bytes_of(a))?;
         let pitch = rank * bytes_of(b);
-        let run = usize::try_from(part.rows.0 * pitch)?..usize::try_from(part.rows.1 * pitch)?;
-        let up = match &up {
-            Cow::Borrowed(all) => Cow::Borrowed(&all[run]),
-            Cow::Owned(all) => Cow::Owned(all[run].to_vec()),
+        let run = |&(from, to): &Run| -> Result<_> {
+            Ok(usize::try_from(from * pitch)?..usize::try_from(to * pitch)?)
+        };
+        let up = match (&up, &part.rows[..]) {
+            (Cow::Borrowed(all), [rows]) => Cow::Borrowed(&all[run(rows)?]),
+            (all, runs) => {
+                let mut rows = Vec::new();
+                for at in runs {
+                    rows.extend_from_slice(&all[run(at)?]);
+                }
+                Cow::Owned(rows)
+            }
         };
         let [at_a, at_b] = PLANES.map(|plane| format!("{}{plane}", part.weight.name));
         let [rows, columns] = part.sides();
@@ -745,7 +787,7 @@ fn planes_for<'a>(
 
 /// What the LoRA `opened`, at `path`, is, read as an import reads it.
 pub fn told(path: &Path, opened: &ztensor::Source) -> Told {
-    let read = || -> Result<Vec<String>> {
+    let read = || -> Result<Vec<Target>> {
         let layers = layers(opened)?;
         let (holders, nearest) = holders(path, opened, &layers)?;
         if holders.is_empty() {
@@ -755,7 +797,12 @@ pub fn told(path: &Path, opened: &ztensor::Source) -> Told {
         if let [only] = &holders[..] {
             planes_for(only, &layers, path, opened)?;
         }
-        Ok(holders.into_iter().map(|holder| holder.entry).collect())
+        Ok(holders)
+    };
+    let fits = read();
+    let model = match fits.as_deref() {
+        Ok([only]) => Some(only.spelling.clone()),
+        _ => None,
     };
     let kind = opened.names().find_map(other_kind);
     let ranks = opened.tensors().filter_map(|tensor| {
@@ -766,7 +813,8 @@ pub fn told(path: &Path, opened: &ztensor::Source) -> Told {
         kind: kind.map_or("LoRA", |(kind, _)| kind),
         rank: ranks.max(),
         made_for: made_for(opened).map(str::to_string),
-        fits: read(),
+        model,
+        fits: fits.map(|fits| fits.into_iter().map(|holder| holder.entry).collect()),
     }
 }
 
@@ -778,6 +826,9 @@ pub struct Told {
     pub rank: Option<u64>,
     /// The model its file says it was trained on.
     pub made_for: Option<String>,
+    /// The one model that holds every layer of it, at its size
+    /// (`flux2(size=klein_9b)`).
+    pub model: Option<String>,
     /// The entries that hold every layer of it (`sdxl.poem`), or why an import
     /// takes it for none.
     pub fits: Result<Vec<String>>,
@@ -1101,6 +1152,57 @@ mod tests {
         assert!(why.contains("[1, 12]"), "{why}");
     }
 
+    /// A layer whose rows the model holds in another order lands with them so,
+    /// and one made for another size of an entry is taken for that size.
+    #[test]
+    fn a_layer_of_other_rows_lands_in_the_models_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, out) = (dir.path().join("a.safetensors"), dir.path().join("a.zt"));
+        let stem = "diffusion_model.final_layer.adaLN_modulation.1";
+        for (size, dim) in [("klein_4b", 3072u64), ("klein_9b", 4096)] {
+            // The file's first `dim` rows are 1, and the rest 2.
+            let mut header = serde_json::Map::new();
+            let mut data: Vec<u8> = Vec::new();
+            for (ending, shape, value) in [
+                ("lora_A", [1, dim], None),
+                ("lora_B", [2 * dim, 1], Some(dim)),
+            ] {
+                let at = data.len();
+                for row in 0..shape[0] * shape[1] {
+                    let later = value.is_some_and(|dim| row >= dim);
+                    data.extend(if later { 2.0f32 } else { 1.0 }.to_le_bytes());
+                }
+                let entry = serde_json::json!({
+                    "dtype": "F32", "shape": shape, "data_offsets": [at, data.len()],
+                });
+                header.insert(format!("{stem}.{ending}.weight"), entry);
+            }
+            let header = serde_json::to_string(&header).unwrap();
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header.as_bytes());
+            bytes.extend(data);
+            std::fs::write(&from, bytes).unwrap();
+            let models = format!("{}/../../models/flux2.poem", env!("CARGO_MANIFEST_DIR"));
+            let args = poem::Args::new().with("size", poem::Arg::Str(size.to_string()));
+            let args = ImportOptions {
+                source: from.display().to_string(),
+                out: Some(out.clone()),
+                force: true,
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&models, args),
+                    importer: None,
+                }),
+                ..ImportOptions::default()
+            };
+            crate::import::run(args, &mut crate::import::NoopObserver).unwrap();
+            let source = ztensor::Source::open(&out).unwrap();
+            let up = (source.tensors()).find(|t| t.name() == "dit.norm_out.lora_b");
+            let up = values(Leaf::F32, &up.unwrap().bytes().unwrap());
+            let (first, last) = up.split_at(usize::try_from(dim).unwrap());
+            assert!(first.iter().all(|v| *v == 2.0) && last.iter().all(|v| *v == 1.0));
+        }
+    }
+
     /// The parts of a layer an importer states are read as they are written,
     /// each with its own rows or columns, and are to be it whole and once.
     #[test]
@@ -1127,6 +1229,9 @@ mod tests {
         ];
         assert_eq!(sides_of(&beside), Some([3, 3]));
         assert_eq!(sides_of(&[part("x.weight", &[8, 6])]), Some([8, 6]));
+        // (all of its rows, the later ones first)
+        let turned = [part("x.weight[4:8+0:4]", &[8, 6])];
+        assert_eq!(sides_of(&turned), Some([8, 6]));
         for wrong in [
             vec![part("x.weight[4:8]", &[4, 6])],
             vec![
@@ -1134,6 +1239,7 @@ mod tests {
                 part("x.weight[2:6]", &[4, 6]),
             ],
             vec![part("x.weight[0:4]", &[5, 6])],
+            vec![part("x.weight[0:4+2:6]", &[8, 6])],
             vec![part("x.weight", &[8, 6]), part("x.weight[0:4]", &[4, 6])],
             vec![],
         ] {
@@ -1142,6 +1248,7 @@ mod tests {
         for wrong in [
             "x.weight[4:4]",
             "x.weight[a]",
+            "x.weight[0:4+]",
             "x.weight[:, 1:]",
             "x.weight[1, 2]",
         ] {

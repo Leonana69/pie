@@ -1847,7 +1847,7 @@ fn moss_image_release(comfy: bool) -> Release {
     t.release()
 }
 
-/// FLUX.2's VAE (`AutoencoderKLFlux2`), its encoder's and decoder's stages these many channels
+/// FLUX.2's VAE as diffusers stores it (`AutoencoderKLFlux2`), its encoder's and decoder's stages these many channels
 /// wide.
 fn flux2_vae(t: &mut crate::common::Tensors, encoder: [usize; 4], decoder: [usize; 4]) {
     let conv = |t: &mut crate::common::Tensors, stem: &str, out, inp, side| {
@@ -2332,4 +2332,304 @@ fn krea2_loras_name_its_layers() {
     held.sort_unstable();
     held.dedup();
     assert_eq!(held.len(), 8 * (28 + 2 + 2) + 7 + 12);
+}
+
+/// FLUX.2 [klein] 4B, its denoiser and its VAE by diffusers' names, and by their makers', after
+/// ComfyUI's prefix and after none. What its text encoder holds past the last layer it takes is
+/// passed over.
+#[test]
+fn flux2() {
+    let past = |name: &str| {
+        let layer = name.strip_prefix("te.model.layers.");
+        let layer = layer.and_then(|name| name.split('.').next()?.parse::<u32>().ok());
+        layer.is_some_and(|layer| layer >= 27) || name == "te.model.norm.weight"
+    };
+    for named in [None, Some(""), Some("model.diffusion_model.")] {
+        reads_whole_but(
+            "flux2.poem",
+            &["size=klein_4b"],
+            &flux2_release(named),
+            past,
+        );
+    }
+}
+
+/// A release of [klein] 4B: by diffusers' names, or by its makers', the denoiser's after `own`.
+fn flux2_release(own: Option<&str>) -> Release {
+    let (dim, inter, text) = (3072, 9216, 2560);
+    let mut t = crate::common::Tensors::new(&format!("dit.{}", own.unwrap_or_default()));
+    let is = |ours: &str, theirs: &str| (if own.is_some() { ours } else { theirs }).to_string();
+    let embeds = "time_guidance_embed.timestep_embedder.linear_";
+    for (ours, theirs, out, inp) in [
+        ("img_in", "x_embedder", dim, 128),
+        ("txt_in", "context_embedder", dim, 3 * text),
+        ("time_in.in_layer", &*format!("{embeds}1"), dim, 256),
+        ("time_in.out_layer", &*format!("{embeds}2"), dim, dim),
+        (
+            "double_stream_modulation_img.lin",
+            "double_stream_modulation_img.linear",
+            6 * dim,
+            dim,
+        ),
+        (
+            "double_stream_modulation_txt.lin",
+            "double_stream_modulation_txt.linear",
+            6 * dim,
+            dim,
+        ),
+        (
+            "single_stream_modulation.lin",
+            "single_stream_modulation.linear",
+            3 * dim,
+            dim,
+        ),
+        (
+            "final_layer.adaLN_modulation.1",
+            "norm_out.linear",
+            2 * dim,
+            dim,
+        ),
+        ("final_layer.linear", "proj_out", 128, dim),
+    ] {
+        t.linear(is(ours, theirs), out, inp);
+    }
+    for i in 0..5 {
+        let (ours, theirs) = (
+            format!("double_blocks.{i}."),
+            format!("transformer_blocks.{i}."),
+        );
+        for (side, legs, norms, back, ff) in [
+            (
+                "img",
+                ["to_q", "to_k", "to_v"],
+                ["norm_q", "norm_k"],
+                "to_out.0",
+                "ff",
+            ),
+            (
+                "txt",
+                ["add_q_proj", "add_k_proj", "add_v_proj"],
+                ["norm_added_q", "norm_added_k"],
+                "to_add_out",
+                "ff_context",
+            ),
+        ] {
+            let (attn, mlp) = (format!("{ours}{side}_attn."), format!("{ours}{side}_mlp."));
+            if own.is_some() {
+                t.linear(format!("{attn}qkv"), 3 * dim, dim);
+                for norm in ["query_norm", "key_norm"] {
+                    t.put(format!("{attn}norm.{norm}.scale"), &[128]);
+                }
+            } else {
+                for leg in legs {
+                    t.linear(format!("{theirs}attn.{leg}"), dim, dim);
+                }
+                for norm in norms {
+                    t.put(format!("{theirs}attn.{norm}.weight"), &[128]);
+                }
+            }
+            let back = format!("{theirs}attn.{back}");
+            t.linear(is(&format!("{attn}proj"), &back), dim, dim);
+            let (into, out) = (
+                format!("{theirs}{ff}.linear_in"),
+                format!("{theirs}{ff}.linear_out"),
+            );
+            t.linear(is(&format!("{mlp}0"), &into), 2 * inter, dim);
+            t.linear(is(&format!("{mlp}2"), &out), dim, inter);
+        }
+    }
+    for i in 0..20 {
+        let (ours, theirs) = (
+            format!("single_blocks.{i}."),
+            format!("single_transformer_blocks.{i}.attn."),
+        );
+        let into = format!("{theirs}to_qkv_mlp_proj");
+        t.linear(
+            is(&format!("{ours}linear1"), &into),
+            3 * dim + 2 * inter,
+            dim,
+        );
+        let out = format!("{theirs}to_out");
+        t.linear(is(&format!("{ours}linear2"), &out), dim, dim + inter);
+        for (norm, their) in [("query_norm", "norm_q"), ("key_norm", "norm_k")] {
+            let (norm, their) = (
+                format!("{ours}norm.{norm}.scale"),
+                format!("{theirs}{their}.weight"),
+            );
+            t.put(is(&norm, &their), &[128]);
+        }
+    }
+
+    t.under("te.model.");
+    t.linear("embed_tokens", 151_936, text);
+    t.put("norm.weight", &[text]);
+    for l in 0..36 {
+        let s = format!("layers.{l}.");
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            t.put(format!("{s}{norm}.weight"), &[text]);
+        }
+        for (leg, out, inp) in [
+            ("q", 4096, text),
+            ("k", 1024, text),
+            ("v", 1024, text),
+            ("o", text, 4096),
+        ] {
+            t.linear(format!("{s}self_attn.{leg}_proj"), out, inp);
+        }
+        for norm in ["q_norm", "k_norm"] {
+            t.put(format!("{s}self_attn.{norm}.weight"), &[128]);
+        }
+        t.linear(format!("{s}mlp.gate_proj"), 9728, text);
+        t.linear(format!("{s}mlp.up_proj"), 9728, text);
+        t.linear(format!("{s}mlp.down_proj"), text, 9728);
+    }
+
+    let mut t = t.at(Dtype::F32);
+    t.under("vae.");
+    if own.is_some() {
+        flux2_vae_of_its_makers(&mut t, [128, 256, 512, 512]);
+    } else {
+        flux2_vae(&mut t, [128, 256, 512, 512], [128, 256, 512, 512]);
+    }
+    t.release()
+}
+
+/// FLUX.2's VAE as its makers store it, its stages these many channels wide.
+fn flux2_vae_of_its_makers(t: &mut crate::common::Tensors, stages: [usize; 4]) {
+    let conv = |t: &mut crate::common::Tensors, stem: &str, out, inp, side| {
+        t.put(format!("{stem}.weight"), &[out, inp, side, side]);
+        t.put(format!("{stem}.bias"), &[out]);
+    };
+    let resnet = |t: &mut crate::common::Tensors, stem: &str, inp, out| {
+        t.norm(format!("{stem}.norm1"), inp);
+        conv(t, &format!("{stem}.conv1"), out, inp, 3);
+        t.norm(format!("{stem}.norm2"), out);
+        conv(t, &format!("{stem}.conv2"), out, out, 3);
+        if inp != out {
+            conv(t, &format!("{stem}.nin_shortcut"), out, inp, 1);
+        }
+    };
+    let top = stages[3];
+    t.put("bn.running_mean", &[128]);
+    t.put("bn.running_var", &[128]);
+    conv(t, "encoder.quant_conv", 64, 64, 1);
+    conv(t, "decoder.post_quant_conv", 32, 32, 1);
+    conv(t, "encoder.conv_in", stages[0], 3, 3);
+    conv(t, "encoder.conv_out", 64, top, 3);
+    conv(t, "decoder.conv_in", top, 32, 3);
+    conv(t, "decoder.conv_out", 3, stages[0], 3);
+    for (half, last) in [("encoder", top), ("decoder", stages[0])] {
+        for i in 1..3 {
+            resnet(t, &format!("{half}.mid.block_{i}"), top, top);
+        }
+        t.norm(format!("{half}.mid.attn_1.norm"), top);
+        for leg in ["q", "k", "v", "proj_out"] {
+            conv(t, &format!("{half}.mid.attn_1.{leg}"), top, top, 1);
+        }
+        t.norm(format!("{half}.norm_out"), last);
+    }
+    let mut from = stages[0];
+    for (i, to) in stages.into_iter().enumerate() {
+        for r in 0..2 {
+            resnet(t, &format!("encoder.down.{i}.block.{r}"), from, to);
+            from = to;
+        }
+        if i < 3 {
+            conv(t, &format!("encoder.down.{i}.downsample.conv"), to, to, 3);
+        }
+    }
+    let mut from = top;
+    for (i, to) in stages.into_iter().enumerate().rev() {
+        for r in 0..3 {
+            resnet(t, &format!("decoder.up.{i}.block.{r}"), from, to);
+            from = to;
+        }
+        if i > 0 {
+            conv(t, &format!("decoder.up.{i}.upsample.conv"), to, to, 3);
+        }
+    }
+}
+
+/// A LoRA of FLUX.2 names every layer of its denoiser as its makers or diffusers do, whatever
+/// the tool puts before them. A layer that is several weights here is named by the part each is,
+/// and one whose rows lie otherwise by those rows in turn.
+#[test]
+fn flux2_loras_name_its_layers() {
+    for (size, dim, inter) in [("klein_4b", 3072u64, 9216u64), ("klein_9b", 4096, 12288)] {
+        let args = [format!("size={size}")];
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let program = crate::common::program("flux2.poem", &args);
+        let names = (program.lora_names())
+            .expect("its importer names them")
+            .expect("it reads LoRAs");
+        let run = |at: u64| format!("{}:{}", at * dim, (at + 1) * dim);
+        let turned = |order: &[u64]| {
+            let runs: Vec<String> = order.iter().map(|&at| run(at)).collect();
+            format!("[{}]", runs.join("+"))
+        };
+        let (q, v) = (turned(&[0]), turned(&[2]));
+        let (three, six) = (turned(&[1, 0, 2]), turned(&[1, 0, 2, 4, 3, 5]));
+        let back = format!("[:, {dim}:{}]", dim + inter);
+        for (ours, theirs, weight) in [
+            ("img_in.weight", "x_embedder.weight", "dit.x_embed"),
+            (
+                &*format!("double_blocks.0.img_attn.qkv.weight{v}"),
+                "transformer_blocks.0.attn.to_v.weight",
+                "dit.double.0.img.attn.v",
+            ),
+            (
+                &*format!("double_blocks.4.txt_attn.qkv.weight{q}"),
+                "transformer_blocks.4.attn.add_q_proj.weight",
+                "dit.double.4.txt.attn.q",
+            ),
+            (
+                "double_blocks.1.txt_mlp.2.weight",
+                "transformer_blocks.1.ff_context.linear_out.weight",
+                "dit.double.1.txt.ff.linear_out",
+            ),
+            (
+                "single_blocks.19.linear1.weight",
+                "single_transformer_blocks.19.attn.to_qkv_mlp_proj.weight",
+                "dit.single.19.in_proj",
+            ),
+            (
+                &*format!("single_blocks.0.linear2.weight{back}"),
+                &*format!("single_transformer_blocks.0.attn.to_out.weight{back}"),
+                "dit.single.0.out_mlp",
+            ),
+            (
+                &*format!("double_stream_modulation_img.lin.weight{six}"),
+                &*format!("double_stream_modulation_img.linear.weight{six}"),
+                "dit.mod_img",
+            ),
+            (
+                &*format!("single_stream_modulation.lin.weight{three}"),
+                &*format!("single_stream_modulation.linear.weight{three}"),
+                "dit.mod_single",
+            ),
+            (
+                &*format!("final_layer.adaLN_modulation.1.weight{}", turned(&[1, 0])),
+                "norm_out.linear.weight",
+                "dit.norm_out",
+            ),
+        ] {
+            for tool in ["diffusion_model.", "lora_unet_", "transformer.", ""] {
+                for name in [ours, theirs] {
+                    let held = names.get(&format!("{tool}{name}"));
+                    assert_eq!(held.map(|held| &*held.name), Some(weight), "{name}");
+                }
+            }
+        }
+        let params = params_of("flux2.poem", &args);
+        let mut matrices: std::collections::BTreeSet<&str> = (params.iter())
+            .filter(|(path, (shape, _))| {
+                (path.starts_with("dit.") || path.starts_with("te.proj.")) && shape.len() == 2
+            })
+            .map(|(path, _)| path.as_str())
+            .collect();
+        for weight in names.values() {
+            matrices.remove(weight.name.as_str());
+        }
+        assert!(matrices.is_empty(), "no LoRA reaches {matrices:?}");
+    }
 }

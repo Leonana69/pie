@@ -252,3 +252,44 @@ fn any_other_file_or_folder_is_no_piece() {
         assert!(find(path).unwrap().is_none(), "{}", path.display());
     }
 }
+
+/// The sizes of FLUX.2 [klein] name their weights alike, and are read with text encoders of
+/// their own and one VAE, in either's names.
+#[test]
+fn a_flux2_reads_with_the_text_encoder_of_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let own = "double_stream_modulation_img.lin.weight";
+    let comfy = format!("model.diffusion_model.{own}");
+    let small = file(at("small.safetensors"), &[(own, &[18432, 3072])]);
+    let large = file(at("large.safetensors"), &[(&comfy, &[24576, 4096])]);
+    let size = |file: &Path| Family::of(file).and_then(Family::size);
+    assert_eq!(
+        (size(&small), size(&large)),
+        (Some("klein_4b"), Some("klein_9b"))
+    );
+    // [dev] is read with neither.
+    let dev = file(at("dev.safetensors"), &[(own, &[36864, 6144])]);
+    assert!(Family::of(&dev).is_none());
+    let lacking = find(&large).unwrap_err();
+    assert!(lacking.contains("qwen_3_8b"), "{lacking}");
+
+    let layer = "model.layers.35.self_attn.q_norm.weight";
+    let encoder = |name: &str, width: u64| {
+        let table: (&str, &[u64]) = (TABLE, &[151_936, width]);
+        file(at(name), &[table, (layer, &[128])])
+    };
+    let (four, eight) = (
+        encoder("a.safetensors", 2560),
+        encoder("b.safetensors", 4096),
+    );
+    let decodes = |name: &str, width: u64| {
+        let first: (&str, &[u64]) = ("decoder.conv_in.weight", &[width, 32, 3, 3]);
+        file(at(name), &[("bn.running_mean", &[128]), first])
+    };
+    decodes("c.safetensors", 384);
+    assert!(find(&small).unwrap_err().contains("flux2-vae"));
+    let vae = decodes("d.safetensors", 512);
+    assert_eq!(find(&small).unwrap().unwrap().rest(), [four, vae.clone()]);
+    assert_eq!(find(&large).unwrap().unwrap().rest(), [eight, vae]);
+}

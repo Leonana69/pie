@@ -17,6 +17,9 @@ pub struct Family {
     /// Weights only its denoiser has, by the names the tools that save one
     /// give them: any of them tells it.
     told_by: &'static [&'static str],
+    /// Which size of the entry it is (`klein_9b`), and the shape of that weight in it, where
+    /// the sizes of a model differ in what they are read with.
+    sized: Option<(&'static str, &'static [i64])>,
     /// Whether an import reads one that was made smaller, by its codes (`int8`).
     codes: bool,
     rest: Rest,
@@ -54,10 +57,29 @@ const QWEN_IMAGE_VAE: Piece = Piece {
     lacks: None,
 };
 
-static FAMILIES: [Family; 3] = [
+/// FLUX.2's VAE, by its makers' names or diffusers'. (MOSS-Image's has a narrower decoder.)
+const FLUX2_VAE: Piece = Piece {
+    folder: "vae",
+    name: "flux2-vae.safetensors",
+    holds: &[
+        ("bn.running_mean", &[128]),
+        ("decoder.conv_in.weight", &[512, 32, 3, 3]),
+    ],
+    lacks: None,
+};
+
+/// (as `importers/flux2.poem` reads it: ComfyUI's name, its makers' and diffusers')
+const FLUX2: &[&str] = &[
+    "model.diffusion_model.double_stream_modulation_img.lin.weight",
+    "double_stream_modulation_img.lin.weight",
+    "double_stream_modulation_img.linear.weight",
+];
+
+static FAMILIES: [Family; 5] = [
     Family {
         entry: "moss_image.poem",
         told_by: &["model.diffusion_model.layers.0.proj.ffn_up_gate.weight"],
+        sized: None,
         codes: true,
         rest: Rest::Release("MOSSImagePipeline"),
     },
@@ -69,6 +91,7 @@ static FAMILIES: [Family; 3] = [
             "model.diffusion_model.llm_adapter.blocks.0.cross_attn.q_proj.weight",
             "llm_adapter.blocks.0.cross_attn.q_proj.weight",
         ],
+        sized: None,
         codes: false,
         rest: Rest::Files(&[
             Piece {
@@ -91,6 +114,7 @@ static FAMILIES: [Family; 3] = [
             "model.diffusion_model.txtfusion.projector.weight",
             "txtfusion.projector.weight",
         ],
+        sized: None,
         codes: false,
         rest: Rest::Files(&[
             Piece {
@@ -108,6 +132,44 @@ static FAMILIES: [Family; 3] = [
                 lacks: None,
             },
             QWEN_IMAGE_VAE,
+        ]),
+    },
+    // [klein] 4B.
+    Family {
+        entry: "flux2.poem",
+        told_by: FLUX2,
+        sized: Some(("klein_4b", &[6 * 3072, 3072])),
+        codes: false,
+        rest: Rest::Files(&[
+            Piece {
+                folder: "text_encoder",
+                name: "qwen_3_4b.safetensors",
+                holds: &[
+                    ("model.embed_tokens.weight", &[151_936, 2560]),
+                    ("model.layers.35.self_attn.q_norm.weight", &[128]),
+                ],
+                lacks: None,
+            },
+            FLUX2_VAE,
+        ]),
+    },
+    // [klein] 9B.
+    Family {
+        entry: "flux2.poem",
+        told_by: FLUX2,
+        sized: Some(("klein_9b", &[6 * 4096, 4096])),
+        codes: false,
+        rest: Rest::Files(&[
+            Piece {
+                folder: "text_encoder",
+                name: "qwen_3_8b.safetensors",
+                holds: &[
+                    ("model.embed_tokens.weight", &[151_936, 4096]),
+                    ("model.layers.35.self_attn.q_norm.weight", &[128]),
+                ],
+                lacks: None,
+            },
+            FLUX2_VAE,
         ]),
     },
 ];
@@ -128,7 +190,8 @@ impl Family {
                 && family
                     .told_by
                     .iter()
-                    .any(|name| shape(&held, name).is_some())
+                    .filter_map(|name| shape(&held, name))
+                    .any(|held| family.sized.is_none_or(|(_, of)| held == of))
         })
     }
 
@@ -143,6 +206,12 @@ impl Family {
     #[must_use]
     pub fn all() -> &'static [Family] {
         &FAMILIES
+    }
+
+    /// Which size of its entry it is (`klein_9b`), where its sizes are read with other files.
+    #[must_use]
+    pub fn size(&self) -> Option<&'static str> {
+        self.sized.map(|(size, _)| size)
     }
 
     /// The files a tune of it is read with, where they are files of their own.

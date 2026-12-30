@@ -56,10 +56,10 @@ const SERVED: [&str; 16] = [
 
 /// Those of [`SERVED`] and [`FILMED`] whose release samples without guidance: distilled, its
 /// pipeline guiding none of it (`latent.guidance` `none`).
-const UNGUIDED: [&str; 6] = [
+/// (FLUX.2 [klein] is distilled too, and takes guidance for the base it was distilled from,
+/// which is served as it.)
+const UNGUIDED: [&str; 4] = [
     "flux(size=schnell)",
-    "flux2(size=klein_4b).poem",
-    "flux2(size=klein_9b).poem",
     "flux3(size=klein)",
     "p_image(size=oss)",
     "ltx2(size=2p5)",

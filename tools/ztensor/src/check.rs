@@ -61,6 +61,9 @@ pub struct Adapter {
     pub targets: Vec<String>,
     /// Its rank, where it has one.
     pub rank: Option<u64>,
+    /// The one model whose layers a LoRA adds to, at its size (`flux2(size=klein_9b)`).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// One local check's answer.
@@ -298,6 +301,7 @@ fn beside_a_model(source: &str, path: &Path) -> Option<Checked> {
                 kind: told.kind.to_string(),
                 targets: Vec::new(),
                 rank: told.rank,
+                model: told.model,
             }),
             ..blank(source, Kind::Lora)
         };
@@ -756,6 +760,7 @@ fn stanza(source: &str, dir: &Path, platform: Platform) -> Checked {
         adapter: Some(Adapter {
             kind: stated.stanza.clone(),
             targets,
+            model: None,
             rank: stated
                 .banks
                 .iter()
@@ -835,6 +840,7 @@ fn peft(source: &str, dir: &Path) -> Checked {
             kind: kind.clone(),
             targets,
             rank: stated.r,
+            model: None,
         }),
         ..checked
     };
@@ -947,7 +953,11 @@ mod kind_tests {
             (&*said.fits, said.base.as_deref()),
             (&["sd15.poem".to_string()][..], Some("sd_v1"))
         );
-        assert_eq!(said.adapter.unwrap().rank, Some(4));
+        let adapter = said.adapter.unwrap();
+        assert_eq!(
+            (adapter.rank, adapter.model.as_deref()),
+            (Some(4), Some("sd15"))
+        );
     }
 
     /// One that no import takes still says what it is, and why not.
