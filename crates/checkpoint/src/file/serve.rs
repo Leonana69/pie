@@ -56,9 +56,15 @@ pub const JOINED_KEY: &str = "joined";
 /// (`ztensor::vocab::CONFIG`).
 pub const CONFIG_OBJECT: &str = "model/config";
 
+/// An artifact as it is served: one file, or one that links to weights in
+/// files beside it (`model.zt` to `model-te.zt`, as [`ztensor::read::positional`]
+/// names them), each laid after the last in one run of addresses.
 pub struct Artifact {
     path: PathBuf,
     source: ztensor::Source,
+    /// Where each file starts in that run; its own file's 0 alone where the
+    /// reader takes one file ([`Artifact::open`]).
+    bases: Vec<u64>,
 }
 
 impl std::fmt::Debug for Artifact {
@@ -77,6 +83,42 @@ pub struct Located {
 }
 
 impl Artifact {
+    /// Opens the artifact at `path` with every file it links to, for a reader
+    /// that maps them all where [`Artifact::files`] lays them.
+    pub fn open_linked(path: &Path) -> Result<Artifact, Error> {
+        let mut artifact = Artifact::open(path)?;
+        let mut end = 0u64;
+        artifact.bases = (artifact.source.stores().iter())
+            .map(|store| {
+                let base = end.next_multiple_of(super::emit::SERVING_ALIGN);
+                end = base + store.len();
+                base
+            })
+            .collect();
+        Ok(artifact)
+    }
+
+    /// The files it is served from, and where each starts.
+    pub fn files(&self) -> impl Iterator<Item = (&Path, u64)> {
+        let stores = self.source.stores().iter();
+        (stores.zip(&self.bases)).map(|(store, &base)| (store.path(), base))
+    }
+
+    /// Where the bytes of `object` lie, those of one in a file this was not
+    /// opened to read refused.
+    fn at(&self, object: &str) -> Result<u64, Error> {
+        let tensor = self.source.tensor(object).map_err(Error::from)?;
+        let at = tensor.locate().map_err(Error::from)?;
+        let base = self.bases.get(at.store.0 as usize).ok_or_else(|| {
+            Error::Checkpoint(format!(
+                "{object:?} lies in a file that {} links to, and this platform serves an \
+                 artifact out of one file",
+                self.path.display()
+            ))
+        })?;
+        Ok(base + at.offset)
+    }
+
     pub fn open(path: &Path) -> Result<Artifact, Error> {
         let source = ztensor::Source::options()
             .vocabulary(&ztensor::Vocabulary::standard())
@@ -92,6 +134,7 @@ impl Artifact {
         Ok(Artifact {
             path: path.to_path_buf(),
             source,
+            bases: vec![0],
         })
     }
 
@@ -167,19 +210,8 @@ impl Artifact {
             let Some(plane) = planes.into_iter().find(|plane| lone || plane.path == path) else {
                 continue;
             };
-            let at = tensor.locate().map_err(Error::from)?;
-            if at.store.0 != 0 {
-                return Err(Error::Checkpoint(format!(
-                    "{object:?} lives in a shard of the serving artifact {}, which is served \
-                     out of its one mapped file",
-                    self.path.display()
-                )));
-            }
-            return Ok(Located {
-                object,
-                at: at.offset,
-                plane,
-            });
+            let at = self.at(&object)?;
+            return Ok(Located { object, at, plane });
         }
         Err(Error::Checkpoint(format!(
             "the serving artifact {} carries no plane named {name:?}",
@@ -260,14 +292,14 @@ impl Artifact {
         let (mut whole, mut parts) = (BTreeMap::new(), BTreeSet::new());
         for (name, object) in &self.manifest().objects {
             let blob = &object.blob;
-            if blob.encoding.is_some() || blob.shard.is_some() {
+            if blob.encoding.is_some() {
                 continue;
             }
-            let Ok(table) = Blocks::of(name, object) else {
+            let (Ok(table), Ok(starts)) = (Blocks::of(name, object), self.at(name)) else {
                 continue;
             };
             for (which, (span, _)) in (0u64..).zip(table.iter()) {
-                let at = blob.offset + span.start..blob.offset + span.end;
+                let at = starts + span.start..starts + span.end;
                 match reads.whole(&at) {
                     Some(true) => {
                         whole.entry(at.start).or_insert((name.as_str(), which));
@@ -487,13 +519,11 @@ impl FirstReads {
             .objects
             .iter()
             .filter(|(name, object)| {
-                object.blob.encoding.is_none()
-                    && object.blob.shard.is_none()
-                    && Blocks::of(name, object).is_ok()
+                object.blob.encoding.is_none() && Blocks::of(name, object).is_ok()
             })
-            .map(|(name, object)| {
-                let at = base + object.blob.offset;
-                (at..at + object.blob.length, name.clone())
+            .filter_map(|(name, object)| {
+                let at = base + artifact.at(name).ok()?;
+                Some((at..at + object.blob.length, name.clone()))
             })
             .collect();
         objects.sort_by_key(|(span, _)| span.start);
@@ -508,9 +538,10 @@ impl FirstReads {
     /// Lets go of the pages the checks read, where the engine reads a
     /// mapping of its own.
     pub fn let_go(&self) {
-        let store = self.artifact.source().store(ztensor::StoreId(0));
-        // Advice: pages kept are the kernel's to reclaim.
-        let _ = store.evict(0, store.len());
+        for store in self.artifact.source().stores() {
+            // Advice: pages kept are the kernel's to reclaim.
+            let _ = store.evict(0, store.len());
+        }
     }
 
     /// Runs `read`, which fills weight slots from `pieces`, and beside it

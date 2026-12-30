@@ -136,6 +136,7 @@ fn flip(path: &Path, object: &str, at: u64) {
 #[test]
 fn serving_artifact_every_case() {
     every_plane_reads_back_as_the_bytes_that_were_written();
+    a_part_in_a_file_of_its_own_is_served_beside_the_rest();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     a_chunked_mount_is_verified_across_its_seams();
     a_walk_checks_what_it_reads();
@@ -251,6 +252,77 @@ fn a_chunked_mount_is_verified_across_its_seams() {
 
     ztensor::memfs::unmount(fake);
     assert!(Artifact::open(fake).is_err());
+}
+
+fn a_part_in_a_file_of_its_own_is_served_beside_the_rest() {
+    use checkpoint::file::write::{part_path, split};
+    let fixture = Fixture::blocked("apart", 4096);
+    let bank = "layer.0.expert_down_bank";
+    let whole = Artifact::open(&fixture.path).unwrap();
+    let out = fixture.dir.join("model-2.0.zt");
+    let parts = split(&fixture.path, &["layer".to_string()], &out, |_| ()).unwrap();
+    assert_eq!(parts, [fixture.dir.join("model-2.0-layer.zt")]);
+    assert_eq!(parts[0], part_path(&out, "layer"));
+
+    // A reader of one file is told that it cannot, and one that maps them all
+    // finds each plane where the files are laid.
+    let one = Artifact::open(&out).unwrap();
+    assert_eq!(one.plane("embed").unwrap(), fixture.embed);
+    let why = one.locate(bank).unwrap_err().to_string();
+    assert!(why.contains(bank) && why.contains("one file"), "{why}");
+    let linked = Artifact::open_linked(&out).unwrap();
+    let files: Vec<(&Path, u64)> = linked.files().collect();
+    assert_eq!((files.len(), files[0]), (2, (&*out, 0)));
+    let (part, base) = files[1];
+    assert_eq!(part, parts[0]);
+    assert!(base >= std::fs::metadata(&out).unwrap().len());
+    assert_eq!(base % emit::SERVING_ALIGN, 0);
+    for name in whole.sequence() {
+        let (was, now) = (whole.locate(name).unwrap(), linked.locate(name).unwrap());
+        assert_eq!((&was.object, &was.plane), (&now.object, &now.plane));
+        assert_eq!(now.at >= base, name.starts_with("layer."), "{name}");
+        assert_eq!(whole.object(name).unwrap(), linked.object(name).unwrap());
+    }
+    linked.verify_all().unwrap();
+    assert_eq!(
+        checkpoint::file::zt::read_attributes(&out).unwrap(),
+        provenance()
+    );
+
+    // The same weights make the same file, taken from an artifact whose rest
+    // is another's.
+    let other = fixture.dir.join("other.zt");
+    let theirs = Fixture {
+        dir: fixture.dir.join("other"),
+        path: other.clone(),
+        embed: plane(9, 4096),
+        codes: fixture.codes.clone(),
+        scales: fixture.scales.clone(),
+        norm: fixture.norm.clone(),
+    };
+    theirs.publish(4096, &other);
+    let again = fixture.dir.join("again.zt");
+    let theirs = split(&other, &["layer".to_string()], &again, |_| ()).unwrap();
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    assert!(bytes(&theirs[0]) == bytes(&parts[0]));
+
+    // A part whose weights are others is refused by a load that reads them.
+    let blob = &linked.manifest().objects[bank].blob;
+    let mut rotten = bytes(&parts[0]);
+    rotten[(blob.offset + 5) as usize] ^= 0xa5;
+    std::fs::write(&parts[0], rotten).unwrap();
+    let linked = Artifact::open_linked(&out).unwrap();
+    let at = linked.locate(bank).unwrap().at;
+    let reads = |run: std::ops::Range<u64>| {
+        linked.verify_reads(&serve::Reads::of(std::iter::once(run).collect()))
+    };
+    let why = reads(at..at + blob.length).unwrap_err().to_string();
+    assert!(why.contains(bank), "{why}");
+    assert_eq!(reads(0..base).unwrap(), 0);
+
+    std::fs::remove_file(&parts[0]).unwrap();
+    assert!(Artifact::open_linked(&out).is_err());
+    assert!(split(&fixture.path, &["te".to_string()], &out, |_| ()).is_err());
 }
 
 fn every_plane_reads_back_as_the_bytes_that_were_written() {

@@ -13,7 +13,6 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -30,6 +29,7 @@ use crate::encode::Sink;
 use crate::error::{Fault, Result};
 use crate::kernels_metal::encode::{Arg, Encode, Fire, Grid};
 use crate::kernels_metal::{Bank, Tensor};
+use crate::mapping::Mapping;
 use crate::run::WeightRow;
 use crate::weights::Weights;
 use crate::windowed::{Recut, Span, Windows};
@@ -454,7 +454,7 @@ fn read(
     now: &[Target],
     opened: &[(PathBuf, Opened)],
     strengths: &[f32],
-    file: Option<&File>,
+    file: Option<&Mapping>,
     reads: Vec<Read>,
 ) -> Result<()> {
     let cores = (crate::chip::perf_cores() as usize).max(1);
@@ -478,7 +478,10 @@ fn read(
         for share in shares {
             working.push(scope.spawn(move || {
                 let Some(file) = file else { return Ok(()) };
-                (share.iter()).try_for_each(|(into, job)| into.pread(file, &[*job], 1))
+                (share.iter()).try_for_each(|&(ref writer, (into, from, len))| {
+                    let (file, from) = file.file_at(from);
+                    writer.pread(file, &[(into, from, len)], 1)
+                })
             }));
         }
         for seated in seats {
@@ -821,7 +824,7 @@ impl Weights {
                     }
                 }
             }
-            let file = windows.map(Windows::file);
+            let file = windows.map(Windows::files);
             let staged = factors.floats_mut(now.iter().map(Target::floats).sum())?;
             read(staged, trace, now, opened, strengths, file, reads)?;
 

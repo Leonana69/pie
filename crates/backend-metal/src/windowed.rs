@@ -18,9 +18,9 @@ pub(crate) type Span = (u64, u64);
 #[derive(Debug)]
 pub(crate) struct Windows {
     map: Arc<Mapping>,
-    /// The file as the load found it: one written over since holds other
+    /// The files as the load found them: one written over since holds other
     /// weights than the load checked.
-    modified: Option<SystemTime>,
+    modified: Vec<Option<SystemTime>>,
     /// The cuts the load made, and those the planes are read through now.
     whole: Vec<Cut>,
     cuts: Vec<Cut>,
@@ -59,7 +59,7 @@ impl Windows {
         apart: Vec<Span>,
     ) -> Windows {
         Windows {
-            modified: modified(&map),
+            modified: map.modified(),
             map,
             whole: cuts.clone(),
             cuts,
@@ -78,8 +78,9 @@ impl Windows {
         bytes(&self.buffers)
     }
 
-    pub(crate) fn file(&self) -> &std::fs::File {
-        self.map.file()
+    /// The files the planes lie in.
+    pub(crate) fn files(&self) -> &Mapping {
+        &self.map
     }
 
     /// Notes the plane of every handle of `handles` that lies in a window.
@@ -111,7 +112,7 @@ impl Windows {
     /// Refuses a file that is no longer the one the load read: what would be
     /// read back from it is not the model.
     pub(crate) fn unchanged(&self) -> Result<()> {
-        if self.map.backing() == Some(self.map.len()) && modified(&self.map) == self.modified {
+        if self.map.backed() && self.map.modified() == self.modified {
             return Ok(());
         }
         Err(Fault::Mapped {
@@ -200,8 +201,4 @@ impl Windows {
         device.hold_resident(self.buffers.iter().map(Buffer::slab), true)?;
         Ok(())
     }
-}
-
-fn modified(map: &Mapping) -> Option<SystemTime> {
-    map.file().metadata().ok()?.modified().ok()
 }

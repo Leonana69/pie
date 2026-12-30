@@ -39,6 +39,18 @@ pub struct Piece {
     /// Tensors it holds, and one that a larger model of its kind holds too.
     holds: &'static [(&'static str, &'static [i64])],
     lacks: Option<&'static str>,
+    /// What else a model may hold of it.
+    pub also: Option<Also>,
+}
+
+/// A part of a piece that a model holds only where it is imported with an
+/// argument for it, and that it may be served without.
+#[derive(Debug)]
+pub struct Also {
+    /// What its weights are named by (`tower.…`).
+    pub part: &'static str,
+    /// The argument (`vision=1`).
+    pub arg: (&'static str, i64),
 }
 
 /// Qwen-Image's VAE, which others draw by too.
@@ -50,6 +62,7 @@ const QWEN_IMAGE_VAE: Piece = Piece {
         ("decoder.middle.0.residual.0.gamma", &[384, 1, 1, 1]),
     ],
     lacks: None,
+    also: None,
 };
 
 /// FLUX.2's VAE, by its makers' names or diffusers'. (MOSS-Image's has a narrower decoder.)
@@ -61,6 +74,7 @@ const FLUX2_VAE: Piece = Piece {
         ("decoder.conv_in.weight", &[512, 32, 3, 3]),
     ],
     lacks: None,
+    also: None,
 };
 
 /// (as `importers/flux2.poem` reads it: ComfyUI's name, its makers' and diffusers')
@@ -89,6 +103,7 @@ static FAMILIES: [Family; 5] = [
                     ),
                 ],
                 lacks: None,
+                also: None,
             },
             // FLUX.2's with a narrower decoder.
             Piece {
@@ -99,6 +114,7 @@ static FAMILIES: [Family; 5] = [
                     ("decoder.conv_in.weight", &[384, 32, 3, 3]),
                 ],
                 lacks: None,
+                also: None,
             },
         ],
         release: Some("MOSSImagePipeline"),
@@ -123,6 +139,7 @@ static FAMILIES: [Family; 5] = [
                     ("model.layers.27.self_attn.q_norm.weight", &[128]),
                 ],
                 lacks: Some("model.layers.28.self_attn.q_norm.weight"),
+                also: None,
             },
             QWEN_IMAGE_VAE,
         ],
@@ -151,6 +168,11 @@ static FAMILIES: [Family; 5] = [
                     ("model.visual.pos_embed.weight", &[2304, 1024]),
                 ],
                 lacks: None,
+                // (what it reads images by)
+                also: Some(Also {
+                    part: "tower",
+                    arg: ("vision", 1),
+                }),
             },
             QWEN_IMAGE_VAE,
         ],
@@ -171,6 +193,7 @@ static FAMILIES: [Family; 5] = [
                     ("model.layers.35.self_attn.q_norm.weight", &[128]),
                 ],
                 lacks: None,
+                also: None,
             },
             FLUX2_VAE,
         ],
@@ -191,6 +214,7 @@ static FAMILIES: [Family; 5] = [
                     ("model.layers.35.self_attn.q_norm.weight", &[128]),
                 ],
                 lacks: None,
+                also: None,
             },
             FLUX2_VAE,
         ],
@@ -297,6 +321,16 @@ fn codes(held: &Metadata) -> Option<&'static str> {
 }
 
 impl Piece {
+    /// What the weights of it are named by in the model that is read with it
+    /// (`te.…`).
+    #[must_use]
+    pub fn part(&self) -> &'static str {
+        match self.folder {
+            "text_encoder" => "te",
+            folder => folder,
+        }
+    }
+
     fn is(&self, held: &Metadata) -> bool {
         let holds = |(name, of): &(&str, &[i64])| shape(held, name) == Some(*of);
         self.holds.iter().all(holds)
