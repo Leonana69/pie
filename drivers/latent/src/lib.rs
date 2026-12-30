@@ -830,6 +830,27 @@ fn largest_reference(layout: reference::Layout) -> Option<u32> {
     Some((side / m).max(1) * m)
 }
 
+/// The least a side of an edit's pictures is read at to fit them beside the
+/// picture asked: of a smaller one the model reads too little to edit it.
+const LEAST_FITTED: u32 = 512;
+
+/// The largest square side a reference is tried at: `stated`, the most the
+/// model stages, or the longest side sent, in whole `multiple`s; and the
+/// largest at which `drawn` admits the picture beside every one of `staged`
+/// cut to it, `None` where at no side.
+fn largest_beside(
+    staged: &[(u32, u32)],
+    (multiple, stated): (u32, Option<u32>),
+    mut drawn: impl FnMut(u32) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<(u32, Option<u32>), Failed> {
+    let m = multiple.max(1);
+    let sent = staged.iter().map(|&(w, h)| w.max(h)).max().unwrap_or(m);
+    let largest = stated.unwrap_or((sent / m).max(1) * m);
+    // (the most `k` that `(k + 1) · m` is drawn at, `None` where not `m`)
+    let side = most_below((largest / m).max(1), |k| drawn((k + 1) * m))?;
+    Ok((largest, side.map(|k| (k + 1) * m)))
+}
+
 /// The refusal of an edit whose reference pictures (`staged`, as the model
 /// reads them, in pixels) pass one pass beside the picture asked at `asked`
 /// pixels (`latents`, on `step`'s grid), where smaller ones would not:
@@ -854,12 +875,7 @@ fn reference_refusal(
     (multiple, stated): (u32, Option<u32>),
     mut drawn: impl FnMut(u32, (u32, u32)) -> std::result::Result<bool, Failed>,
 ) -> std::result::Result<Option<ApiError>, Failed> {
-    let m = multiple.max(1);
-    let sent = staged.iter().map(|&(w, h)| w.max(h)).max().unwrap_or(m);
-    let largest = stated.unwrap_or((sent / m).max(1) * m);
-    let steps = (largest / m).max(1);
-    // (the most `k` that `(k + 1) · m` is drawn at, `None` where not `m`)
-    let side = most_below(steps, |k| drawn((k + 1) * m, latents))?.map(|k| (k + 1) * m);
+    let (largest, side) = largest_beside(staged, (multiple, stated), |side| drawn(side, latents))?;
     // (references no larger than the largest drawn beside it: not theirs)
     if side.is_some_and(|side| {
         staged
@@ -1516,7 +1532,8 @@ async fn generate(
     // An edit whose pictures leave the picture asked no room in one pass is
     // refused for its pictures: the largest square reference that is drawn
     // beside it, and the largest picture beside a reference as large as the
-    // model stages one ([`reference_refusal`]).
+    // model stages one ([`reference_refusal`]). One that asks for its
+    // pictures to fit (`images_fit`) has them read at the first of those.
     if refusal.is_some() && !pictures.is_empty() {
         let layout = reference::Layout::of(meta.get(reference::STREAM), sc)?;
         let staged: Vec<(u32, u32)> = pictures.iter().map(|p| (p.width(), p.height())).collect();
@@ -1540,7 +1557,26 @@ async fn generate(
             }
             drawn
         };
-        if let Some(refused) = reference_refusal(
+        let fitted = match req.images_fit {
+            true => {
+                let tried = (layout.multiple, stated);
+                largest_beside(&staged, tried, |side| beside(side, (lw, lh)))?.1
+            }
+            false => None,
+        };
+        if let Some(side) = fitted.filter(|side| *side >= LEAST_FITTED) {
+            let most = u64::from(side) * u64::from(side);
+            let lanes = streams.iter_mut().filter(|s| s.name == reference::STREAM);
+            for (stream, picture) in lanes.zip(pictures) {
+                let given = stream.given.iter_mut().find(|(n, _)| n == "latents");
+                if let (Some(given), Some(smaller)) =
+                    (given, reference::under(layout, picture, most)?)
+                {
+                    given.1 = reference::encode(&pipe, &smaller, None).await?;
+                }
+            }
+            refusal = check(&mut streams, (lw, lh))?;
+        } else if let Some(refused) = reference_refusal(
             step,
             (asked, !req.sized),
             (lw, lh),
@@ -2269,6 +2305,16 @@ mod tests {
             );
             message
         };
+        // where they are to fit, they are read at what the refusal names
+        let fitted = |top, refs: &[(u32, u32)], (w, h): (u32, u32)| {
+            let drawn = fits(top, refs.len() as u32);
+            let drawn = |side| drawn(side, (w / 8, h / 8));
+            (largest_beside(refs, (16, Some(1024)), drawn).ok()).expect("checked")
+        };
+        let two = [(1024, 1024), (1024, 768)];
+        assert_eq!(fitted(4096, &two, (512, 512)), (1024, Some(560)));
+        assert_eq!(fitted(1024, &two, (1024, 1024)), (1024, None));
+
         let mega = [(1024, 1024)];
         // 512x512 beside a megapixel photo, 4096 tokens a pass: 800x800 is
         // the largest beside it, and no picture beside the photo itself

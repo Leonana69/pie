@@ -3,7 +3,9 @@
 //!
 //! An edit's pictures are its references: the files of its form (`image[]`,
 //! or `image`), or, in a JSON body, `images`, each `{"image_url": ...}`, a
-//! base64 `data:` URL or an http(s) one ([`Reference`]).
+//! base64 `data:` URL or an http(s) one ([`Reference`]). `images_fit: true`
+//! has them read smaller where they do not fit beside the picture asked,
+//! which is refused without it.
 //! `init_image` (a file of the form, or one `{"image_url": ...}`) is no
 //! reference but the picture the drawing starts from: laid onto the size
 //! drawn, given the noise of a later step and denoised from there, the
@@ -126,6 +128,9 @@ pub struct ImageRequest {
     pub sized: bool,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
+    /// Whether those are read smaller where they do not all fit beside the
+    /// picture asked.
+    pub images_fit: bool,
     /// The picture it starts from, where it names one.
     pub init: Option<Reference>,
     /// How much of the way from noise its start is denoised over, in
@@ -147,7 +152,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 33] = [
+const KEYS: [&str; 34] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -161,6 +166,7 @@ const KEYS: [&str; 33] = [
     "init_image",
     "strength",
     "images",
+    "images_fit",
     "look",
     "control",
     "response_format",
@@ -372,11 +378,12 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
                 as f32,
         ),
     };
-    let trace = match body.get("trace") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(invalid("`trace` must be a boolean", "trace")),
+    let flag = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(invalid(format!("`{key}` must be a boolean"), key)),
     };
+    let (trace, images_fit) = (flag("trace")?, flag("images_fit")?);
     let vae = match body.get("vae") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => Some(name.clone()),
@@ -413,6 +420,7 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         trace,
         sized,
         references,
+        images_fit,
         init,
         strength: strength.unwrap_or(crate::start::DEFAULT_STRENGTH),
         mask,
@@ -672,7 +680,7 @@ pub fn parse_form<S: Source + ?Sized>(
                     _ if NUMBERS.contains(&name) => text
                         .parse::<serde_json::Number>()
                         .map_or_else(|_| Value::String(text.into()), Value::Number),
-                    "trace" | "stream" => match text {
+                    "trace" | "stream" | "images_fit" => match text {
                         "true" => Value::Bool(true),
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
@@ -985,6 +993,10 @@ mod tests {
             "output_format"
         );
         assert_eq!(param(json!({"prompt": "x", "trace": 1})), "trace");
+        assert_eq!(
+            param(json!({"prompt": "x", "images_fit": "yes"})),
+            "images_fit"
+        );
         assert_eq!(
             param(json!({"prompt": "x", "images": [{"file_id": "f"}]})),
             "images"
@@ -1309,7 +1321,7 @@ mod tests {
             "images": [{"image_url": "data:image/png;base64,AAEC"}, {"image_url": "https://x/y.png"}],
         }))
         .unwrap();
-        assert!(!req.sized);
+        assert!(!req.sized && !req.images_fit);
         assert_eq!(
             req.references,
             [
@@ -1322,6 +1334,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmake it red\r\n",
             "--b\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n512x384\r\n",
             "--b\r\nContent-Disposition: form-data; name=\"seed\"\r\n\r\n7\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"images_fit\"\r\n\r\ntrue\r\n",
             "--b\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\n",
             "Content-Type: image/png\r\n\r\nPNG1\r\n",
             "--b\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"b.png\"\r\n\r\nPNG22\r\n",
@@ -1332,7 +1345,7 @@ mod tests {
             (req.prompt.as_str(), req.width, req.height, req.seed),
             ("make it red", 512, 384, 7)
         );
-        assert!(req.sized);
+        assert!(req.sized && req.images_fit);
         let lens: Vec<u64> = (req.references.iter())
             .map(|r| match r {
                 Reference::Part(part) => part.len,

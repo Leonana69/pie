@@ -44,7 +44,8 @@ async fn serve(
 - `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them)
   and `/v1/rerank` (a reranker's, as its meta's `rerank` pairs and scores)
 - `latent`: `/v1/images/generations` (diffusion models) and
-  `/v1/images/edits` (its pictures read in the model's `reference` stream;
+  `/v1/images/edits` (its pictures read in the model's `reference` stream,
+  smaller where they do not fit beside the picture and `images_fit` asks for it;
   for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read), a picture decoded by the VAE its `vae` names

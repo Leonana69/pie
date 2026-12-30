@@ -262,11 +262,8 @@ pub async fn pictures(
         }
         let (w, h) = (frames.width(), frames.height());
         match fitted.place {
-            Place::Cut(_, _, cw, ch) if (cw, ch) == (w, h) => {}
             Place::Cut(left, top, cw, ch) => {
-                frames = frames
-                    .crop(left as i32, top as i32, cw, ch, (0, 0, 0))
-                    .map_err(|e| refused(i, e))?;
+                frames = cut(frames, (left, top, cw, ch)).map_err(|e| refused(i, e))?;
             }
             Place::Mirrored(_, _, cw, ch, _) if (cw, ch) == (w, h) => {}
             Place::Mirrored(left, top, cw, ch, edge) => {
@@ -279,6 +276,36 @@ pub async fn pictures(
         out.frames.push(frames);
     }
     Ok(out)
+}
+
+/// The window `(left, top, width, height)` of `frames`.
+fn cut(
+    frames: Frames,
+    (left, top, w, h): (u32, u32, u32, u32),
+) -> std::result::Result<Frames, String> {
+    if (w, h) == (frames.width(), frames.height()) {
+        return Ok(frames);
+    }
+    (frames.crop(left as i32, top as i32, w, h, (0, 0, 0))).map_err(|e| e.to_string())
+}
+
+/// `picture`, laid out by now, read smaller: as `layout` lays one out whose
+/// most is `pixels`. `None` where it holds no more than those.
+pub fn under(
+    layout: Layout,
+    picture: &Frames,
+    pixels: u64,
+) -> std::result::Result<Option<Frames>, String> {
+    let layout = Layout {
+        max_pixels: Some(pixels),
+        ..layout
+    };
+    let fitted = layout.fit(picture.width(), picture.height())?;
+    let (Some((w, h)), Place::Cut(left, top, cw, ch)) = (fitted.resize, fitted.place) else {
+        return Ok(None);
+    };
+    let smaller = (picture.resize(w, h, Filter::Lanczos)).map_err(|e| e.to_string())?;
+    cut(smaller, (left, top, cw, ch)).map(Some)
 }
 
 /// The request's `i`th picture, `reference`, decoded: a clip's first
