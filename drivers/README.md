@@ -57,7 +57,8 @@ async fn serve(
   each request asks (requests naming other LoRAs wait for one another),
   and, over a flow or an epsilon model with a `vae.encode` reading, started
   from a picture in place of noise (`init_image`, changed as far as `strength`
-  says, 0.6 of the way where it names none), all of it or where a `mask`, a
+  says, 0.6 of the way where it names none, and drawn on past its edges by the
+  pixels `extend` names of each, `{"left": 0, "top": 0, "right": 512, "bottom": 0}`), all of it or where a `mask`, a
   grey or RGB PNG of the picture's size, is not black (what it keeps is the
   picture's own pixels), and drawn in the look of the pictures its `look` names
   (`[{"image_url": ..., "strength": 0.6, "reads": "all"}]`, or `"style"` for

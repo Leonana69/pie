@@ -502,6 +502,11 @@ def flux2(c):
         "reference": {
             "max_pixels": 1048576,
             "multiple": 16,
+            # What it is asked where a picture is drawn on past its edges: it
+            # sees the larger page, grey where nothing is drawn yet. (By its
+            # prompt alone it draws the picture's subject once more there, and
+            # asked only to fill the grey it leaves some, past several edges.)
+            "extend": "Outpaint the image: replace all of the grey border with more of the same scene, so that it fills the whole frame and no grey is left. Keep the rest of the image unchanged.",
         },
     }
     if c.text:

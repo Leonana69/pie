@@ -12,7 +12,9 @@
 //! `strength` (0 to 1, 0.6 by default) saying how much of the way is run. A
 //! `mask` beside it, a PNG of its size, is white where it is painted again
 //! and black where it is kept ([`crate::start`]); a `mask` of an edit's
-//! references is refused, as they are not painted on. Beyond the API's own
+//! references is refused, as they are not painted on. `extend`, `{"left": ...,
+//! "top": ..., "right": ..., "bottom": ...}` in its pixels, draws on past its
+//! edges ([`crate::start::Margins`]), at a `strength` of 1 by default. Beyond the API's own
 //! fields a request may name the sampler's `seed` (0 by default; picture `i` is seeded
 //! `seed + i`), its `steps` and `guidance`, the `sampler` that steps it (one
 //! the model states it samples with), a `negative_prompt` (the empty
@@ -45,6 +47,7 @@ use crate::error::ApiError;
 use crate::image::{Picture, to_base64};
 use crate::multipart::{Form, Part, Source};
 use crate::partial::{self, Partials};
+use crate::start::{MAX_PAGE_SIDE, Margins};
 
 /// The most pictures one request makes, as OpenAI's DALL·E 2 allows.
 pub const MAX_IMAGES: u32 = 10;
@@ -138,6 +141,8 @@ pub struct ImageRequest {
     pub strength: f32,
     /// Where its start is painted again; all of it where it names none.
     pub mask: Option<Reference>,
+    /// How far past its edges the start is drawn on.
+    pub extend: Option<Margins>,
     /// The pictures it is drawn in the look of.
     pub looks: Vec<Look>,
     /// The pictures it is told what to draw by.
@@ -152,7 +157,7 @@ pub struct ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 34] = [
+const KEYS: [&str; 35] = [
     "model",
     "prompt",
     "negative_prompt",
@@ -163,6 +168,7 @@ const KEYS: [&str; 34] = [
     "width",
     "height",
     "mask",
+    "extend",
     "init_image",
     "strength",
     "images",
@@ -246,8 +252,11 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
     let Some(body) = body.as_object() else {
         return Err(ApiError::openai("the body must be a JSON object", None));
     };
+    let extend = margins(body)?;
     let prompt = match body.get("prompt") {
-        Some(Value::String(p)) if !p.is_empty() => p.clone(),
+        Some(Value::String(p)) if !p.is_empty() || extend.is_some() => p.clone(),
+        // What is past a picture's edges a model that edits sees for itself.
+        None if extend.is_some() => String::new(),
         Some(Value::String(_)) => return Err(invalid("`prompt` is empty", "prompt")),
         _ => return Err(invalid("`prompt` is required", "prompt")),
     };
@@ -422,8 +431,13 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         references,
         images_fit,
         init,
-        strength: strength.unwrap_or(crate::start::DEFAULT_STRENGTH),
+        strength: strength.unwrap_or(if extend.is_some() {
+            crate::start::EXTEND_STRENGTH
+        } else {
+            crate::start::DEFAULT_STRENGTH
+        }),
         mask,
+        extend,
         looks: looks(body)?,
         controls: controls(body)?,
         stream,
@@ -441,6 +455,12 @@ fn started((req, named): (ImageRequest, bool)) -> Result<ImageRequest, ApiError>
                 "a `mask` says where `init_image` is painted again, and this request names none \
                  (its `images` are references the prompt edits)",
                 "mask",
+            ));
+        }
+        if req.extend.is_some() {
+            return Err(invalid(
+                "`extend` draws on past the edges of `init_image`, and this request names none",
+                "extend",
             ));
         }
         if named {
@@ -584,6 +604,38 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
         .collect()
 }
 
+/// How far past its edges a request has its start drawn on (`extend`).
+fn margins(body: &Map<String, Value>) -> Result<Option<Margins>, ApiError> {
+    let wrong = |why: &str| invalid(format!("`extend` {why}"), "extend");
+    let sides = match body.get("extend") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(sides)) => sides,
+        Some(_) => {
+            let why =
+                "must be `{\"left\", \"top\", \"right\", \"bottom\"}`, in pixels of `init_image`";
+            return Err(wrong(why));
+        }
+    };
+    let mut margins = Margins::default();
+    for (key, value) in sides {
+        let side = match key.as_str() {
+            "left" => &mut margins.left,
+            "top" => &mut margins.top,
+            "right" => &mut margins.right,
+            "bottom" => &mut margins.bottom,
+            // (a misspelt side would be left as it is, unsaid)
+            other => return Err(wrong(&format!("holds no `{other}`"))),
+        };
+        *side = (value.as_u64().and_then(|v| u32::try_from(v).ok()))
+            .filter(|&v| v < MAX_PAGE_SIDE)
+            .ok_or_else(|| wrong(&format!("adds under {MAX_PAGE_SIDE} pixels to a side")))?;
+    }
+    if margins == Margins::default() {
+        return Err(wrong("adds to no side"));
+    }
+    Ok(Some(margins))
+}
+
 /// The `loras` a request names, in order.
 fn loras(body: &Map<String, Value>) -> Result<Vec<Lora>, ApiError> {
     let wrong = |why: &str| invalid(format!("`loras` {why}"), "loras");
@@ -685,7 +737,7 @@ pub fn parse_form<S: Source + ?Sized>(
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
                     },
-                    "loras" | "look" | "control" => serde_json::from_str(text)
+                    "loras" | "look" | "control" | "extend" => serde_json::from_str(text)
                         .map_err(|_| invalid(format!("`{name}` must be JSON"), name))?,
                     _ => Value::String(text.into()),
                 };
@@ -1011,6 +1063,38 @@ mod tests {
         );
         assert_eq!(param(json!({"prompt": "x", "sampler": 1})), "sampler");
         assert_eq!(param(json!({"prompt": "x", "clip_skip": "2"})), "clip_skip");
+    }
+
+    #[test]
+    fn a_start_is_extended_by_the_sides_named_and_needs_no_prompt() {
+        let png = json!({"image_url": "data:image/png;base64,AAEC"});
+        let asked = |extend: Value| parse(&json!({"init_image": png, "extend": extend}));
+        let req = asked(json!({"left": 64, "bottom": 128})).unwrap();
+        let margins = Margins {
+            left: 64,
+            bottom: 128,
+            ..Margins::default()
+        };
+        assert_eq!((req.extend, req.prompt.as_str()), (Some(margins), ""));
+        assert_eq!(req.strength, crate::start::EXTEND_STRENGTH);
+        assert!(req.unread.is_empty());
+        for wrong in [
+            json!({}),
+            json!({"left": 0}),
+            json!({"left": -1}),
+            json!({"left": 1.5}),
+            json!({"left": MAX_PAGE_SIDE}),
+            json!({"west": 64}),
+            json!([0, 0, 64, 0]),
+            json!(64),
+        ] {
+            let refused = asked(wrong.clone()).unwrap_err();
+            assert_eq!(refused.body["error"]["param"], "extend", "{wrong}");
+        }
+        let alone = parse(&json!({"prompt": "x", "extend": {"left": 64}})).unwrap_err();
+        assert_eq!(alone.body["error"]["param"], "extend");
+        let none = parse(&json!({"init_image": png, "extend": null})).unwrap_err();
+        assert_eq!(none.body["error"]["param"], "prompt");
     }
 
     #[test]

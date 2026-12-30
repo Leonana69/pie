@@ -228,6 +228,16 @@ fn refusal_of(meta: Option<&Value>, inputs: Option<&[&str]>) -> Option<String> {
     }
 }
 
+/// What a model that edits pictures is asked where one is drawn on past its
+/// edges (`reference.extend`, in the model's own words); `None` for one that
+/// states nothing, or edits none.
+pub fn extends() -> std::result::Result<Option<String>, String> {
+    let meta = inferlet::model::meta_value()?;
+    let words = meta.get(STREAM).and_then(|m| m.get("extend"));
+    let words = words.and_then(Value::as_str).map(str::to_owned);
+    Ok(words.filter(|_| lane_of_model().is_ok()))
+}
+
 /// The request's pictures, decoded (a clip's first frame) and laid out as
 /// the model reads them; `body` is the request's, which a form's files are
 /// slices of.
@@ -235,6 +245,15 @@ pub async fn pictures(
     req: &ImageRequest,
     body: &inferlet::serve::Blob,
 ) -> std::result::Result<Pictures, Failed> {
+    let mut decoded = Vec::with_capacity(req.references.len());
+    for (i, reference) in req.references.iter().enumerate() {
+        decoded.push(picture(i, reference, body).await?);
+    }
+    laid(decoded)
+}
+
+/// `pictures`, laid out as the model reads them.
+pub fn laid(pictures: Vec<Frames>) -> std::result::Result<Pictures, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let layout = Layout::of(
         inferlet::model::meta_value()?.get(STREAM),
@@ -242,13 +261,12 @@ pub async fn pictures(
     )?;
     let refused =
         |i: usize, why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
-    let alone = layout.alone.filter(|_| req.references.len() == 1);
+    let alone = layout.alone.filter(|_| pictures.len() == 1);
     let mut out = Pictures {
-        frames: Vec::with_capacity(req.references.len()),
+        frames: Vec::with_capacity(pictures.len()),
         window: None,
     };
-    for (i, reference) in req.references.iter().enumerate() {
-        let mut frames = picture(i, reference, body).await?;
+    for (i, mut frames) in pictures.into_iter().enumerate() {
         let fitted = match &alone {
             Some(alone) => layout.fit_alone(alone, frames.width(), frames.height()),
             None => layout

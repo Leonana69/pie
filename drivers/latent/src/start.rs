@@ -14,10 +14,18 @@
 //! `(x - x0) / s`), so each solver steps them as its own and lands them on
 //! `x0`. A VAE does not give a picture back to the byte: the pixels the mask
 //! keeps are laid over the drawn ones at the end.
+//!
+//! Where the picture is drawn on past its edges (`extend`), it is laid on the
+//! larger page first ([`Margins`]), and the mask is read softly: it lets each
+//! latent go at a step of its own, the lighter the earlier. What borders the
+//! new part is then painted again a little, more towards it, and the two meet
+//! in one picture instead of being seen through each other at their seam.
 
 use compat::ApiError;
 use compat::images::{ImageRequest, Reference};
-use compat::start::{cover, mask_format, over, repainted, size_of};
+use compat::start::{
+    MAX_PAGE_SIDE, Margins, cover, graded, hardened, mask_format, over, repainted, size_of,
+};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet::media::{Filter, Frames};
@@ -32,17 +40,22 @@ fn refused(why: impl Into<String>, param: &str) -> ApiError {
 pub struct Opened {
     picture: Frames,
     mask: Option<Frames>,
+    /// How far it was drawn on past its edges, by which its mask is read
+    /// softly.
+    extended: Option<Margins>,
 }
 
 /// The two laid onto the size drawn.
 pub struct Laid {
     pub picture: Frames,
     mask: Option<Vec<u8>>,
+    soft: bool,
 }
 
 /// What the loop reads of it: the latent it starts from,
 /// `[1, h, w, channels]`, and which latents are painted again,
-/// `[h · w, 1]` of 1 or 0 (all of them where `None`).
+/// `[h · w, 1]` from 1, over all the steps that run, by way of the last of
+/// them alone, to 0, not at all (all of them, over all, where `None`).
 #[derive(Clone, Copy)]
 pub struct Start {
     pub latent: Channel,
@@ -81,7 +94,15 @@ pub async fn open(
             Some(mask)
         }
     };
-    Ok(Some(Opened { picture, mask }))
+    let opened = Opened {
+        picture,
+        mask,
+        extended: None,
+    };
+    Ok(Some(match req.extend {
+        Some(margins) => opened.extended(margins)?,
+        None => opened,
+    }))
 }
 
 pub async fn decoded(
@@ -98,6 +119,27 @@ pub async fn decoded(
 }
 
 impl Opened {
+    /// On the page it is drawn on past its edges on, with the mask that has
+    /// that drawn: read softly, so that the new part and the old meet.
+    fn extended(self, margins: Margins) -> std::result::Result<Self, Failed> {
+        let size = (self.picture.width(), self.picture.height());
+        let (width, height) = margins.around(size);
+        if width.max(height) > MAX_PAGE_SIDE {
+            let why = format!(
+                "an `init_image` is extended to {MAX_PAGE_SIDE} pixels a side at most, not to \
+                 {width}x{height}"
+            );
+            return Err(refused(why, "extend").into());
+        }
+        let page = |of: Vec<u8>| Frames::from_rgb8(&of, width, height, 1, 0.0);
+        let own = self.mask.as_ref().map(rgb).transpose()?;
+        Ok(Self {
+            picture: page(margins.page(&rgb(&self.picture)?, size))?,
+            mask: Some(page(margins.mask(own.as_deref(), size))?),
+            extended: Some(margins),
+        })
+    }
+
     /// The size drawn of it where the request names none
     /// ([`compat::start::size_of`]).
     pub fn size(&self, most: u64, multiple: u32) -> (u32, u32) {
@@ -106,6 +148,17 @@ impl Opened {
             most,
             multiple,
         )
+    }
+
+    /// The page a picture is drawn on past its edges on, grey where it is to
+    /// be; `None` where it is not.
+    pub fn unfilled(&self) -> std::result::Result<Option<Frames>, String> {
+        let Some(margins) = self.extended else {
+            return Ok(None);
+        };
+        let (width, height) = (self.picture.width(), self.picture.height());
+        let page = margins.unfilled(&rgb(&self.picture)?, width);
+        Frames::from_rgb8(&page, width, height, 1, 0.0).map(Some)
     }
 
     /// Both laid onto `size`. A mask with nothing to paint is refused.
@@ -123,7 +176,11 @@ impl Opened {
                 Some(mask)
             }
         };
-        Ok(Laid { picture, mask })
+        Ok(Laid {
+            picture,
+            mask,
+            soft: self.extended.is_some(),
+        })
     }
 }
 
@@ -158,7 +215,8 @@ impl Laid {
         sc: u32,
     ) -> std::result::Result<Start, Failed> {
         let repaint = self.mask.as_deref().map(|mask| {
-            let cells = repainted(mask, self.picture.width(), sc);
+            let read = if self.soft { graded } else { repainted };
+            let cells = read(mask, self.picture.width(), sc);
             Channel::from_shaped([cells.len() as u32, 1], cells)
         });
         Ok(Start {
@@ -172,7 +230,12 @@ impl Laid {
         let Some(mask) = &self.mask else {
             return Ok(drawn);
         };
-        let whole = over(&rgb(&self.picture)?, &rgb(&drawn)?, mask);
+        let (start, drawn_rgb) = (rgb(&self.picture)?, rgb(&drawn)?);
+        let whole = if self.soft {
+            over(&start, &drawn_rgb, &hardened(mask))
+        } else {
+            over(&start, &drawn_rgb, mask)
+        };
         Frames::from_rgb8(&whole, drawn.width(), drawn.height(), 1, 0.0)
     }
 }

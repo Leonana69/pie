@@ -957,7 +957,15 @@ pub async fn denoise(
                     }) => {
                         let sigma = broadcast(at(&sig, &step), [rows, ch]);
                         let kept = &(&xs - &reshape(latent.read(), [rows, ch])) / &sigma;
-                        select(gt(broadcast(repaint.read(), [rows, ch]), 0.5f32), &v, &kept)
+                        // A latent is let go once the part of the steps left
+                        // is down to its own: 1 from the first, 0 never.
+                        let left =
+                            1.0f32 - &((&cast(&step, dtype::f32) + 0.5f32) / num_steps as f32);
+                        let free = gt(
+                            broadcast(repaint.read(), [rows, ch]),
+                            broadcast(left, [rows, ch]),
+                        );
+                        select(free, &v, &kept)
                     }
                     _ => v,
                 };

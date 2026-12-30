@@ -1030,8 +1030,30 @@ async fn serve_image(
         req.sized = true;
     }
     let looks = look::open(&req, &form).await.map_err(Failed::into_error)?;
+    // A model that edits pictures draws on past the edges of one by filling
+    // the page it is shown, asked in its own words before the request's.
+    let page = match &start {
+        Some(start) if req.references.is_empty() => {
+            start.unfilled().map_err(ApiError::openai_server)?
+        }
+        _ => None,
+    };
+    let page = match page {
+        Some(page) => {
+            (reference::extends().map_err(ApiError::openai_server)?).map(|words| (page, words))
+        }
+        None => None,
+    };
     // Each picture the request edits, laid out as the model reads it.
-    let pictures = if req.references.is_empty() {
+    let pictures = if let Some((page, words)) = page {
+        req.prompt = format!("{words} {}", req.prompt).trim_end().to_owned();
+        req.images_fit = true;
+        reference::laid(vec![page]).map_err(Failed::into_error)?
+    } else if req.prompt.is_empty() {
+        let why = "`prompt` is empty, and this model goes on with a picture by its words alone: \
+                   say what is past its edges";
+        return Err(ApiError::openai(why, Some("prompt")).into());
+    } else if req.references.is_empty() {
         reference::Pictures {
             frames: Vec::new(),
             window: None,
@@ -1584,7 +1606,21 @@ async fn generate(
             (layout.multiple, stated),
             &mut beside,
         )? {
-            refusal = Some(refused);
+            // (where they may be read smaller, the largest picture beside them
+            // read as small as they may be is a client's to ask for instead)
+            let most = match req.images_fit {
+                true => step.largest_in_shape((lw, lh), |at| {
+                    Ok((!beside(LEAST_FITTED, at)?).then(|| ApiError::openai(String::new(), None)))
+                })?,
+                false => None,
+            };
+            refusal = Some(match most {
+                Some((w, h)) => refused.stating("code", "size_too_large").stating(
+                    "largest",
+                    serde_json::json!({"width": w * sc, "height": h * sc}),
+                ),
+                None => refused,
+            });
         }
     }
     // (a picture naming no size whose fires the prompt's rows leave short at
