@@ -164,6 +164,9 @@ def read_dit(reads, dit, taps, c, p, own, part):
             reads.read(embeds.linear_1, w(ours + ".in_layer", theirs + ".linear_1"))
             reads.read(embeds.linear_2, w(ours + ".out_layer", theirs + ".linear_2"))
 
+    # Black Forest Labs' code calls what a norm holds its scale; ComfyUI's
+    # writes it as a weight.
+    scale = ".scale" if has(p + "double_blocks.0.img_attn.norm.query_norm.scale") else ".weight"
     of_three = [1, 0, 2]
     of_six = of_three + [3 + i for i in of_three]
     stem = "double_stream_modulation_{}."
@@ -191,7 +194,7 @@ def read_dit(reads, dit, taps, c, p, own, part):
                 else:
                     reads.read(leg, p + theirs + "attn." + their + ".weight")
             for norm, own_norm, their in zip([a.q_norm, a.k_norm], ["query_norm", "key_norm"], norms):
-                reads.read(norm.w, p + (attn + "norm." + own_norm + ".scale" if own else theirs + "attn." + their + ".weight"))
+                reads.read(norm.w, p + (attn + "norm." + own_norm + scale if own else theirs + "attn." + their + ".weight"))
             reads.read(a.out, w(attn + "proj", theirs + "attn." + back))
             reads.read(side.ff.linear_in, w(mlp + "0", theirs + ff + ".linear_in"))
             reads.read(side.ff.linear_out, w(mlp + "2", theirs + ff + ".linear_out"))
@@ -201,7 +204,7 @@ def read_dit(reads, dit, taps, c, p, own, part):
         theirs = "single_transformer_blocks.{}.attn.".format(i)
         reads.read(block.in_proj, w(ours + "linear1", theirs + "to_qkv_mlp_proj"))
         for norm, own_norm, their in [(block.q_norm, "query_norm", "norm_q"), (block.k_norm, "key_norm", "norm_k")]:
-            reads.read(norm.w, p + (ours + "norm." + own_norm + ".scale" if own else theirs + their + ".weight"))
+            reads.read(norm.w, p + (ours + "norm." + own_norm + scale if own else theirs + their + ".weight"))
         back = w(ours + "linear2", theirs + "to_out")
         part(block.out_attn, back, None, (0, dim))
         part(block.out_mlp, back, None, (dim, dim + c.inter))
