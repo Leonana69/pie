@@ -864,22 +864,29 @@ def _flat(names):
         out.extend(_flat(n))
     return out
 
-def notes_leaf(reads, w, names):
-    """Notes, while the reads are probed, that `w` reads the tensors `names`
-    (a name, or lists of them), stating the dtype they hold as the release
-    stores them where they are quantized (`told`): what `w` is held at
-    where it is served as stored. Legs stored at two quantizations are
-    refused."""
+def notes_leaf(reads, w, names, whole = False):
+    """Notes, while the reads are probed, what `w` is held at when served
+    as stored, from the tensors `names` (a name or lists of them).
+    A whole read of eight-bit groups of 128 under bf16 factors fits groups
+    of 64 by repeating each factor, preserving the values.
+    Legs stored at two quantizations are refused."""
     if w == None or reads.reads_weights:
         return
     held = None
-    for name in _flat(names):
+    names = _flat(names)
+    for name in names:
         if not has(name):
             continue
         stated = told(w, name)
         if stated == None:
             continue
         d = stated.dtype
+        if (whole and len(names) == 1 and d == dtype.bf16 and stored(name) == U32
+            and _held(stated.scales, [BF16]) and _held(stated.biases, [BF16])
+            and shape(name) == list(w.shape[:-1]) + [w.shape[-1] // 4]
+            and shape(stated.scales) == list(w.shape[:-1]) + [w.shape[-1] // 128]
+            and w.shape[-1] % 128 == 0 and shape(stated.biases) == shape(stated.scales)):
+            d = dtype.u8g64
         if held != None and held != d:
             fail("`{}` reads legs stored {} and {}: a weight served as stored holds one dtype".format(w.name, held, d))
         held = d
@@ -1159,7 +1166,7 @@ def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
     """The weight `w` from its legs `names` (one name, or several joined
     along its rows): `codec.weight`."""
     if not b.reads_weights:
-        notes_leaf(b, w, names)
+        notes_leaf(b, w, names, whole = rows == None)
         if part != None:
             b.reads_part(part, names)
         return
@@ -1203,7 +1210,7 @@ def read_stacked_bank(b, w, stem, legs = None, part = None):
 def read_tensor(b, w, name, part = None):
     """The weight `w` from the tensor `name` as it is stored: `b.read`."""
     if not b.reads_weights:
-        notes_leaf(b, w, name)
+        notes_leaf(b, w, name, whole = True)
         if part != None:
             b.reads_part(part, name)
         return
@@ -1260,7 +1267,7 @@ def read_cut(b, w, name, cut, part = None):
     its leading axis cut to `w`'s (a miniature's first experts read from a
     whole release's router or bank)."""
     if not b.reads_weights:
-        notes_leaf(b, w, name)
+        notes_leaf(b, w, name, whole = not cut)
         if part != None:
             b.reads_part(part, name)
         return

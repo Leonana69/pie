@@ -389,6 +389,193 @@
         }
       }
     },
+    "chatml/ornith15_python": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "chatml/qwen25": {
       "bos": {
         "role": "bos"
@@ -981,6 +1168,193 @@
       }
     },
     "chatml/qwen35": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "chatml/qwen35_python": {
       "bos": {
         "role": "bos"
       },
@@ -4230,6 +4604,199 @@
       }
     },
     "gemma/gemma4_e": {
+      "bos": {
+        "literal": "<bos>"
+      },
+      "stops": [
+        "<turn|>",
+        "<|tool_response>",
+        "<eos>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n<|think|>\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>system\n<|think|>\n<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<bos><|turn>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<turn|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|turn>model\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "gemma/nemotron35_bolt": {
       "bos": {
         "literal": "<bos>"
       },
@@ -10517,6 +11084,357 @@
               [
                 {
                   "control": "<|im_start|>assistant\n<think></think>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "qwen4/qwen4": {
+      "bos": null,
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to off."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ],
+              [
+                {
+                  "control": "</think>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to high."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                }
+              ],
+              [
+                {
+                  "data": "Reasoning effort is set to off."
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n"
+                }
+              ],
+              [
+                {
+                  "control": "<think>"
+                }
+              ],
+              [
+                {
+                  "control": "</think>"
                 }
               ]
             ]

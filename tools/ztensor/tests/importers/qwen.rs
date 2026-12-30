@@ -91,7 +91,7 @@ fn qwen3_reads_a_release_whole() {
     );
 }
 
-/// Ternary-Bonsai's MLX pack (the vendor runtime's loaded weights, bf16):
+/// Ternary-Bonsai's MLX pack, a packed token table beside bf16 weights:
 /// the trunk under `language_model.model.`, each rotation's signs beside
 /// the first layer's projections it turns. Qwen 3.6 27B's widths, `layers`
 /// deep.
@@ -101,7 +101,9 @@ fn bonsai_mlx(layers: usize) -> Tensors {
     let qkv = 2 * k_heads * k_dim + v_heads * v_dim;
     let v_w = v_heads * v_dim;
     let mut t = Tensors::new("language_model.model.");
-    t.put("embed_tokens.weight", &[vocab, hidden]);
+    t.put_as("embed_tokens.weight", &[vocab, hidden / 16], Dtype::U32);
+    t.put("embed_tokens.scales", &[vocab, hidden / 128]);
+    t.put("embed_tokens.biases", &[vocab, hidden / 128]);
     t.put("norm.weight", &[hidden]);
     t.put("layers.0.linear_attn.in_proj_qkv.signs", &[hidden]);
     t.put("layers.0.linear_attn.out_proj.signs", &[v_w]);
@@ -140,10 +142,15 @@ fn bonsai_mlx(layers: usize) -> Tensors {
 
 #[test]
 fn qwen36_bonsai_reads_a_release_whole() {
-    reads_whole(
-        "qwen36_bonsai.poem",
-        &["size=27b_2p5", "layers=4"],
-        &bonsai_mlx(4).release(),
+    let arch = "qwen36_bonsai.poem";
+    let args = ["size=27b_2p5", "layers=4"];
+    let release = bonsai_mlx(4).release();
+    reads_whole(arch, &args, &release);
+    let program = crate::common::program(arch, &args);
+    let source = checkpoint::file::snapshot::open(release.path()).unwrap();
+    assert_eq!(
+        program.stored_precisions(&source).unwrap()["embed"].dtype,
+        poem::Dtype::Bf16
     );
 }
 
@@ -368,4 +375,14 @@ fn qwen4_refuses_a_wider_release_no_cut_names() {
         reads_cut("qwen4.poem", &["layers=4", "size=35b_a3b"], &release)
     });
     assert!(read.is_err(), "a 512-expert release read as 35b_a3b's 256");
+}
+
+/// Ornith 1.5's 9B and 35B-A3B are sizes of their own, in its chat format.
+#[test]
+fn ornith1p5_s_small_sizes_state_its_chat_format() {
+    for size in ["ornith1p5_9b", "ornith1p5_35b_a3b"] {
+        let meta = crate::common::program("qwen35.poem", &[&format!("size={size}")]).meta();
+        assert_eq!(meta.contains("\"ornith15_python\""), size == "ornith1p5_9b");
+        assert_eq!(meta.contains("\"ornith15\""), size == "ornith1p5_35b_a3b");
+    }
 }

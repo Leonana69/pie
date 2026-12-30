@@ -1230,18 +1230,18 @@ impl Lane {
 
     /// The lane's next request: a landing first, then launches and controls
     /// in the turn's order. With the queues empty the lane waits as its
-    /// state says, never on a timer. It stays awake on the queues while it
+    /// state says. It stays awake on the queues while it
     /// is `awake`: a fire of its own is owed its landing (which comes to it
     /// on the landing queue), or fires it settled have not yet been acted on
     /// by its scheduler (which has not parked since), whose next launch
     /// follows from them. Either way the request that comes is taken with no
-    /// wake. With neither, it sleeps in the select over the queues until one
-    /// has a request.
+    /// wake. With neither, it sleeps over the queues, with a timed wake where
+    /// the engine reads idle pressure.
     fn next_request(
         queues: &Queues,
         turn: &mut LaneTurn,
         awake: impl Fn() -> bool,
-        mut behind: impl FnMut() -> Option<std::time::Duration>,
+        mut behind: impl FnMut(&mut bool) -> Option<std::time::Duration>,
     ) -> std::result::Result<LaneRequest, ()> {
         use crate::rt::channel::TryRecvError;
         use std::sync::atomic::Ordering::Relaxed;
@@ -1320,7 +1320,8 @@ impl Lane {
             }
             // Idle: one slice of what the engine measures behind serving,
             // then the channels again; asleep once it has none to run.
-            sliced = behind();
+            let mut poll = false;
+            sliced = behind(&mut poll);
             if sliced.is_some() {
                 continue;
             }
@@ -1329,6 +1330,11 @@ impl Lane {
             select.recv(launch_rx);
             select.recv(control_rx);
             select.recv(landed_rx);
+            #[cfg(not(target_arch = "wasm32"))]
+            if poll {
+                let _ = select.ready_timeout(std::time::Duration::from_secs(1));
+                continue;
+            }
             select.ready();
         }
     }
@@ -1418,6 +1424,10 @@ impl Lane {
         // settled inside the submit, or a step landed): until it parks
         // again it is acting on them.
         let mut settled_at: Option<u64> = None;
+        let mut outside_since: Option<Instant> = None;
+        use crate::policy::{Event, report};
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let vm = crate::store::vm::tracker(engine_idx);
         loop {
             let request = match stash.take() {
                 Some(stashed) => {
@@ -1440,12 +1450,32 @@ impl Lane {
                     // the last fire (a released set's unpins and frees) reach
                     // the engine now, in order, rather than ahead of the
                     // next fire's submit.
-                    let behind = || {
-                        if let Some(engine) = engine.as_mut()
-                            && let Err(error) =
-                                crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
-                        {
-                            tracing::debug!(%error, "vm flush while idle; the next fire flushes");
+                    let behind = |poll: &mut bool| {
+                        if let (Some(engine), Some(vm)) = (engine.as_mut(), vm.as_ref()) {
+                            // Take before flushing the frees that authorized it.
+                            let release = vm.release_idle.swap(false, AcqRel);
+                            let flushed = vm.flush_pending_ops(engine)
+                                .inspect_err(|error| tracing::debug!(%error, "vm flush while idle; the next fire flushes"));
+                            let sampled_at = Instant::now();
+                            let reading =
+                                engine.idle_pressure(&|| release && flushed.is_ok() && !arrived());
+                            *poll = reading.is_some();
+                            if reading.is_some_and(|(pressure, _)| pressure > 0.0) && !arrived() {
+                                let since = outside_since.get_or_insert(sampled_at);
+                                report(Event::OutsidePressure(
+                                    sampled_at
+                                        .duration_since(*since)
+                                        .as_millis()
+                                        .try_into()
+                                        .unwrap_or(i64::MAX),
+                                ));
+                            } else if outside_since.take().is_some() {
+                                report(Event::OutsidePressure(0));
+                            }
+                            if release && !(flushed.is_ok() && reading.is_none_or(|(_, done)| done))
+                            {
+                                vm.release_idle.store(true, Release);
+                            }
                         }
                         Self::measure_behind(engine_idx, &mut engine, &arrived)
                     };
@@ -1460,6 +1490,12 @@ impl Lane {
                 LaneRequest::Launch { .. } | LaneRequest::Landed { .. }
             ) {
                 settled_at = Some(parks.count());
+                if let Some(vm) = vm.as_ref() {
+                    vm.release_idle.store(false, Release);
+                }
+                if outside_since.take().is_some() {
+                    report(Event::OutsidePressure(0));
+                }
             }
             let work = match &request {
                 LaneRequest::Control { .. } => Some(LaneWork::Control),
@@ -1679,7 +1715,7 @@ impl Lane {
         std::mem::forget(engine);
         drop(channels);
         let mut turn = LaneTurn::default();
-        while let Ok(request) = Self::next_request(queues, &mut turn, || false, || None) {
+        while let Ok(request) = Self::next_request(queues, &mut turn, || false, |_| None) {
             if let LaneRequest::Shutdown { response } = request {
                 let _ = response.send((None, ChannelJoin::new()));
                 return;

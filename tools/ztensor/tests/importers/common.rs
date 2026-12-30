@@ -21,6 +21,7 @@ pub enum Dtype {
     I64,
     I32,
     I8,
+    U32,
     U8,
 }
 
@@ -34,13 +35,14 @@ impl Dtype {
             Dtype::I64 => "I64",
             Dtype::I32 => "I32",
             Dtype::I8 => "I8",
+            Dtype::U32 => "U32",
             Dtype::U8 => "U8",
         }
     }
 
     fn bytes(self) -> u64 {
         match self {
-            Dtype::F32 | Dtype::I32 => 4,
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F16 | Dtype::BF16 => 2,
             Dtype::F8E4M3 | Dtype::I8 | Dtype::U8 => 1,
             Dtype::I64 => 8,

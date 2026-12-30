@@ -142,8 +142,7 @@ fn write<P>(
             match m.role {
                 Role::System if !t.variant.later_systems => {}
                 Role::System => t.system(&mut p, &m.content),
-                Role::User => {
-                    p.control("<|im_start|>user\n");
+                Role::User => super::turn(&mut p, "user", |p| {
                     for run in runs(m, t.variant.trims) {
                         match run {
                             Run::Text(said) => {
@@ -161,8 +160,8 @@ fn write<P>(
                             }
                         }
                     }
-                    p.control("<|im_end|>\n").close();
-                }
+                    Ok::<(), String>(())
+                })?,
                 Role::Assistant => {
                     let current = last_query.is_some_and(|q| at > q);
                     t.assistant(&mut p, m, current, req.preserve_thinking);
@@ -325,6 +324,12 @@ mod tests {
         assert!(build(&req, &t).is_ok());
         req.thinking = Thinking::Disabled;
         assert!(build(&req, &t).is_err());
+        req.thinking = Thinking::ModelDefault;
+        req.messages[0].push_image(vec![7]);
+        assert_eq!(
+            build(&req, &t).err().unwrap(),
+            "this model reads no pictures"
+        );
     }
 
     /// Messages that say nothing of thinking are answered without by a model

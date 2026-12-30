@@ -260,7 +260,8 @@ impl Artifact {
         let mut work = Vec::with_capacity(blocks.len());
         for &(object, which) in blocks {
             let bytes = self.object(object)?;
-            let table = self.blocks(object)?;
+            let entry = self.manifest().object(object).map_err(Error::from)?;
+            let table = Blocks::of(object, entry)?;
             let piece = table
                 .span(which)
                 .zip(table.digest(which))
@@ -271,10 +272,13 @@ impl Artifact {
             let Some((bytes, span, stated)) = piece else {
                 return Err(Error::Internal(format!("{object:?} has no block {which}")));
             };
+            let blob = &entry.blob;
             work.push(Work {
                 object,
                 algorithm: table.algorithm(),
                 which,
+                at: (blob.encoding.is_none() && blob.shard.is_none())
+                    .then(|| blob.offset + span.start),
                 span,
                 bytes,
                 stated,
@@ -352,6 +356,7 @@ impl Artifact {
                 span,
                 bytes: &bytes[from..upto],
                 stated,
+                at: None,
             });
         }
         Ok(())
@@ -388,13 +393,19 @@ impl Artifact {
     fn hash_across_readers(&self, work: &[Work<'_>]) -> Result<Vec<Vec<u8>>, Error> {
         let width = READERS.min(work.len().max(1));
         let per = work.len().div_ceil(width);
+        let store = self.source.store(ztensor::StoreId(0));
         let found: Vec<Vec<u8>> = std::thread::scope(|scope| {
             let hashing: Vec<_> = work
                 .chunks(per.max(1))
                 .map(|mine| {
                     scope.spawn(move || {
                         mine.iter()
-                            .map(|item| item.algorithm.digest(item.bytes).value)
+                            .map(|item| {
+                                if let Some(at) = item.at {
+                                    let _ = store.prefetch(at, item.bytes.len() as u64);
+                                }
+                                item.algorithm.digest(item.bytes).value
+                            })
                             .collect::<Vec<Vec<u8>>>()
                     })
                 })
@@ -421,6 +432,7 @@ struct Work<'a> {
     span: Range<u64>,
     bytes: &'a [u8],
     stated: &'a [u8],
+    at: Option<u64>,
 }
 
 impl Work<'_> {
@@ -470,8 +482,8 @@ impl Reads {
     }
 }
 
-/// The largest block a read checks that takes a part of it: hashed in well
-/// under a millisecond, so a fire may wait on one.
+/// The largest block a read checks that takes a part of it. Hashing is quick,
+/// but a fire can wait for the reads and checks of many such blocks.
 const WIDENED: u64 = 4 << 20;
 
 /// Bytes a load reads of the planes it left in the serving file.

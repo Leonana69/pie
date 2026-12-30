@@ -10,12 +10,15 @@
 #   3p8_27b         Qwen/Qwen3.8-27B@37561816
 #   next_80b_a3b    Qwen/Qwen3-Next-80B-A3B-Instruct@9c7f2fbe
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
+#   ornith1p5_9b    ornith-ai/Ornith-1.5-9B-MLX-4bit@a48173b2
+#   ornith1p5_35b_a3b ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit@19504d91
 
 load("../models/qwen35.poem", "config")
 load("./lib/chat.poem", "QWEN3", "templated")
 load("./lib/codec.poem", "at_path", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed", "told")
 load("./lib/gguf.poem", "v_head_order")
 load("./lib/rope.poem", "computes")
+load("../models/lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 def read_attn(b, a, n, norm):
     read_weight(b, a.qg_proj, n("self_attn.q_proj.weight"), quantized = "read")
@@ -450,13 +453,16 @@ def checkpoints(b, s, m):
     those `config(**m.args).dflash` states)."""
     c = config(**m.args)
     variants = dflash_variants(c)
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    # Some repacked copies state an older split than their release (Ornith 1.5's MLX 4-bit, Qwen 2's).
+    b.read_tokenizer(s.tokenizer, ["resplit:tokenizer.json:" + QWEN2_SPLIT_REGEX, "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
+    ornith15_words = wording(lacks = ["loop.index0 > ns.last_query_index"])
     states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
-        "qwen35": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"]),
+        "qwen35": wording(has = ["loop.index0 > ns.last_query_index", "args_value | string if args_value is string"], lacks = ["reasoning_effort"]),
+        "qwen35_python": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort", "args_value | string if args_value is string"]),
         "qwen38": wording(has = ["reasoning_effort"]),
         # Ornith's shows every past turn's reasoning.
-        "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
+        "ornith15": ornith15_words, "ornith15_python": ornith15_words,
     })))
     return [
         checkpoint(

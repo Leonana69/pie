@@ -31,7 +31,10 @@ fn a_still_is_framed_as_qwen_s_processor_frames_it() {
     assert!(u64::from(h) * u64::from(w) <= 16_777_216 && h % 32 == 0 && w % 32 == 0);
     assert!(QWEN.size(1, 201).is_err());
     assert!(QWEN.size(0, 10).is_err());
-    assert_eq!(frame_of("qwen35"), QWEN);
+    assert_eq!(Vision::qwen().frame, QWEN);
+    for format in ["qwen35", "qwen38", "ornith15", "qwen4"] {
+        assert_eq!(vision_of(format), Some(Vision::qwen()));
+    }
     assert_eq!(QWEN.size(120, 200).unwrap(), (224, 352));
 }
 
@@ -112,6 +115,7 @@ fn gemma4_lambda(h: u32, w: u32) -> Option<(u64, u64)> {
 fn a_still_is_framed_within_gemma_4_s_budget() {
     assert_eq!(frame_of("gemma4"), GEMMA4);
     assert_eq!(frame_of("gemma4_e"), GEMMA4);
+    assert_eq!(frame_of("nemotron35_bolt"), GEMMA4);
     // In budget: the aspect kept, each side a multiple of 48.
     assert_eq!(GEMMA4.size(480, 640).unwrap(), (672, 912));
     assert_eq!(GEMMA4.size(120, 200).unwrap(), (576, 1008));

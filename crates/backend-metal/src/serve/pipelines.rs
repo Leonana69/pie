@@ -69,7 +69,7 @@ impl Shell {
     /// budgets, the paging, the step set the walk fires, what routes among
     /// the kernels ([`routing`]), the compiled plan (its regions and copies
     /// are priced by the device's measured rates, which no decision states),
-    /// where the weights lie, and whether the load splits work with the
+    /// the weight caches, and whether the load splits work with the
     /// Neural Engine or checks for NaN. A later boot with the same key builds
     /// the same keys; any change and it walks again.
     #[must_use]
@@ -98,14 +98,18 @@ impl Shell {
             .unwrap_or_default();
         let trace = fnv(format!("{:?}", self.trace).as_bytes());
         let paging = self.paging();
-        let weights: Vec<_> = self
-            .weights
-            .lines()
-            .into_iter()
-            .map(|(owner, _)| owner)
-            .collect();
+        let mut tables = Vec::new();
+        for cache in self.pools.weight_caches() {
+            let planes: Vec<_> = cache
+                .shape
+                .planes
+                .iter()
+                .map(|p| (p.param, p.pieces, p.piece_rows, p.counts))
+                .collect();
+            tables.push((cache.shape.id, cache.shape.kind, cache.ringed(), planes));
+        }
         let shape = format!(
-            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{weights:?}|ane {} nan {}",
+            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{tables:?}|ane {} nan {}",
             self.arena.rung_tokens(),
             self.budgets.tokens,
             paging.page_size,
@@ -362,27 +366,20 @@ impl Shell {
             shape.map_or(0, |s| s.per_chunk * past_tables)
         };
         let page_size = self.paging().page_size.max(1);
-        let kv_pages = vec![first(layout.list); context.div_ceil(page_size) as usize];
+        // A lane holds one previous row at most and a fire brings at most its token budget.
+        let held = 1u32;
+        let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(held));
+        let kv_pages = vec![first(layout.list); reach.div_ceil(page_size) as usize];
         let record = vec![first(layout.fixed); layout.pieces as usize];
-        let windows: Vec<Vec<u32>> = layout
-            .window_lists()
-            .map(|window| {
-                vec![
-                    window.slots.per_chunk * past_tables;
-                    context.div_ceil(window.tokens.max(1)) as usize
-                ]
-            })
-            .collect();
         let verbs: Vec<(engine::fire::RsVerb, u32)> = if self.serves_rs_verbs() {
             let per = layout.rs_tokens.max(1);
             let rs_ref = first(layout.rs);
             let pages = |tokens: u32| vec![rs_ref; tokens.div_ceil(per).max(1) as usize];
-            let held = 1u32;
             vec![
                 (engine::fire::RsVerb::Fold, 0),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(0),
@@ -392,7 +389,7 @@ impl Shell {
                 ),
                 (
                     engine::fire::RsVerb::Buffer {
-                        pages: pages(context),
+                        pages: pages(reach),
                         base: 0,
                         folded: 0,
                         fold: engine::fire::FoldLen::Host(held),
@@ -636,7 +633,6 @@ impl Shell {
                             refs: true,
                             pages: &kv_pages,
                             record: (!record.is_empty()).then_some(&record[..]),
-                            windows: &windows,
                             readout: (tail.len() > 1).then_some(&tail[..]),
                             ..Seated::of(Lane {
                                 slot: at,
@@ -724,7 +720,6 @@ impl Shell {
                     refs: true,
                     pages: &kv_pages,
                     record: (!record.is_empty()).then_some(&record[..]),
-                    windows: &windows,
                     ..Seated::of(Lane {
                         slot: 0,
                         word: form,

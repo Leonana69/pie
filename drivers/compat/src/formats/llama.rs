@@ -1,16 +1,18 @@
 //! Llama's template as the releases write it: turns
 //! `<|start_header_id|>{role}<|end_header_id|>\n\n{body}<|eot_id|>` after
 //! one `<|begin_of_text|>`, a system turn with the model's dates, tools
-//! described in the first user turn and called with a JSON object, results
-//! in `ipython` turns. Llama 4 renames the markers, writes no dates,
+//! described in the first user turn by default, or the system turn when
+//! requested, and called with a JSON object; results in `ipython` turns.
+//! Llama 4 renames the markers, writes no dates,
 //! describes tools in the system turn and calls them as Python
 //! ([`Variant`], the route's `args`, never the model).
 
 pub use crate::tools::pythonic;
 
 use crate::args::Args;
+use crate::tools::xml::{definition as retojson, tojson};
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Role};
+use crate::{ChatRequest, Role, ToolCall};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::{Pieces, Span};
@@ -23,6 +25,7 @@ const PYTHON_END: &str = "<|python_end|>";
 
 /// The release's words ahead of the tools, in the first user turn.
 const JSON_TOOLS: &str = "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
+const JSON_SYSTEM_TOOLS: &str = "You have access to the following functions. To call a function, please respond with JSON for a function call.Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
 
 /// Llama 4's words between a system message and the tools.
 const PYTHONIC_TOOLS: &str = "\nHere is a list of functions in JSON format that you can invoke. Use exact format: [func_name1(param1=value1, param2=value2), func_name2(...)]\n";
@@ -83,7 +86,7 @@ const HEADER_START: Markers = Markers {
 };
 
 /// Where the releases differ, as `args` state it:
-/// `{ headers, date, pythonic_tools }`.
+/// `{ headers, date, pythonic_tools, tools_in_user_message }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// `"start_header_id"` (Llama 3) or `"header_start"` (Llama 4): the
@@ -94,9 +97,11 @@ pub struct Variant {
     /// what 3.1's and 3.3's templates write given none), or `""` for no
     /// dates, and then no system turn but the request's own (Llama 3, Llama 4).
     pub date: String,
-    /// Tools are described in the system turn and called as Python
-    /// (Llama 4); otherwise in the first user turn, and called with JSON.
+    /// Calls use Python (Llama 4), whose tools go in the system turn.
     pub pythonic_tools: bool,
+    /// JSON tools go in the first user turn by default (true); Pythonic
+    /// tools always go in the system turn.
+    pub tools_in_user_message: bool,
     /// How the release reads a picture, where it reads any.
     pub vision: Option<Vision>,
 }
@@ -114,6 +119,7 @@ const FORMATS: &[Named] = &[
         },
         date: String::new(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
@@ -122,18 +128,21 @@ const FORMATS: &[Named] = &[
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     ("llama32", || Variant {
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     ("llama4", || Variant {
         markers: HEADER_START,
         date: String::new(),
         pythonic_tools: true,
+        tools_in_user_message: true,
         vision: Some(Vision::llama4()),
     }),
 ];
@@ -159,6 +168,7 @@ impl Variant {
             variant.date = date;
         }
         args.flag("pythonic_tools", &mut variant.pythonic_tools)?;
+        args.flag("tools_in_user_message", &mut variant.tools_in_user_message)?;
         args.finish()?;
         Ok(variant)
     }
@@ -177,57 +187,42 @@ impl Variant {
         spans: &[Vec<Span>],
     ) -> Result<Pieces, String> {
         let mut p = Pieces::new();
-        p.control(BOS);
         let (system, rest) = match req.messages.split_first() {
-            Some((first, rest)) if first.role == Role::System => (Some(first.content.trim()), rest),
+            Some((first, rest)) if first.role == Role::System => {
+                (Some(first.content.as_str()), rest)
+            }
             _ => (None, req.messages.as_slice()),
         };
-        self.system(&mut p, system, &req.tools, time);
-        // Llama 3 describes the tools in the first user turn.
-        let mut tools = (!self.pythonic_tools && !req.tools.is_empty()).then_some(&req.tools);
+        self.open(&mut p, system, &req.tools, time)?;
+        let mut tools =
+            (!self.pythonic_tools && self.tools_in_user_message && !req.tools.is_empty())
+                .then_some(req.tools.as_slice());
         let skipped = req.messages.len() - rest.len();
         for (at, m) in rest.iter().enumerate() {
+            let pics = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
             match m.role {
-                Role::Tool => {
-                    self.header(&mut p, "ipython");
-                    p.data(&tojson(&Value::String(m.content.clone())));
+                Role::Tool => self.results(&mut p, &[("", &m.content)]),
+                Role::Assistant if pics.is_empty() || !m.tool_calls.is_empty() => {
+                    self.assistant_parts(&mut p, &m.reasoning, &m.content, &m.tool_calls, false)?
                 }
-                Role::Assistant if !m.tool_calls.is_empty() => {
-                    self.header(&mut p, "assistant");
-                    self.calls(&mut p, m)?;
-                }
+                Role::User => self.user(&mut p, &m.content, tools.take().unwrap_or_default(), pics),
+                Role::System if pics.is_empty() => self.system(&mut p, &m.content),
                 role => {
                     let name = match role {
-                        Role::User => "user",
                         Role::Assistant => "assistant",
                         _ => "system",
                     };
                     self.header(&mut p, name);
-                    if role == Role::User
-                        && let Some(tools) = tools.take()
-                    {
-                        p.control(JSON_TOOLS);
-                        for tool in tools {
-                            p.data(&indented(tool)).control("\n\n");
-                        }
-                    }
-                    let pictures = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
-                    for span in pictures {
-                        p.span(span.clone());
-                    }
-                    // Text beside a picture is trimmed by either template.
-                    let trims = self.markers.trims || !pictures.is_empty();
-                    p.data(if trims { m.content.trim() } else { &m.content });
+                    self.body(&mut p, &m.content, pics);
                 }
             }
-            p.control(self.markers.end).close();
         }
         if tools.is_some() {
             return Err(
                 "`tools` are described in the first user message, and there is none".into(),
             );
         }
-        self.header(&mut p, "assistant");
+        self.cue(&mut p, false);
         Ok(p)
     }
 
@@ -239,10 +234,17 @@ impl Variant {
     }
 
     /// The opening system turn, where the template writes one.
-    fn system(&self, p: &mut Pieces, message: Option<&str>, tools: &[String], time: u64) {
-        let message = message.filter(|m| !m.is_empty());
+    pub fn open(
+        &self,
+        p: &mut Pieces,
+        system: Option<&str>,
+        tools: &[String],
+        time: u64,
+    ) -> Result<(), String> {
+        p.control(BOS);
+        let message = system.map(str::trim).filter(|m| !m.is_empty());
         if message.is_none() && tools.is_empty() && self.date.is_empty() {
-            return;
+            return Ok(());
         }
         self.header(p, "system");
         if self.pythonic_tools {
@@ -261,8 +263,59 @@ impl Variant {
                 p.control("Environment: ipython\n");
             }
             self.dates(p, time);
+            if !self.tools_in_user_message && !tools.is_empty() {
+                Self::json_tools(p, tools, JSON_SYSTEM_TOOLS);
+            }
             p.data(message.unwrap_or_default());
         }
+        p.control(self.markers.end).close();
+        Ok(())
+    }
+
+    pub fn system(&self, p: &mut Pieces, text: &str) {
+        self.header(p, "system");
+        self.body(p, text, &[]);
+    }
+
+    /// Pass definitions only on the first user turn in the default JSON mode.
+    pub fn user(&self, p: &mut Pieces, text: &str, tools: &[String], pictures: &[Span]) {
+        self.header(p, "user");
+        if !self.pythonic_tools && self.tools_in_user_message && !tools.is_empty() {
+            Self::json_tools(p, tools, JSON_TOOLS);
+        }
+        self.body(p, text, pictures);
+    }
+
+    fn json_tools(p: &mut Pieces, tools: &[String], instruction: &str) {
+        p.control(instruction);
+        for tool in tools {
+            p.data(&indented(tool)).control("\n\n");
+        }
+    }
+
+    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)]) {
+        for (_, text) in results {
+            self.header(p, "ipython");
+            p.data(&tojson(&Value::String((*text).into())));
+            p.control(self.markers.end).close();
+        }
+    }
+
+    pub fn cue(&self, p: &mut Pieces, _thinking: bool) {
+        self.header(p, "assistant");
+    }
+
+    pub fn cue_opens(&self, _thinking: bool) -> bool {
+        false
+    }
+
+    fn body(&self, p: &mut Pieces, text: &str, pictures: &[Span]) {
+        for span in pictures {
+            p.span(span.clone());
+        }
+        // Text beside a picture is trimmed by either template.
+        let trims = self.markers.trims || !pictures.is_empty();
+        p.data(if trims { text.trim() } else { text });
         p.control(self.markers.end).close();
     }
 
@@ -284,11 +337,30 @@ impl Variant {
         ));
     }
 
+    /// Discard the pieces from a failed call (invalid Pythonic arguments).
+    pub fn assistant_parts(
+        &self,
+        p: &mut Pieces,
+        _thought: &str,
+        answer: &str,
+        calls: &[ToolCall],
+        _current: bool,
+    ) -> Result<(), String> {
+        self.header(p, "assistant");
+        if calls.is_empty() {
+            self.body(p, answer, &[]);
+        } else {
+            self.calls(p, answer, calls)?;
+            p.control(self.markers.end).close();
+        }
+        Ok(())
+    }
+
     /// A past turn's calls. Llama 3's release refuses more than one in a
     /// turn; several are written as its models write them, after `; `.
-    fn calls(&self, p: &mut Pieces, m: &Message) -> Result<(), String> {
+    fn calls(&self, p: &mut Pieces, answer: &str, calls: &[ToolCall]) -> Result<(), String> {
         if !self.pythonic_tools {
-            for (i, call) in m.tool_calls.iter().enumerate() {
+            for (i, call) in calls.iter().enumerate() {
                 p.control(if i > 0 { "; " } else { "" })
                     .control("{\"name\": \"")
                     .data(&call.name)
@@ -298,8 +370,8 @@ impl Variant {
             }
             return Ok(());
         }
-        p.data(&m.content).control("[");
-        for (i, call) in m.tool_calls.iter().enumerate() {
+        p.data(answer).control("[");
+        for (i, call) in calls.iter().enumerate() {
             let Ok(Value::Object(arguments)) = serde_json::from_str(&call.arguments) else {
                 return Err(format!(
                     "the arguments of the call to `{}` are not a JSON object",
@@ -451,37 +523,62 @@ fn indented(text: &str) -> String {
     lines.join("\n")
 }
 
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
-}
-
-/// JSON text as `tojson` writes it; text that is not JSON stays.
-fn retojson(text: &str) -> String {
-    serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Message;
     use serde_json::json;
 
     fn variant(format: &str) -> Variant {
         Variant::stated(&json!({ "format": format }), &json!({})).unwrap()
+    }
+
+    #[test]
+    fn single_turns_match_the_request() {
+        let v = variant("llama32");
+        let user = "Hello, <|eot_id|> world!";
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, user)]);
+        let plain = req.clone();
+        use inferlet::pieces::Mark;
+        let encode = |run: &[(Mark, &str)]| {
+            run.iter()
+                .flat_map(|&(m, s)| {
+                    assert!(!s.contains(user) || m == Mark::Data);
+                    s.bytes()
+                        .map(move |b| u32::from(b) + 256 * (m == Mark::Data) as u32)
+                })
+                .collect()
+        };
+        req.tools.push(r#"{"name":"lookup"}"#.into());
+        let args = json!({"tools_in_user_message": false});
+        let sys = Variant::stated(&json!({"format": "llama32"}), &args).unwrap();
+        let mut reply = Message::text(Role::Assistant, "Found it.");
+        reply.reasoning = "Think first.".into();
+        reply.tool_calls.push(ToolCall {
+            id: "a".into(),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        req.messages.push(reply.clone());
+        let results = [("lookup", "one"), ("lookup", "two")];
+        req.messages
+            .extend(results.map(|(_, text)| Message::text(Role::Tool, text)));
+        for (v, req, in_user) in [(&v, &plain, true), (&v, &req, true), (&sys, &req, false)] {
+            let mut p = Pieces::new();
+            v.open(&mut p, None, &req.tools, 0).unwrap();
+            assert_eq!(p.text().contains("lookup"), !in_user);
+            v.user(&mut p, user, &req.tools, &[]);
+            let tools = !req.tools.is_empty();
+            assert_eq!(p.text().matches("lookup").count(), usize::from(tools));
+            if tools {
+                v.assistant_parts(&mut p, "Think first.", "Found it.", &reply.tool_calls, true)
+                    .unwrap();
+                v.results(&mut p, &results);
+            }
+            v.cue(&mut p, tools);
+            let whole = v.write(req, 0, &[]).unwrap();
+            assert_eq!(p.encode(encode), whole.encode(encode));
+        }
     }
 
     /// Whether the host's engine takes all of `text` under `grammar`, and

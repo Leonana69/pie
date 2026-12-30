@@ -156,6 +156,7 @@ fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<O
 enum Place<'a> {
     File(PathBuf),
     Shifted(PathBuf),
+    Resplit(PathBuf, &'a str),
     VocabMerges {
         vocab: PathBuf,
         merges: PathBuf,
@@ -208,6 +209,10 @@ fn find<'a>(candidates: &'a [String], weights: &Path) -> Result<Option<Place<'a>
             Candidate::Shifted(relative) => {
                 let path = dir.join(relative);
                 path.is_file().then_some(Place::Shifted(path))
+            }
+            Candidate::Resplit { file, split } => {
+                let path = dir.join(file);
+                path.is_file().then_some(Place::Resplit(path, split))
             }
             Candidate::VocabMerges { vocab, merges } => {
                 let (vocab, merges) = (dir.join(vocab), dir.join(merges));
@@ -267,6 +272,12 @@ impl Place<'_> {
         match self {
             Place::File(path) => Tokenizer::from_spec_file(spec, path),
             Place::Shifted(path) => Tokenizer::from_spec_file(&spec.at_the_models_ids()?, path),
+            Place::Resplit(path, older) => {
+                let json =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                Tokenizer::from_spec(spec, Source::HfJsonResplit { json: &json, older })
+                    .with_context(|| format!("reading {}", path.display()))
+            }
             Place::VocabMerges { vocab, merges } => Tokenizer::from_spec_pair(spec, vocab, merges),
             Place::CharMap { file, key } => Tokenizer::from_spec_char_map(spec, file, key),
             Place::GgufJson { gguf, key, json } => {
@@ -291,7 +302,7 @@ impl Place<'_> {
     /// What tells `tokenizer`, read from here, from another: the bytes of a
     /// `tokenizer.json`, else what an artifact would carry of it.
     fn identity(&self, tokenizer: &Tokenizer) -> Result<Vec<u8>> {
-        if let Place::File(path) = self
+        if let Place::File(path) | Place::Resplit(path, _) = self
             && path
                 .file_name()
                 .is_some_and(|name| name == "tokenizer.json")

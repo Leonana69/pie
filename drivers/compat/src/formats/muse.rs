@@ -17,7 +17,7 @@ use crate::{ChatRequest, Effort, Message, Part, ResponseFormat, Role};
 use inferlet::date::ymd;
 use inferlet::media::Filter;
 use inferlet::pieces::{Pieces, Span};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// The tokens that end a turn (the release's `generation_config.json`):
 /// `<|eom|>` ends a message and the turn goes on.
@@ -25,10 +25,10 @@ pub const STOPS: [&str; 2] = ["<|eot|>", "<|end_of_text|>"];
 
 pub const BOS: &str = "<|begin_of_text|>";
 
-const START: &str = "<|start|>";
-const MESSAGE: &str = "<|message|>";
+pub const START: &str = "<|start|>";
+pub const MESSAGE: &str = "<|message|>";
 const EOT: &str = "<|eot|>";
-const EOM: &str = "<|eom|>";
+pub const EOM: &str = "<|eom|>";
 
 /// How a call is spelled in a message to its tool.
 pub const SHAPE: Shape = Shape {
@@ -146,7 +146,7 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
     p.control(BOS);
 
     let (instructions, first) = match req.messages.first() {
-        Some(m) if m.role == Role::System => (instructions(&m.content), 1),
+        Some(m) if m.role == Role::System => (instructions(&esc(&m.content)), 1),
         _ => (String::new(), 0),
     };
     let (year, month, day) = ymd(time);
@@ -205,11 +205,8 @@ pub fn write(req: &ChatRequest, time: u64, spans: &[Vec<Span>]) -> Result<Pieces
     Ok(p)
 }
 
-/// A leading system message's text as the template states it: escaped, its
-/// reasoning effort spelled as the strength the model knows.
 fn instructions(text: &str) -> String {
-    esc(text)
-        .replace("Reasoning effort", "Reasoning strength")
+    text.replace("Reasoning effort", "Reasoning strength")
         .replace("Reasoning Effort", "Reasoning Strength")
         .replace("reasoning effort", "reasoning strength")
         .replace("REASONING EFFORT", "REASONING STRENGTH")
@@ -474,31 +471,9 @@ fn recipients(tools: &[String]) -> String {
     out
 }
 
-/// The calls a message to a tool makes, each argument JSON where it reads
-/// as JSON, else its text.
+/// The calls a message to a tool makes, each argument's text.
 pub fn calls(text: &str) -> Option<Vec<(String, String)>> {
-    let calls = crate::tools::xml::read(text, &SHAPE)?;
-    Some(
-        calls
-            .into_iter()
-            .map(|(name, arguments)| {
-                let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&arguments) else {
-                    return (name, arguments);
-                };
-                let arguments: Map<String, Value> = arguments
-                    .into_iter()
-                    .map(|(key, value)| match value {
-                        Value::String(text) => (
-                            key,
-                            serde_json::from_str(&text).unwrap_or(Value::String(text)),
-                        ),
-                        other => (key, other),
-                    })
-                    .collect();
-                (name, Value::Object(arguments).to_string())
-            })
-            .collect(),
-    )
+    crate::tools::xml::read(text, &SHAPE)
 }
 
 #[cfg(test)]
