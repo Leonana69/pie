@@ -120,7 +120,9 @@ pub async fn open(
         let blocks = (stated.reads.get(reads))
             .ok_or_else(|| refused(format!("this model reads no picture's `{reads}`")))?;
         asked.push((blocks.as_slice(), look.strength));
-        let bytes = reference::fetched(&look.picture, LOOK, body).await?.bytes();
+        let bytes = (reference::fetched(&look.picture, body).await)
+            .map_err(refused)?
+            .bytes();
         frames.push(sized.frames(&bytes).map_err(refused)?);
     }
     let strengths = strengths(&asked, stated.rows);

@@ -23,7 +23,7 @@ use inferlet::latent::prelude::*;
 use inferlet::media::{Filter, Frames};
 use serde_json::Value;
 
-use crate::{Failed, on, start};
+use crate::{Failed, init, on};
 
 /// The reading that makes a picture's hint, and the key a request asks by.
 const CONTROL: &str = "control";
@@ -158,7 +158,7 @@ pub async fn open(
         asked.push(Asked {
             name: control.name.clone(),
             kind,
-            picture: start::decoded(&control.picture, CONTROL, body).await?,
+            picture: init::decoded(&control.picture, CONTROL, body).await?,
             strength: control.strength,
             over: (control.start, control.end),
         });
@@ -204,7 +204,7 @@ impl Opened {
         } = self.stated;
         let mut controls = Vec::new();
         for (at, asked) in self.asked.into_iter().enumerate() {
-            let picture = start::covering(asked.picture, size, Filter::Lanczos)?;
+            let picture = init::covering(asked.picture, size, Filter::Lanczos)?;
             let cells = [size.1 / compression, size.0 / compression, channels];
             let hint = hint(pipe, at, &picture, cells)?;
             let (hint, given) = match (asked.kind, given) {

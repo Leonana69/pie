@@ -25,6 +25,10 @@ pub struct Sampling {
     pub guidance: Option<f32>,
     /// `size`, `{"width", "height"}` in pixels: read by pictures and clips.
     pub size: Option<(u32, u32)>,
+    /// `frames`: a clip's, where a request names none.
+    pub frames: Option<u32>,
+    /// `least_frames`: the fewest such a clip is cut to.
+    pub least_frames: Option<u32>,
 }
 
 impl Sampling {
@@ -36,6 +40,7 @@ impl Sampling {
     /// [`guidance_by_expert`] refuses it.
     pub fn of(meta: &Value) -> Result<Sampling, String> {
         let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key));
+        let count = |key: &str| (at(key)?.as_u64()).and_then(|v| u32::try_from(v).ok());
         let size = match at("size") {
             None => None,
             Some(size) => {
@@ -54,14 +59,14 @@ impl Sampling {
             }
         };
         Ok(Sampling {
-            steps: at("steps")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok()),
+            steps: count("steps"),
             guidance: guidance_by_expert(meta)?
                 .first()
                 .copied()
                 .or_else(|| at("guidance").and_then(single)),
             size,
+            frames: count("frames"),
+            least_frames: count("least_frames"),
         })
     }
 

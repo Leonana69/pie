@@ -1616,7 +1616,7 @@ fn refusals(
                     )
                 })?;
             let trace = stored.try_trace(platform).map_err(|why| why.0)?;
-            crate::check::lacks_a_kernel(platform, trace).map_or(Ok(()), Err)
+            crate::check::lacks_a_kernel(&stored, platform, trace).map_or(Ok(()), Err)
         });
         if let Err(why) = lands {
             refused.push((platform, why));

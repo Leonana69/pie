@@ -11,8 +11,10 @@
 //! drawn, given the noise of a later step and denoised from there, the
 //! `strength` (0 to 1, 0.6 by default) saying how much of the way is run. A
 //! `mask` beside it, a PNG of its size, is white where it is painted again
-//! and black where it is kept ([`crate::start`]); a `mask` of an edit's
-//! references is refused, as they are not painted on. `extend`, `{"left": ...,
+//! and black where it is kept ([`crate::start`]); without it, `strength`
+//! and `mask` are the edit's own: the drawing starts from its picture, noised
+//! that far, and a `mask`, a picture like it, keeps to its transparent pixels
+//! what is drawn anew. `extend`, `{"left": ...,
 //! "top": ..., "right": ..., "bottom": ...}` in its pixels, draws on past its
 //! edges ([`crate::start::Margins`]), at a `strength` of 1 by default. Beyond the API's own
 //! fields a request may name the sampler's `seed` (0 by default; picture `i` is seeded
@@ -37,7 +39,7 @@
 //! `stream` answers in events, each picture shown as it is drawn as
 //! `partial_images` or `partial_every` says ([`crate::partial`]).
 //! What asks for a picture this route does not draw is refused by name
-//! (`background: transparent`, an `output_compression` below 100,
+//! (an `output_compression` below 100,
 //! `input_fidelity: high`, and another API's `num_inference_steps` or
 //! `guidance_scale`); any other key it does not read passes, named in a log.
 
@@ -105,6 +107,16 @@ pub struct Control {
 /// The most a control's strength is.
 pub const MOST_CONTROL: f32 = 2.0;
 
+/// What a request asks behind its picture (`background`): whatever the model
+/// draws, no transparency, or transparency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    #[default]
+    Auto,
+    Opaque,
+    Transparent,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
@@ -129,6 +141,7 @@ pub struct ImageRequest {
     pub trace: bool,
     /// Whether the request names its `size` (`auto` names none).
     pub sized: bool,
+    pub background: Background,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
     /// Whether those are read smaller where they do not all fit beside the
@@ -136,10 +149,12 @@ pub struct ImageRequest {
     pub images_fit: bool,
     /// The picture it starts from, where it names one.
     pub init: Option<Reference>,
-    /// How much of the way from noise its start is denoised over, in
-    /// (0, 1]; [`crate::start::DEFAULT_STRENGTH`] where it names none.
-    pub strength: f32,
-    /// Where its start is painted again; all of it where it names none.
+    /// How far the picture it starts from is noised before the drawing goes on
+    /// from it, in (0, 1]: `init`'s ([`Self::init_strength`]), or else an
+    /// edit's, which so named is where the drawing starts, no reference.
+    pub strength: Option<f64>,
+    /// Where its start is drawn anew, all of it where it names none: what is
+    /// white of `init`'s, what is transparent of an edit's.
     pub mask: Option<Reference>,
     /// How far past its edges the start is drawn on.
     pub extend: Option<Margins>,
@@ -232,6 +247,55 @@ fn uint(body: &Map<String, Value>, key: &str) -> Result<Option<u32>, ApiError> {
     }
 }
 
+/// The clip or the sound `clip` names under `key` (`{"video_url": ...}`,
+/// `{"audio_url": ...}`), as [`named_picture`].
+pub fn named_clip(clip: &Value, key: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = (clip.get(key).and_then(Value::as_str)).ok_or_else(|| {
+        invalid(
+            format!("`{param}` is `{{\"{key}\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
+}
+
+/// How much of what a request starts from is drawn anew (`strength`), a
+/// fraction above 0.
+pub fn strength(body: &Map<String, Value>) -> Result<Option<f64>, ApiError> {
+    match body.get("strength") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => (v.as_f64().filter(|s| *s > 0.0 && *s <= 1.0))
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(
+                    "`strength` is a number above 0 and at most 1: how much is drawn anew",
+                    "strength",
+                )
+            }),
+    }
+}
+
+/// The picture `image` names (`{"image_url": ...}`), `what` the request
+/// calls it, a 400 naming `param` where it names none.
+pub fn named_picture(image: &Value, what: &str, param: &str) -> Result<Reference, ApiError> {
+    let url = match image.get("image_url") {
+        Some(Value::String(url)) => Some(url.as_str()),
+        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+        _ => None,
+    };
+    let url = url.ok_or_else(|| {
+        invalid(
+            format!("{what} is `{{\"image_url\": ...}}`, a `data:` or http(s) URL"),
+            param,
+        )
+    })?;
+    crate::image::url(url)
+        .map(Reference::Picture)
+        .map_err(|why| invalid(why, param))
+}
+
 /// `WIDTHxHEIGHT`, or `auto`.
 fn size(text: &str) -> Option<(u32, u32)> {
     if text == "auto" {
@@ -247,8 +311,8 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
 }
 
 /// [`parse`], but for what its pictures ask of one another: a form's are not
-/// among its fields. Whether it names a `strength` beside it.
-fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
+/// among its fields.
+fn fields(body: &Value) -> Result<ImageRequest, ApiError> {
     let Some(body) = body.as_object() else {
         return Err(ApiError::openai("the body must be a JSON object", None));
     };
@@ -301,20 +365,18 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
             ));
         }
     }
-    only(
-        body,
-        "background",
-        &json!("auto"),
-        "a picture here is opaque",
-    )
-    .or_else(|_| {
-        only(
-            body,
-            "background",
-            &json!("opaque"),
-            "a picture here is opaque",
-        )
-    })?;
+    let background = match body.get("background") {
+        None | Some(Value::Null) => Background::Auto,
+        Some(Value::String(said)) if said == "auto" => Background::Auto,
+        Some(Value::String(said)) if said == "opaque" => Background::Opaque,
+        Some(Value::String(said)) if said == "transparent" => Background::Transparent,
+        Some(_) => {
+            return Err(invalid(
+                "`background` is `auto`, `opaque` or `transparent`",
+                "background",
+            ));
+        }
+    };
     let stream = partial::asked(body)?;
     only(
         body,
@@ -332,27 +394,17 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         .filter(|key| !KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    let strength = match body.get("strength") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            (v.as_f64().map(|v| v as f32))
-                .filter(|v| *v > 0.0 && *v <= 1.0)
-                .ok_or_else(|| {
-                    invalid("`strength` must be a number past 0, 1 at most", "strength")
-                })?,
-        ),
-    };
     let references = match body.get("images") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(images)) => images
             .iter()
-            .map(|image| pictured(image, "each of `images`", "images"))
+            .map(|image| named_picture(image, "each of `images`", "images"))
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(invalid("`images` must be an array", "images")),
     };
     let one = |key: &str| match body.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(image) => pictured(image, &format!("`{key}`"), key).map(Some),
+        Some(image) => named_picture(image, &format!("`{key}`"), key).map(Some),
     };
     let (init, mask) = (one("init_image")?, one("mask")?);
     match body.get("response_format").and_then(Value::as_str) {
@@ -413,7 +465,7 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         Some(Value::String(name)) => Some(name.clone()),
         Some(_) => return Err(invalid("`sampler` must be a string", "sampler")),
     };
-    let req = ImageRequest {
+    Ok(ImageRequest {
         prompt,
         negative_prompt,
         vae,
@@ -428,68 +480,49 @@ fn fields(body: &Value) -> Result<(ImageRequest, bool), ApiError> {
         clip_skip: uint(body, "clip_skip")?,
         trace,
         sized,
+        background,
         references,
         images_fit,
         init,
-        strength: strength.unwrap_or(if extend.is_some() {
-            crate::start::EXTEND_STRENGTH
-        } else {
-            crate::start::DEFAULT_STRENGTH
-        }),
+        strength: strength(body)?,
         mask,
         extend,
         looks: looks(body)?,
         controls: controls(body)?,
         stream,
         unread,
-    };
-    Ok((req, strength.is_some()))
+    })
 }
 
-/// What a request paints on is the picture it starts from: a `mask`, or a
-/// `strength` (`named`), without one is refused.
-fn started((req, named): (ImageRequest, bool)) -> Result<ImageRequest, ApiError> {
-    if req.init.is_none() {
-        if req.mask.is_some() {
-            return Err(invalid(
-                "a `mask` says where `init_image` is painted again, and this request names none \
-                 (its `images` are references the prompt edits)",
-                "mask",
-            ));
-        }
-        if req.extend.is_some() {
-            return Err(invalid(
-                "`extend` draws on past the edges of `init_image`, and this request names none",
-                "extend",
-            ));
-        }
-        if named {
-            return Err(invalid(
-                "a `strength` says how far `init_image` is changed, and this request names none",
-                "strength",
-            ));
-        }
+/// What a request draws on past the edges of is the picture it starts from:
+/// an `extend` without one is refused. (Whether a `mask` or a `strength`
+/// without one is an edit's is the model's to say.)
+fn started(req: ImageRequest) -> Result<ImageRequest, ApiError> {
+    if req.init.is_none() && req.extend.is_some() {
+        return Err(invalid(
+            "`extend` draws on past the edges of `init_image`, and this request names none",
+            "extend",
+        ));
     }
     Ok(req)
 }
 
-/// The picture `image`, `{"image_url": ...}`, names; `what` it is, and the
-/// `param` a refusal names.
-fn pictured(image: &Value, what: &str, param: &str) -> Result<Reference, ApiError> {
-    let url = match image.get("image_url") {
-        Some(Value::String(url)) => Some(url.as_str()),
-        Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
-        _ => None,
-    };
-    let url = url.ok_or_else(|| {
-        invalid(
-            format!("{what} is `{{\"image_url\": ...}}`, a `data:` or http(s) URL"),
-            param,
-        )
-    })?;
-    crate::image::url(url)
-        .map(Reference::Picture)
-        .map_err(|why| invalid(why, param))
+impl ImageRequest {
+    /// How much of the way from noise its `init` is denoised over, in (0, 1]:
+    /// [`crate::start::DEFAULT_STRENGTH`] where it names none, or one drawn
+    /// on past its edges [`crate::start::EXTEND_STRENGTH`].
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a strength is read at the f32 the steps are counted in"
+    )]
+    pub fn init_strength(&self) -> f32 {
+        let own = match self.extend {
+            Some(_) => crate::start::EXTEND_STRENGTH,
+            None => crate::start::DEFAULT_STRENGTH,
+        };
+        self.strength.map_or(own, |v| v as f32)
+    }
 }
 
 /// The pictures a request names to be drawn in the look of, in order.
@@ -533,7 +566,7 @@ fn looks(body: &Map<String, Value>) -> Result<Vec<Look>, ApiError> {
                 Some(_) => return Err(wrong("must give each `reads` as `all` or `style`")),
             };
             Ok(Look {
-                picture: pictured(look, "each of `look`", "look")?,
+                picture: named_picture(look, "each of `look`", "look")?,
                 strength,
                 reads,
             })
@@ -595,7 +628,7 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
             Ok(Control {
                 name: name.to_string(),
                 kind,
-                picture: pictured(control, "each of `control`", "control")?,
+                picture: named_picture(control, "each of `control`", "control")?,
                 strength,
                 start,
                 end,
@@ -701,7 +734,8 @@ const NUMBERS: [&str; 11] = [
 
 /// An edit sent as `multipart/form-data` of `content_type`: its text fields
 /// read as [`parse`] reads a JSON body's (a number as a number, `trace` as a
-/// boolean), its files `image[]` (or `image`) its references, in order.
+/// boolean), its files `image[]` (or `image`) its references, in order, and
+/// `mask` its mask.
 pub fn parse_form<S: Source + ?Sized>(
     content_type: &str,
     body: &S,
@@ -745,9 +779,9 @@ pub fn parse_form<S: Source + ?Sized>(
             }
         }
     }
-    let (mut req, strength) = self::fields(&Value::Object(fields))?;
+    let mut req = self::fields(&Value::Object(fields))?;
     (req.references, req.init, req.mask) = (references, init, mask);
-    started((req, strength))
+    started(req)
 }
 
 /// A 400 for a request that names no `steps`, of a model that states no count
@@ -828,6 +862,22 @@ pub fn clips_fit(clips: u32, most: u32) -> Result<(), ApiError> {
                  pass: a larger memory budget serves it, as do fewer references where it has any"
             ),
             None,
+        ));
+    }
+    Ok(())
+}
+
+/// A 400 for a pass one group of which reads more voxel rows (its picture's
+/// latents and its references') than one fire of this deployment carries
+/// (`most`, `model.max-pass-voxels()`; 0: unbounded), naming both.
+pub fn pass_voxels_fit(voxels: u32, most: u32) -> Result<(), ApiError> {
+    if most > 0 && voxels > most {
+        return Err(invalid(
+            format!(
+                "this `size` denoises {voxels} latents in one pass; this deployment carries at \
+                 most {most}"
+            ),
+            "size",
         ));
     }
     Ok(())
@@ -1057,6 +1107,7 @@ mod tests {
             param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
             "mask"
         );
+        assert_eq!(param(json!({"prompt": "x", "strength": 1.5})), "strength");
         assert_eq!(
             param(json!({"prompt": "x", "negative_prompt": 1})),
             "negative_prompt"
@@ -1076,7 +1127,7 @@ mod tests {
             ..Margins::default()
         };
         assert_eq!((req.extend, req.prompt.as_str()), (Some(margins), ""));
-        assert_eq!(req.strength, crate::start::EXTEND_STRENGTH);
+        assert_eq!(req.init_strength(), crate::start::EXTEND_STRENGTH);
         assert!(req.unread.is_empty());
         for wrong in [
             json!({}),
@@ -1098,27 +1149,26 @@ mod tests {
     }
 
     #[test]
-    fn a_start_is_read_with_its_strength_and_mask_and_neither_without_it() {
+    fn a_start_is_read_with_its_strength_and_mask_which_are_an_edit_s_without_it() {
         let png = json!({"image_url": "data:image/png;base64,AAEC"});
         let picture = Some(Reference::Picture(Picture::Bytes(vec![0, 1, 2])));
         let req = parse(&json!({"prompt": "x", "init_image": png})).unwrap();
         assert!(req.unread.is_empty() && req.references.is_empty());
+        assert_eq!(req.init_strength(), crate::start::DEFAULT_STRENGTH);
         assert_eq!((req.init, req.mask), (picture.clone(), None));
-        assert_eq!(req.strength, crate::start::DEFAULT_STRENGTH);
         let req = parse(&json!({"prompt": "x", "init_image": png, "mask": png, "strength": 1}));
         let req = req.unwrap();
-        assert_eq!((req.init, req.mask), (picture.clone(), picture));
-        assert_eq!(req.strength, 1.0);
+        assert_eq!(req.init_strength(), 1.0);
+        assert_eq!((req.init, req.mask), (picture.clone(), picture.clone()));
         let refused = |body: Value| parse(&body).unwrap_err().body["error"]["param"].clone();
         for strength in [json!(0), json!(1.5), json!(-0.1), json!("half")] {
             let body = json!({"prompt": "x", "init_image": png, "strength": strength});
             assert_eq!(refused(body), "strength");
         }
-        assert_eq!(refused(json!({"prompt": "x", "strength": 0.5})), "strength");
-        assert_eq!(
-            refused(json!({"prompt": "x", "images": [png], "mask": png})),
-            "mask"
-        );
+        let edit = parse(&json!({"prompt": "x", "images": [png], "mask": png, "strength": 0.5}));
+        let edit = edit.unwrap();
+        assert_eq!((edit.init, edit.mask), (None, picture));
+        assert_eq!((edit.references.len(), edit.strength), (1, Some(0.5)));
         assert_eq!(
             refused(json!({"prompt": "x", "init_image": "a.png"})),
             "init_image"
@@ -1140,13 +1190,14 @@ mod tests {
         };
         let req = form(&["init_image", "mask"]).unwrap();
         assert!(req.init.is_some() && req.mask.is_some() && req.references.is_empty());
-        assert_eq!(req.strength, 0.4);
+        assert_eq!(req.init_strength(), 0.4);
+        let req = form(&["image", "mask"]).unwrap();
+        assert!(req.init.is_none() && req.mask.is_some() && req.references.len() == 1);
         for (names, param) in [
-            (&["init_image", "init_image"][..], "init_image"),
-            (&["mask"], "mask"),
-            (&["image"], "strength"),
+            (["init_image", "init_image"], "init_image"),
+            (["mask", "mask"], "mask"),
         ] {
-            assert_eq!(form(names).unwrap_err().body["error"]["param"], param);
+            assert_eq!(form(&names).unwrap_err().body["error"]["param"], param);
         }
     }
 
@@ -1298,8 +1349,8 @@ mod tests {
             "guidance_scale"
         );
         for (key, served, not) in [
-            ("background", json!("opaque"), json!("transparent")),
-            ("background", json!("auto"), json!("transparent")),
+            ("background", json!("opaque"), json!("red")),
+            ("background", json!("transparent"), json!(true)),
             ("stream", json!(false), json!("yes")),
             ("partial_images", json!(0), json!(2)),
             ("output_compression", json!(100), json!(80)),
@@ -1444,7 +1495,7 @@ mod tests {
             "--b\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\n\r\nM\r\n",
             "--b--\r\n",
         );
-        let refused = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap_err();
-        assert_eq!(refused.body["error"]["param"], "mask");
+        let req = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap();
+        assert!(matches!(req.mask, Some(Reference::Part(part)) if part.len == 1));
     }
 }
