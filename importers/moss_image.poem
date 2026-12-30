@@ -8,7 +8,9 @@
 #   5b   OpenMOSS-Team/MOSS-Image-SFT, OpenMOSS-Team/MOSS-Image-Base
 # A DiT saved by ComfyUI is read in the release's place, under
 # `model.diffusion_model.`: its blocks' q, k and v are one tensor, and its
-# blocks' projections may be ComfyUI's rotated int8.
+# blocks' projections may be ComfyUI's rotated int8. Alone in its file, it is
+# read with a text encoder as transformers saves the whole model
+# (`te.model.language_model.`) and with the VAE in the release's names.
 
 load("../models/moss_image.poem", "config")
 load("./flux2.poem", "read_vae")
@@ -78,7 +80,8 @@ def checkpoints_of(c):
         p = COMFY if has(COMFY + "video_embedder.weight") else "dit."
         by = lambda legs, name, each: rows(b, staged, legs, name, each)
         read_dit(staged, m.dit, p, c, by, has(p + "layers.0.proj.qkv.weight"))
-        read_safetensors(b, m.te, "te.language_model.", None, False)
+        te = "te.model.language_model."
+        read_safetensors(b, m.te, te if has(te + "embed_tokens.weight") else "te.language_model.", None, False)
         read_vae(staged, m.vae)
 
     return [
@@ -93,7 +96,7 @@ def checkpoints_of(c):
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen35/tokenizer.json"])
     return checkpoints_of(config(**m.args))
 
 def upscalers(b, s, m):

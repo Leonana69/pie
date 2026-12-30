@@ -22,16 +22,11 @@ pub struct Family {
     sized: Option<(&'static str, &'static [i64])>,
     /// Whether an import reads one that was made smaller, by its codes (`int8`).
     codes: bool,
-    rest: Rest,
-}
-
-/// Where the rest of a model is.
-#[derive(Debug)]
-enum Rest {
-    /// In the folder of a full release, a pipeline of this class.
-    Release(&'static str),
-    /// In files of their own.
-    Files(&'static [Piece]),
+    /// The files the rest of it is in.
+    pieces: &'static [Piece],
+    /// The class of the pipeline a full release of it is, where the rest is read from the
+    /// folder of one too.
+    release: Option<&'static str>,
 }
 
 /// A file every tune of a family is read with.
@@ -81,7 +76,32 @@ static FAMILIES: [Family; 5] = [
         told_by: &["model.diffusion_model.layers.0.proj.ffn_up_gate.weight"],
         sized: None,
         codes: true,
-        rest: Rest::Release("MOSSImagePipeline"),
+        pieces: &[
+            Piece {
+                folder: "text_encoder",
+                name: "qwen3.5_9b_bf16.safetensors",
+                // Qwen 3.5 9B: 4B is narrower and 27B wider.
+                holds: &[
+                    ("model.language_model.embed_tokens.weight", &[248_320, 4096]),
+                    (
+                        "model.language_model.layers.31.self_attn.q_norm.weight",
+                        &[256],
+                    ),
+                ],
+                lacks: None,
+            },
+            // FLUX.2's with a narrower decoder.
+            Piece {
+                folder: "vae",
+                name: "flux2-vae_small.safetensors",
+                holds: &[
+                    ("bn.running_mean", &[128]),
+                    ("decoder.conv_in.weight", &[384, 32, 3, 3]),
+                ],
+                lacks: None,
+            },
+        ],
+        release: Some("MOSSImagePipeline"),
     },
     Family {
         entry: "anima.poem",
@@ -93,7 +113,7 @@ static FAMILIES: [Family; 5] = [
         ],
         sized: None,
         codes: false,
-        rest: Rest::Files(&[
+        pieces: &[
             Piece {
                 folder: "text_encoder",
                 name: "qwen_3_06b_base.safetensors",
@@ -105,7 +125,8 @@ static FAMILIES: [Family; 5] = [
                 lacks: Some("model.layers.28.self_attn.q_norm.weight"),
             },
             QWEN_IMAGE_VAE,
-        ]),
+        ],
+        release: None,
     },
     Family {
         entry: "krea2.poem",
@@ -116,7 +137,7 @@ static FAMILIES: [Family; 5] = [
         ],
         sized: None,
         codes: false,
-        rest: Rest::Files(&[
+        pieces: &[
             Piece {
                 folder: "text_encoder",
                 name: "qwen3vl_4b_bf16.safetensors",
@@ -132,7 +153,8 @@ static FAMILIES: [Family; 5] = [
                 lacks: None,
             },
             QWEN_IMAGE_VAE,
-        ]),
+        ],
+        release: None,
     },
     // [klein] 4B.
     Family {
@@ -140,7 +162,7 @@ static FAMILIES: [Family; 5] = [
         told_by: FLUX2,
         sized: Some(("klein_4b", &[6 * 3072, 3072])),
         codes: false,
-        rest: Rest::Files(&[
+        pieces: &[
             Piece {
                 folder: "text_encoder",
                 name: "qwen_3_4b.safetensors",
@@ -151,7 +173,8 @@ static FAMILIES: [Family; 5] = [
                 lacks: None,
             },
             FLUX2_VAE,
-        ]),
+        ],
+        release: None,
     },
     // [klein] 9B.
     Family {
@@ -159,7 +182,7 @@ static FAMILIES: [Family; 5] = [
         told_by: FLUX2,
         sized: Some(("klein_9b", &[6 * 4096, 4096])),
         codes: false,
-        rest: Rest::Files(&[
+        pieces: &[
             Piece {
                 folder: "text_encoder",
                 name: "qwen_3_8b.safetensors",
@@ -170,7 +193,8 @@ static FAMILIES: [Family; 5] = [
                 lacks: None,
             },
             FLUX2_VAE,
-        ]),
+        ],
+        release: None,
     },
 ];
 
@@ -214,19 +238,25 @@ impl Family {
         self.sized.map(|(size, _)| size)
     }
 
-    /// The files a tune of it is read with, where they are files of their own.
-    #[must_use]
-    pub fn pieces(&self) -> &'static [Piece] {
-        match self.rest {
-            Rest::Release(_) => &[],
-            Rest::Files(pieces) => pieces,
+    /// The first of `files` that is each of its pieces.
+    fn among(&self, files: &[PathBuf]) -> Vec<Option<PathBuf>> {
+        let mut found: Vec<Option<PathBuf>> = vec![None; self.pieces.len()];
+        for path in files {
+            if found.iter().all(Option::is_some) {
+                break;
+            }
+            let Some(held) = held(path) else { continue };
+            if let Some(at) = self.pieces.iter().position(|piece| piece.is(&held)) {
+                found[at].get_or_insert_with(|| path.clone());
+            }
         }
+        found
     }
 
-    /// Whether the rest is a full release's, rather than files of their own.
+    /// The files a tune of it is read with.
     #[must_use]
-    pub fn completed_by_a_release(&self) -> bool {
-        matches!(self.rest, Rest::Release(_))
+    pub fn pieces(&self) -> &'static [Piece] {
+        self.pieces
     }
 }
 
@@ -300,6 +330,23 @@ pub struct Lacking {
     pub pieces: Vec<(&'static Piece, Option<PathBuf>)>,
 }
 
+impl Lacking {
+    fn new(family: &'static Family, found: Vec<Option<PathBuf>>) -> Self {
+        let pieces: Vec<_> = family.pieces.iter().zip(found).collect();
+        let lacks: Vec<_> = (pieces.iter())
+            .filter(|(_, found)| found.is_none())
+            .map(|(piece, _)| format!("its {} (`{}`)", piece.folder, piece.name))
+            .collect();
+        let was = if lacks.len() == 1 { "was" } else { "were" };
+        let what = format!("{} {was}", lacks.join(" and "));
+        Self {
+            family,
+            what,
+            pieces,
+        }
+    }
+}
+
 impl std::fmt::Display for Lacking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -369,7 +416,9 @@ fn component(folder: &str, file: &Path, config: Option<PathBuf>) -> diffusers::C
 impl Pieces {
     /// All of the model whose denoiser alone is the file at `file`: the rest
     /// is any of `named`, or else near one of those, or else near one of
-    /// `places`, each in turn. `None` where the file is no such piece.
+    /// `places`, each in turn: files of their own that are `named`, or else the
+    /// folder of a full release, or else files. `None` where the file is no such
+    /// piece.
     pub fn find(
         file: &Path,
         named: &[PathBuf],
@@ -379,46 +428,26 @@ impl Pieces {
             return Ok(None);
         };
         let around = named.iter().chain(places).flat_map(|place| near(place));
-        let near = named.iter().cloned().chain(around);
-        let (mut components, release) = match family.rest {
-            Rest::Release(class) => {
-                let found = near
-                    .filter(|path| path.is_dir())
-                    .find_map(|folder| Some((completing(&folder, class)?, folder)));
-                let (rest, folder) = found.ok_or_else(|| Lacking {
-                    family,
-                    what: format!("the rest, in the folder of a full release (`{class}`), was"),
-                    pieces: Vec::new(),
-                })?;
-                (rest, Some(folder))
-            }
-            Rest::Files(pieces) => {
-                let mut found: Vec<Option<PathBuf>> = vec![None; pieces.len()];
-                for path in near {
-                    if found.iter().all(Option::is_some) {
-                        break;
-                    }
-                    let Some(held) = held(&path) else { continue };
-                    let is = pieces.iter().position(|piece| piece.is(&held));
-                    if let Some(at) = is {
-                        found[at].get_or_insert(path);
-                    }
+        let near: Vec<_> = named.iter().cloned().chain(around).collect();
+        let release = || {
+            let class = family.release?;
+            let folders = near.iter().filter(|path| path.is_dir());
+            let mut whole = folders.filter_map(|at| Some((completing(at, class)?, at.clone())));
+            whole.next()
+        };
+        let all = |found: &[Option<PathBuf>]| found.iter().all(Option::is_some);
+        let mut found = family.among(named);
+        let whole = (!all(&found)).then(release).flatten();
+        let (mut components, release) = match whole {
+            Some((rest, folder)) => (rest, Some(folder)),
+            None => {
+                if !all(&found) {
+                    found = family.among(&near);
                 }
-                let lacks: Vec<_> = (pieces.iter().zip(&found))
-                    .filter(|(_, found)| found.is_none())
-                    .map(|(piece, _)| format!("its {} (`{}`)", piece.folder, piece.name))
-                    .collect();
-                if !lacks.is_empty() {
-                    let was = if lacks.len() == 1 { "was" } else { "were" };
-                    let what = format!("{} {was}", lacks.join(" and "));
-                    let pieces = pieces.iter().zip(found).collect();
-                    return Err(Lacking {
-                        family,
-                        what,
-                        pieces,
-                    });
+                if !all(&found) {
+                    return Err(Lacking::new(family, found));
                 }
-                let rest = pieces.iter().zip(found.into_iter().flatten());
+                let rest = family.pieces.iter().zip(found.into_iter().flatten());
                 let rest = rest.map(|(piece, path)| component(piece.folder, &path, None));
                 (rest.collect(), None)
             }
@@ -459,6 +488,9 @@ impl Pieces {
     /// is a release's.
     #[must_use]
     pub fn pieces(&self) -> Vec<(&'static Piece, &Path)> {
+        if self.release.is_some() {
+            return Vec::new();
+        }
         let files = self.components[1..]
             .iter()
             .flat_map(|component| &component.weights);

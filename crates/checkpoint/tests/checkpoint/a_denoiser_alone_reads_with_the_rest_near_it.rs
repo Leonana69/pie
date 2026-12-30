@@ -50,9 +50,10 @@ fn a_moss_image_denoiser_reads_with_the_release_beside_it() {
     let dir = tempfile::tempdir().unwrap();
     let at = |path: &str| dir.path().join(path);
     let tune = file(at("tune.safetensors"), &[(MOSS, &[8, 4])]);
-    assert!(Family::of(&tune).unwrap().completed_by_a_release());
     let lacking = find(&tune).unwrap_err();
-    assert!(lacking.contains("MOSSImagePipeline"), "{lacking}");
+    for name in ["qwen3.5_9b", "flux2-vae_small", "were not found"] {
+        assert!(lacking.contains(name), "{lacking}");
+    }
 
     let write = |path: &str, text: &str| {
         std::fs::create_dir_all(at(path).parent().unwrap()).unwrap();
@@ -93,6 +94,7 @@ fn a_moss_image_denoiser_reads_with_the_release_beside_it() {
     let found = find(&tune).unwrap().unwrap();
     assert_eq!(found.release(), Some(at("c").as_path()));
     assert_eq!(found.rest(), [at("c")]);
+    assert!(found.pieces().is_empty());
     let size = |path: &str| std::fs::metadata(at(path)).unwrap().len();
     let read = [
         "tune.safetensors",
@@ -119,6 +121,58 @@ fn a_moss_image_denoiser_reads_with_the_release_beside_it() {
     assert!(find(&far).is_err());
     let found = Pieces::find(&far, &[at("c")], &[]).unwrap().unwrap();
     assert_eq!(found.release(), Some(at("c").as_path()));
+}
+
+#[test]
+fn a_moss_image_denoiser_reads_with_a_text_encoder_and_vae_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let tune = file(at("draws/tune.safetensors"), &[(MOSS, &[8, 4])]);
+    let decodes = |name: &str, width: u64| {
+        let first: (&str, &[u64]) = ("decoder.conv_in.weight", &[width, 32, 3, 3]);
+        file(at(name), &[("bn.running_mean", &[128]), first])
+    };
+    // FLUX.2's own VAE is another.
+    decodes("vae/a.safetensors", 512);
+    let vae = decodes("vae/b.safetensors", 384);
+    let lacking = find(&tune).unwrap_err();
+    assert!(
+        lacking.contains("qwen3.5_9b") && !lacking.contains("vae"),
+        "{lacking}"
+    );
+    let table = "model.language_model.embed_tokens.weight";
+    let layer = "model.language_model.layers.31.self_attn.q_norm.weight";
+    let encoder: [(&str, &[u64]); 2] = [(table, &[248_320, 4096]), (layer, &[256])];
+    let reads = file(at("text_encoders/any.safetensors"), &encoder);
+    let found = find(&tune).unwrap().unwrap();
+    assert_eq!(found.rest(), [reads.clone(), vae.clone()]);
+    assert_eq!(found.release(), None);
+    let files: Vec<_> = found.pieces().iter().map(|(_, file)| *file).collect();
+    assert_eq!(files, [&reads, &vae]);
+
+    // A full release near it goes first, but not before files that are named.
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(at(path).parent().unwrap()).unwrap();
+        std::fs::write(at(path), text).unwrap();
+    };
+    let index = serde_json::json!({
+        "_class_name": "MOSSImagePipeline",
+        "text_encoder": ["transformers", "Qwen3_5Model"],
+        "tokenizer": ["transformers", "Qwen2Tokenizer"],
+        "vae": ["diffusers", "AutoencoderKLFlux2"],
+    });
+    write("draws/full/model_index.json", &index.to_string());
+    write("draws/full/tokenizer/tokenizer.json", "{}");
+    let weights = "draws/full/vae/diffusion_pytorch_model.safetensors";
+    file(at(weights), &[("decodes", &[5])]);
+    let weights = "draws/full/text_encoder/model.safetensors";
+    file(at(weights), &[("reads", &[3])]);
+    let found = find(&tune).unwrap().unwrap();
+    assert_eq!(found.release(), Some(at("draws/full").as_path()));
+    let near = [tune.clone()];
+    let named = [reads, vae];
+    let found = Pieces::find(&tune, &named, &near).unwrap().unwrap();
+    assert_eq!(found.rest(), named);
 }
 
 #[test]

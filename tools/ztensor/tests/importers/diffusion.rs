@@ -1687,7 +1687,11 @@ fn moss_image_loras_name_its_layers() {
 /// than its encoder.
 #[test]
 fn moss_image() {
-    reads_whole("moss_image.poem", &MOSS_IMAGE, &moss_image_release(false));
+    reads_whole(
+        "moss_image.poem",
+        &MOSS_IMAGE,
+        &moss_image_release(false, false),
+    );
 }
 
 /// Its denoiser as ComfyUI saves it, in the pipeline's place: q, k and v one tensor, and the
@@ -1695,7 +1699,16 @@ fn moss_image() {
 #[test]
 fn moss_image_saved_by_comfyui() {
     let note = |name: &str| name.ends_with(".comfy_quant") || name.ends_with("attention.config");
-    let release = moss_image_release(true);
+    let release = moss_image_release(true, false);
+    reads_whole_but("moss_image.poem", &MOSS_IMAGE, &release, note);
+}
+
+/// A tune ComfyUI saves, alone in its file, with the text encoder of a whole Qwen 3.5 in a file
+/// of its own.
+#[test]
+fn moss_image_in_files_of_their_own() {
+    let note = |name: &str| name.ends_with(".comfy_quant") || name.ends_with("attention.config");
+    let release = moss_image_release(true, true);
     reads_whole_but("moss_image.poem", &MOSS_IMAGE, &release, note);
 }
 
@@ -1717,7 +1730,7 @@ fn comfyui_s_rotated_int8_lands_turned_back() {
     }
     let stem = "dit.model.diffusion_model.layers.0.proj.qkv.weight";
     let scales: Vec<u8> = (0..rows).flat_map(|row| scale(row).to_le_bytes()).collect();
-    let release = moss_image_release(true)
+    let release = moss_image_release(true, false)
         .holding(stem, &codes)
         .holding(&format!("{stem}_scale"), &scales);
     let legs = ["dit.blocks.0.q", "dit.blocks.0.k", "dit.blocks.0.v"];
@@ -1752,8 +1765,8 @@ const MOSS_IMAGE: [&str; 8] = [
 ];
 
 /// A release of [`MOSS_IMAGE`], its denoiser as its pipeline stores it or, `comfy`, as ComfyUI
-/// saves it.
-fn moss_image_release(comfy: bool) -> Release {
+/// saves it, its text encoder the pipeline's or, `alone`, that of a whole model.
+fn moss_image_release(comfy: bool, alone: bool) -> Release {
     let (dim, inter, head, te) = (256, 512, 128, 256);
     let mut t = crate::common::Tensors::new(if comfy {
         "dit.model.diffusion_model."
@@ -1810,7 +1823,11 @@ fn moss_image_release(comfy: bool) -> Release {
     t.biased("video_head_modulation", 2 * dim, dim);
     t.linear("final_linear_video", 128, dim);
 
-    t.under("te.language_model.");
+    t.under(if alone {
+        "te.model.language_model."
+    } else {
+        "te.language_model."
+    });
     t.linear("embed_tokens", 248_320, te);
     t.put("norm.weight", &[te]);
     for l in 0..4 {
@@ -1836,7 +1853,8 @@ fn moss_image_release(comfy: bool) -> Release {
             t.conv1d(format!("{g}conv1d"), 8192, 1, 4, false);
             t.put(format!("{g}dt_bias"), &[32]);
             t.put_as(format!("{g}A_log"), &[32], Dtype::F32);
-            t.put(format!("{g}norm.weight"), &[128]);
+            let kept = if alone { Dtype::F32 } else { Dtype::BF16 };
+            t.put_as(format!("{g}norm.weight"), &[128], kept);
             t.linear(format!("{g}out_proj"), te, 4096);
         }
     }
