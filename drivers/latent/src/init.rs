@@ -3,8 +3,9 @@
 //!
 //! The picture is laid onto the size drawn (scaled to cover it, its middle
 //! kept) and encoded by the VAE that decodes the result. Its latent `x0` is
-//! then given the noise of a later step of the schedule, the flow's
-//! `(1 - s) · x0 + s · eps` at that step's sigma `s`, and only the steps from
+//! then given the noise of a later point of the schedule, the flow's
+//! `(1 - s) · x0 + s · eps` at the sigma `s` its `strength` falls on, between
+//! two steps or at one ([`SamplingSchedule::begun`]), and only the steps from
 //! there on are run ([`compat::start::steps_run`]). An epsilon model's start
 //! at unit variance ([`inferlet::meta::Start`]) is not read here: that is the
 //! scale of a sample that is noise alone.

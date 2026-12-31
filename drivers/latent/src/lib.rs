@@ -1665,8 +1665,9 @@ async fn generate(
     with_loras(&loras, &fills.unwrap_or_default())?;
     let mut sched = schedule_of(asked_sampler, steps, n).await?;
     if start.is_some() {
-        let run = compat::start::steps_run(sched.steps(), req.init_strength());
-        sched = sched.skip((sched.steps() - run) as usize);
+        let strength = req.init_strength();
+        let run = compat::start::steps_run(sched.steps(), strength);
+        sched = sched.begun(run, strength, TrainedSigmas::of(&meta)?.as_ref());
     }
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());
