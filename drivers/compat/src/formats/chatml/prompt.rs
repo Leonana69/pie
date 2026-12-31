@@ -143,8 +143,7 @@ fn write<P>(
             match m.role {
                 Role::System if !t.variant.later_systems => {}
                 Role::System => t.system(&mut p, &m.content),
-                Role::User => {
-                    p.control("<|im_start|>user\n");
+                Role::User => t.user(&mut p, |p| {
                     for run in runs(m, t.variant.trims) {
                         match run {
                             Run::Text(said) => {
@@ -165,8 +164,8 @@ fn write<P>(
                             }
                         }
                     }
-                    p.control("<|im_end|>\n").close();
-                }
+                    Ok(())
+                })?,
                 Role::Assistant => {
                     let current = last_query.is_some_and(|q| at > q);
                     let last = at + 1 == messages.len();
@@ -208,6 +207,24 @@ fn write<P>(
         thinking,
         prefix,
     })
+}
+
+impl Template {
+    /// A user turn around its body.
+    pub fn user(
+        &self,
+        p: &mut Pieces,
+        body: impl FnOnce(&mut Pieces) -> Result<(), String>,
+    ) -> Result<(), String> {
+        super::turn(p, "user", body)
+    }
+
+    /// A plain user turn, with the variant's outer spaces removed where required.
+    pub fn text_user(&self, p: &mut Pieces, text: &str) {
+        super::turn(p, "user", |p| {
+            p.data(self.outer(text));
+        });
+    }
 }
 
 /// What a user turn holds, in order: a picture's or a clip's bytes, the
