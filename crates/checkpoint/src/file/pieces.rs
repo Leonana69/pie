@@ -20,8 +20,8 @@ pub struct Family {
     /// Which size of the entry it is (`klein_9b`), and the shape of that weight in it, where
     /// the sizes of a model differ in what they are read with.
     sized: Option<(&'static str, &'static [i64])>,
-    /// Whether an import reads one that was made smaller, by its codes (`int8`).
-    codes: bool,
+    /// The formats an import reads one in that was made smaller, as the tools call them (`int8`).
+    codes: &'static [&'static str],
     /// The files the rest of it is in.
     pieces: &'static [Piece],
     /// The class of the pipeline a full release of it is, where the rest is read from the
@@ -84,12 +84,12 @@ const FLUX2: &[&str] = &[
     "double_stream_modulation_img.linear.weight",
 ];
 
-static FAMILIES: [Family; 5] = [
+static FAMILIES: [Family; 6] = [
     Family {
         entry: "moss_image.poem",
         told_by: &["model.diffusion_model.layers.0.proj.ffn_up_gate.weight"],
         sized: None,
-        codes: true,
+        codes: &["int8"],
         pieces: &[
             Piece {
                 folder: "text_encoder",
@@ -128,7 +128,7 @@ static FAMILIES: [Family; 5] = [
             "llm_adapter.blocks.0.cross_attn.q_proj.weight",
         ],
         sized: None,
-        codes: false,
+        codes: &[],
         pieces: &[
             Piece {
                 folder: "text_encoder",
@@ -153,7 +153,7 @@ static FAMILIES: [Family; 5] = [
             "txtfusion.projector.weight",
         ],
         sized: None,
-        codes: false,
+        codes: &[],
         pieces: &[
             Piece {
                 folder: "text_encoder",
@@ -178,12 +178,49 @@ static FAMILIES: [Family; 5] = [
         ],
         release: None,
     },
+    // Qwen-Image 2.1.
+    Family {
+        entry: "qwen_image.poem",
+        // (as `importers/qwen_image.poem` reads it: ComfyUI's name, and none before it)
+        told_by: &[
+            "model.diffusion_model.txt_in.text_norm.weight",
+            "txt_in.text_norm.weight",
+        ],
+        sized: None,
+        codes: &["int8", "fp8"],
+        pieces: &[
+            Piece {
+                folder: "text_encoder",
+                name: "qwen3vl_8b_bf16.safetensors",
+                // Qwen3-VL 8B: 4B is narrower and 32B wider, and Qwen 3 8B sees nothing.
+                holds: &[
+                    ("model.embed_tokens.weight", &[151_936, 4096]),
+                    ("model.layers.35.self_attn.q_norm.weight", &[128]),
+                    ("model.visual.pos_embed.weight", &[2304, 1152]),
+                ],
+                lacks: None,
+                also: None,
+            },
+            // (four channels: it draws what is transparent too)
+            Piece {
+                folder: "vae",
+                name: "qwen_image_2.1_vae_bf16.safetensors",
+                holds: &[
+                    ("decoder.conv1.weight", &[1152, 64, 1, 3, 3]),
+                    ("decoder.head.2.weight", &[4, 144, 1, 3, 3]),
+                ],
+                lacks: None,
+                also: None,
+            },
+        ],
+        release: None,
+    },
     // [klein] 4B.
     Family {
         entry: "flux2.poem",
         told_by: FLUX2,
         sized: Some(("klein_4b", &[6 * 3072, 3072])),
-        codes: false,
+        codes: &[],
         pieces: &[
             Piece {
                 folder: "text_encoder",
@@ -204,7 +241,7 @@ static FAMILIES: [Family; 5] = [
         entry: "flux2.poem",
         told_by: FLUX2,
         sized: Some(("klein_9b", &[6 * 4096, 4096])),
-        codes: false,
+        codes: &[],
         pieces: &[
             Piece {
                 folder: "text_encoder",
@@ -213,7 +250,8 @@ static FAMILIES: [Family; 5] = [
                     ("model.embed_tokens.weight", &[151_936, 4096]),
                     ("model.layers.35.self_attn.q_norm.weight", &[128]),
                 ],
-                lacks: None,
+                // Qwen3-VL 8B is another, though its layers are named and shaped alike.
+                lacks: Some("model.visual.pos_embed.weight"),
                 also: None,
             },
             FLUX2_VAE,
@@ -247,7 +285,7 @@ impl Family {
     /// the family reads (`fp8`).
     #[must_use]
     pub fn unread(&self, file: &Path) -> Option<&'static str> {
-        (!self.codes).then(|| codes(&held(file)?))?
+        codes(&held(file)?).filter(|format| !self.codes.contains(format))
     }
 
     /// Every family whose tunes come so.

@@ -2089,6 +2089,254 @@ fn anima_release(prefix: &str) -> Release {
     t.release()
 }
 
+/// Qwen-Image 2.1, small but for its VAE.
+const QWEN_IMAGE: [&str; 12] = [
+    "size=2p1",
+    "layers=2",
+    "dim=256",
+    "heads=2",
+    "inter=512",
+    "context_in=256",
+    "dit_layers=2",
+    "te_hidden=256",
+    "te_vocab=512",
+    "te_layers=2",
+    "te_q_heads=2",
+    "te_inter=512",
+];
+
+/// How a release of [`QWEN_IMAGE`] stores its denoiser.
+#[derive(Clone, Copy, PartialEq)]
+enum Stored {
+    /// As its pipeline does.
+    Release,
+    /// The same alone, its projections FP8 codes with a scale each.
+    Fp8,
+    /// As ComfyUI does: a block's gate and up sides one tensor, and its projections rotated int8.
+    Rotated,
+}
+
+/// What of a release of Qwen-Image 2.1 a model that draws from a prompt has no use for.
+fn qwen_image_leaves(name: &str) -> bool {
+    name.ends_with(".comfy_quant")
+        || name.contains(".visual.")
+        || name.contains(".time_conv.")
+        || name.ends_with("model.norm.weight")
+        || name.ends_with("language_model.norm.weight")
+}
+
+#[test]
+fn qwen_image() {
+    for stored in [Stored::Release, Stored::Fp8, Stored::Rotated] {
+        let release = qwen_image_release(stored);
+        reads_whole_but("qwen_image.poem", &QWEN_IMAGE, &release, qwen_image_leaves);
+    }
+}
+
+/// A projection stored as FP8 lands as its codes times its scale. The tensor ComfyUI makes of two
+/// lands as the gate's rows, then the up side's.
+#[test]
+fn a_qwen_image_made_smaller_lands_as_what_it_stands_for() {
+    let block = "dit.transformer_blocks.0.";
+    let one = 0x38; // (1.0 at e4m3)
+    let lands = |release: &Release, names: &[&str]| -> Vec<Vec<f32>> {
+        let landed = lands("qwen_image.poem", &QWEN_IMAGE, release, names);
+        let values = |bytes: Vec<u8>| {
+            let halves = bytes.as_chunks::<2>().0.iter();
+            halves
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+                .collect()
+        };
+        landed.into_iter().map(values).collect()
+    };
+    let all = |values: &[f32], value: f32| values.iter().all(|&v| v == value);
+
+    let gate = format!("{block}img_mlp.gate_layer.weight");
+    let up = format!("{block}img_mlp.proj.weight");
+    let release = qwen_image_release(Stored::Fp8)
+        .holding(&gate, &vec![one; 512 * 256])
+        .holding(&format!("{gate}_scale"), &0.5f32.to_le_bytes())
+        .holding(&up, &vec![one | 0x80; 512 * 256])
+        .holding(&format!("{up}_scale"), &3.0f32.to_le_bytes());
+    let legs = ["dit.blocks.0.mlp_gate", "dit.blocks.0.mlp_up"];
+    let landed = lands(&release, &legs);
+    assert_eq!(landed[0].len(), 512 * 256);
+    assert!(all(&landed[0], 0.5) && all(&landed[1], -3.0));
+
+    // (a row of one code turned back is as large all along: the code times the scale, over 16)
+    let joined = "dit.model.diffusion_model.transformer_blocks.0.img_mlp.gate_up.weight";
+    let mut codes = vec![0u8; 1024 * 256];
+    codes.iter_mut().step_by(256).for_each(|code| *code = 64);
+    let scale = |row: usize| if row < 512 { 0.5f32 } else { 0.25 };
+    let scales: Vec<u8> = (0..1024).flat_map(|row| scale(row).to_le_bytes()).collect();
+    let release = qwen_image_release(Stored::Rotated)
+        .holding(joined, &codes)
+        .holding(&format!("{joined}_scale"), &scales);
+    let landed = lands(&release, &legs).into_iter();
+    let sizes: Vec<Vec<f32>> = landed
+        .map(|leg| leg.iter().map(|v| v.abs()).collect())
+        .collect();
+    assert!(all(&sizes[0], 2.0) && all(&sizes[1], 1.0));
+}
+
+/// A release of [`QWEN_IMAGE`].
+fn qwen_image_release(stored: Stored) -> Release {
+    let (dim, inter, te) = (256, 512, 256);
+    let mut t = crate::common::Tensors::new(match stored {
+        Stored::Rotated => "dit.model.diffusion_model.",
+        _ => "dit.",
+    });
+    let small = |t: &mut crate::common::Tensors, stem: String, out: usize, inp: usize| {
+        let (dtype, scale, said) = match stored {
+            Stored::Release => return t.linear(stem, out, inp),
+            Stored::Fp8 => (Dtype::F8E4M3, vec![], 26),
+            Stored::Rotated => (Dtype::I8, vec![out, 1], 72),
+        };
+        t.put_as(format!("{stem}.weight"), &[out, inp], dtype);
+        t.put_as(format!("{stem}.weight_scale"), &scale, Dtype::F32);
+        t.put_as(format!("{stem}.comfy_quant"), &[said], Dtype::U8);
+    };
+    t.linear("img_in", dim, 64);
+    t.put("txt_in.text_norm.weight", &[te]);
+    small(&mut t, "txt_in.in_layer".into(), dim, te);
+    small(&mut t, "txt_in.out_layer".into(), dim, dim);
+    t.linear("time_text_embed.timestep_embedder.linear_1", dim, 256);
+    t.linear("time_text_embed.timestep_embedder.linear_2", dim, dim);
+    t.linear("modulation.1", 4 * dim, dim);
+    for l in 0..2 {
+        let s = format!("transformer_blocks.{l}.");
+        for leg in ["to_q", "to_k", "to_v", "to_out.0"] {
+            small(&mut t, format!("{s}attn.{leg}"), dim, dim);
+        }
+        t.put(format!("{s}attn.norm_q.weight"), &[128]);
+        t.put(format!("{s}attn.norm_k.weight"), &[128]);
+        if stored == Stored::Rotated {
+            small(&mut t, format!("{s}img_mlp.gate_up"), 2 * inter, dim);
+        } else {
+            small(&mut t, format!("{s}img_mlp.gate_layer"), inter, dim);
+            small(&mut t, format!("{s}img_mlp.proj"), inter, dim);
+        }
+        small(&mut t, format!("{s}img_mlp.out"), dim, inter);
+    }
+    t.linear("norm_out.linear", dim, dim);
+    t.linear("proj_out", 64, dim);
+
+    let comfy = stored != Stored::Release;
+    t.under("te.model.");
+    t.put("visual.pos_embed.weight", &[2304, 1152]);
+    t.under(if comfy {
+        "te.model."
+    } else {
+        "te.model.language_model."
+    });
+    t.linear("embed_tokens", 512, te);
+    t.put("norm.weight", &[te]);
+    for l in 0..2 {
+        let s = format!("layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[te]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[te]);
+        t.linear(format!("{s}self_attn.q_proj"), 256, te);
+        t.linear(format!("{s}self_attn.k_proj"), 1024, te);
+        t.linear(format!("{s}self_attn.v_proj"), 1024, te);
+        t.linear(format!("{s}self_attn.o_proj"), te, 256);
+        t.put(format!("{s}self_attn.q_norm.weight"), &[128]);
+        t.put(format!("{s}self_attn.k_norm.weight"), &[128]);
+        t.linear(format!("{s}mlp.gate_proj"), 512, te);
+        t.linear(format!("{s}mlp.up_proj"), 512, te);
+        t.linear(format!("{s}mlp.down_proj"), te, 512);
+    }
+    t.under("vae.");
+    qwen_image_2p1_vae(&mut t, comfy);
+    t.release()
+}
+
+/// Qwen-Image 2.1's VAE as diffusers stores it (`AutoencoderKLQwenImage21`) or, `comfy`, by the
+/// names ComfyUI gives it, and with the axis of a clip's frames.
+fn qwen_image_2p1_vae(t: &mut crate::common::Tensors, comfy: bool) {
+    let named =
+        |release: &'static str, comfyui: &'static str| if comfy { comfyui } else { release };
+    let conv = |t: &mut crate::common::Tensors, stem: String, out, inp, side: usize| {
+        let framed: &[usize] = if comfy { &[1] } else { &[] };
+        t.put(
+            format!("{stem}.weight"),
+            &[&[out, inp], framed, &[side, side]].concat(),
+        );
+        t.put(format!("{stem}.bias"), &[out]);
+    };
+    let flat = |t: &mut crate::common::Tensors, stem: String, out, inp, side: usize| {
+        t.put(format!("{stem}.weight"), &[out, inp, side, side]);
+        t.put(format!("{stem}.bias"), &[out]);
+    };
+    let res = |t: &mut crate::common::Tensors, stem: String, out: usize, inp: usize| {
+        let at = |release, comfyui| format!("{stem}.{}", named(release, comfyui));
+        t.put(at("norm1.gamma", "residual.0.gamma"), &[inp, 1, 1, 1]);
+        conv(t, at("conv1", "residual.2"), out, inp, 3);
+        t.put(at("norm2.gamma", "residual.3.gamma"), &[out, 1, 1, 1]);
+        conv(t, at("conv2", "residual.6"), out, out, 3);
+        if out != inp {
+            conv(t, at("conv_shortcut", "shortcut"), out, inp, 1);
+        }
+    };
+    conv(t, named("quant_conv", "conv1").into(), 128, 128, 1);
+    conv(t, named("post_quant_conv", "conv2").into(), 64, 64, 1);
+    // (each half: its channels in and out, its stages' widths, the blocks a stage, and which of
+    // the steps between two stages are of a clip's frames too)
+    let halves = [
+        ("encoder", [4, 128], [96, 192, 384, 768, 768], 2, 1..4),
+        ("decoder", [64, 4], [1152, 1152, 576, 288, 144], 3, 0..3),
+    ];
+    for (half, [inp, out], widths, blocks, framed) in halves {
+        let at = |release, comfyui| format!("{half}.{}", named(release, comfyui));
+        let encodes = half == "encoder";
+        let last = widths[4];
+        let middle = if encodes { last } else { widths[0] };
+        conv(t, at("conv_in", "conv1"), widths[0], inp, 3);
+        t.put(at("norm_out.gamma", "head.0.gamma"), &[last, 1, 1, 1]);
+        conv(t, at("conv_out", "head.2"), out, last, 3);
+        res(t, at("mid_block.resnets.0", "middle.0"), middle, middle);
+        res(t, at("mid_block.resnets.1", "middle.2"), middle, middle);
+        let attention = at("mid_block.attentions.0", "middle.1");
+        t.put(format!("{attention}.norm.gamma"), &[middle, 1, 1]);
+        flat(t, format!("{attention}.to_qkv"), 3 * middle, middle, 1);
+        flat(t, format!("{attention}.proj"), middle, middle, 1);
+        let (down, steps) = if encodes {
+            ("down", "downsamples")
+        } else {
+            ("up", "upsamples")
+        };
+        for (stage, &width) in widths.iter().enumerate() {
+            let block = |nth: usize| {
+                if comfy {
+                    format!("{half}.{steps}.{stage}.{steps}.{nth}")
+                } else {
+                    format!("{half}.{down}_blocks.{stage}.resnets.{nth}")
+                }
+            };
+            for nth in 0..blocks {
+                let from = if nth == 0 && stage > 0 {
+                    widths[stage - 1]
+                } else {
+                    width
+                };
+                res(t, block(nth), width, from);
+            }
+            if stage == 4 {
+                continue;
+            }
+            let step = if comfy {
+                block(blocks)
+            } else {
+                format!("{half}.{down}_blocks.{stage}.{down}sampler")
+            };
+            flat(t, format!("{step}.resample.1"), width, width, 3);
+            if framed.contains(&stage) {
+                let out = if encodes { width } else { 2 * width };
+                conv(t, format!("{step}.time_conv"), out, width, 1);
+            }
+        }
+    }
+}
+
 /// Qwen-Image's VAE (`qwen_image_vae.safetensors`), Wan 2.1's by its layers: each step of a side
 /// but the finest steps a clip's frames too.
 fn qwen_image_vae(t: &mut crate::common::Tensors) {

@@ -1,63 +1,149 @@
 # How a release is read onto the program `models/qwen_image.poem` makes. Each
 # weight is read under its canonical name, the path of its field in the
 # model's state.
+# A denoiser saved alone is read with a text encoder and a VAE in files of
+# their own, by the release's names or ComfyUI's, which gives the VAE Wan's
+# and keeps a block's gate and up sides as one tensor. Its projections may be
+# ComfyUI's rotated int8, or FP8 codes under one scale each or none.
 
-load("./lib/codec.poem", "told")
+load("./lib/codec.poem", "convrot_read", "convrot_stored", "dequantized", "land", "told")
 load("../models/qwen_image.poem", "config")
 load("./lib/staged.poem", "reads")
 load("./qwen3_vl.poem", "read_tower")
 
-def checkpoints_of(c):
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
+# What stands before the denoiser's names: its release's folder, and what the
+# tools that save it alone put there.
+PREFIXES = ["dit.", "dit.model.diffusion_model.", ""]
 
-    def read_gamma(reads, w, name):
+# A tensor only a Qwen-Image 2.1 has.
+TOLD_BY = "txt_in.text_norm.weight"
+
+def prefix_of():
+    """What stands before the denoiser's names in the checkpoint read, `None`
+    in one that holds none."""
+    for p in PREFIXES:
+        if has(p + TOLD_BY):
+            return p
+    return None
+
+FP8 = raw(dtype.e4m3)
+
+def read_rows(b, reads, legs, name):
+    """The projections `legs`, the rows of the tensor `name` shared out to
+    them in turn: as stored, or, where it was made smaller, from the values
+    its codes stand for."""
+    if convrot_stored(name):
+        convrot_read(b, reads, legs, name)
+        return
+    if stored(name) != FP8:
+        if len(legs) == 1:
+            reads.read(legs[0], name)
+            return
+        at = 0
+        for w in legs:
+            first, rows = at, w.shape[0]
+            reads.read_over(w, name, lambda e: e.slice(0, first, rows))
+            at += rows
+        return
+    if reads.probing:
+        for w in legs:
+            b.reads_leaf(w, name, yields = dtype.bf16)
+        return
+    stem = name[:-len(".weight")]
+    if has(stem + ".weight_scale") or has(name + "_scale_inv"):
+        value = dequantized(reads, name)
+    else:
+        reads.push(tensor(name + ".bf16", src(name).cast(raw(dtype.bf16)), raw(dtype.bf16), internal = True))
+        value = out(name + ".bf16")
+    at = 0
+    for w in legs:
+        land(reads, w, value if len(legs) == 1 else value.slice(0, at, w.shape[0]))
+        at += w.shape[0]
+
+# The VAE's names. Its release's and ComfyUI's, which are Wan's, differ in
+# what they call each part: `block` a residual block's, `mid` the middle's,
+# `stage` those of the stage `i` of the half `half`, its step after `blocks`.
+
+def names_of_release():
+    return struct(
+        norm1 = "norm1.gamma",
+        conv1 = "conv1",
+        norm2 = "norm2.gamma",
+        conv2 = "conv2",
+        shortcut = "conv_shortcut",
+        post_quant = "post_quant_conv",
+        quant = "quant_conv",
+        first = "conv_in",
+        last_norm = "norm_out.gamma",
+        last = "conv_out",
+        mid = ["mid_block.resnets.0", "mid_block.attentions.0", "mid_block.resnets.1"],
+        block = lambda half, i, r: "{}_blocks.{}.resnets.{}".format("up" if half == "decoder" else "down", i, r),
+        step = lambda half, i, blocks: ("up_blocks.{}.upsampler" if half == "decoder" else "down_blocks.{}.downsampler").format(i) + ".resample.1",
+    )
+
+def names_of_comfyui():
+    steps = lambda half: "upsamples" if half == "decoder" else "downsamples"
+    block = lambda half, i, r: "{}.{}.{}.{}".format(steps(half), i, steps(half), r)
+    return struct(
+        norm1 = "residual.0.gamma",
+        conv1 = "residual.2",
+        norm2 = "residual.3.gamma",
+        conv2 = "residual.6",
+        shortcut = "shortcut",
+        post_quant = "conv2",
+        quant = "conv1",
+        first = "conv1",
+        last_norm = "head.0.gamma",
+        last = "head.2",
+        mid = ["middle.0", "middle.1", "middle.2"],
+        block = block,
+        step = lambda half, i, blocks: block(half, i, blocks) + ".resample.1",
+    )
+
+def read_vae(reads, v):
+    """The VAE `v`, its tensors under `vae.`."""
+    called = names_of_comfyui() if has("vae.decoder.conv1.weight") else names_of_release()
+
+    def conv(cv, stem):
+        name = "vae." + stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
+        reads.read(cv.bias, "vae." + stem + ".bias")
+
+    def gamma(w, stem):
+        name = "vae." + stem
         reads.read_expr(w, src(name).transmute(w.shape, stored(name)), names = name)
 
-    def read_resnet(reads, r, stem):
-        read_gamma(reads, r.norm1.w, stem + ".norm1.gamma")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_gamma(reads, r.norm2.w, stem + ".norm2.gamma")
-        read_conv(reads, r.conv2, stem + ".conv2")
+    def resnet(r, stem):
+        gamma(r.norm1.w, stem + "." + called.norm1)
+        conv(r.conv1, stem + "." + called.conv1)
+        gamma(r.norm2.w, stem + "." + called.norm2)
+        conv(r.conv2, stem + "." + called.conv2)
         if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
+            conv(r.shortcut, stem + "." + called.shortcut)
 
-    def read_mid(reads, mid, stem):
-        read_resnet(reads, mid.res0, stem + ".resnets.0")
-        n = lambda s: stem + ".attentions.0." + s
-        read_gamma(reads, mid.norm.w, n("norm.gamma"))
-        for leg, nm in [(mid.to_qkv, "to_qkv"), (mid.proj, "proj")]:
-            wname = n(nm) + ".weight"
-            reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)), names = wname)
-            reads.read(leg.bias, n(nm) + ".bias")
-        read_resnet(reads, mid.res1, stem + ".resnets.1")
-
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
-        read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
-        read_conv(reads, v.dec_in, at("decoder.conv_in"))
-        read_mid(reads, v.dec_mid, at("decoder.mid_block"))
-        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
+    def half(name, first, mid, stages, steps, norm, last):
+        at = lambda leaf: name + "." + leaf
+        conv(first, at(called.first))
+        for i, (stage, step) in enumerate(zip(stages, steps)):
             for r, block in enumerate(stage):
-                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
-            if upc != None:
-                read_conv(reads, upc, at("decoder.up_blocks.{}.upsampler.resample.1".format(i)))
-        read_gamma(reads, v.dec_norm.w, at("decoder.norm_out.gamma"))
-        read_conv(reads, v.dec_out, at("decoder.conv_out"))
+                resnet(block, at(called.block(name, i, r)))
+            if step != None:
+                conv(step, at(called.step(name, i, len(stage))))
+        res0, attention, res1 = [at(leaf) for leaf in called.mid]
+        resnet(mid.res0, res0)
+        gamma(mid.norm.w, attention + ".norm.gamma")
+        conv(mid.to_qkv, attention + ".to_qkv")
+        conv(mid.proj, attention + ".proj")
+        resnet(mid.res1, res1)
+        gamma(norm.w, at(called.last_norm))
+        conv(last, at(called.last))
 
-        read_conv(reads, v.enc_in, at("encoder.conv_in"))
-        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
-            for r, block in enumerate(stage):
-                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
-            if dnc != None:
-                read_conv(reads, dnc, at("encoder.down_blocks.{}.downsampler.resample.1".format(i)))
-        read_mid(reads, v.enc_mid, at("encoder.mid_block"))
-        read_gamma(reads, v.enc_norm.w, at("encoder.norm_out.gamma"))
-        read_conv(reads, v.enc_out, at("encoder.conv_out"))
-        read_conv(reads, v.quant_conv, at("quant_conv"))
+    conv(v.post_quant_conv, called.post_quant)
+    half("decoder", v.dec_in, v.dec_mid, v.dec_up_res, v.dec_up_conv, v.dec_norm, v.dec_out)
+    half("encoder", v.enc_in, v.enc_mid, v.enc_dn_res, v.enc_dn_conv, v.enc_norm, v.enc_out)
+    conv(v.quant_conv, called.quant)
 
+def checkpoints_of(c):
     def read_te(reads, te):
         prefix = "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model."
         reads.read(te.embed, prefix + "embed_tokens.weight")
@@ -75,46 +161,49 @@ def checkpoints_of(c):
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
-    def read_dit(reads, d, p):
-        reads.read(d.img_in, p + "img_in.weight")
-        reads.read(d.txt_norm.w, p + "txt_in.text_norm.weight")
-        reads.read(d.txt_in_1, p + "txt_in.in_layer.weight")
-        reads.read(d.txt_in_2, p + "txt_in.out_layer.weight")
-        reads.read(d.t_embed.linear_1, p + "time_text_embed.timestep_embedder.linear_1.weight")
-        reads.read(d.t_embed.linear_2, p + "time_text_embed.timestep_embedder.linear_2.weight")
-        reads.read(d.modulation, p + "modulation.1.weight")
-        for i, b in enumerate(d.blocks):
-            bp = p + "transformer_blocks.{}.".format(i)
-            reads.read(b.q, bp + "attn.to_q.weight")
-            reads.read(b.k, bp + "attn.to_k.weight")
-            reads.read(b.v, bp + "attn.to_v.weight")
-            reads.read(b.q_norm.w, bp + "attn.norm_q.weight")
-            reads.read(b.k_norm.w, bp + "attn.norm_k.weight")
-            reads.read(b.out, bp + "attn.to_out.0.weight")
-            reads.read(b.mlp_gate, bp + "img_mlp.gate_layer.weight")
-            reads.read(b.mlp_up, bp + "img_mlp.proj.weight")
-            reads.read(b.mlp_out, bp + "img_mlp.out.weight")
-        reads.read(d.norm_out, p + "norm_out.linear.weight")
-        reads.read(d.proj_out, p + "proj_out.weight")
+    def read_dit(b, reads, d, p):
+        one = lambda w, name: read_rows(b, reads, [w], p + name + ".weight")
+        one(d.img_in, "img_in")
+        reads.read(d.txt_norm.w, p + TOLD_BY)
+        one(d.txt_in_1, "txt_in.in_layer")
+        one(d.txt_in_2, "txt_in.out_layer")
+        one(d.t_embed.linear_1, "time_text_embed.timestep_embedder.linear_1")
+        one(d.t_embed.linear_2, "time_text_embed.timestep_embedder.linear_2")
+        one(d.modulation, "modulation.1")
+        for i, l in enumerate(d.blocks):
+            at = "transformer_blocks.{}.".format(i)
+            one(l.q, at + "attn.to_q")
+            one(l.k, at + "attn.to_k")
+            one(l.v, at + "attn.to_v")
+            reads.read(l.q_norm.w, p + at + "attn.norm_q.weight")
+            reads.read(l.k_norm.w, p + at + "attn.norm_k.weight")
+            one(l.out, at + "attn.to_out.0")
+            joined = p + at + "img_mlp.gate_up.weight"
+            if has(joined):
+                read_rows(b, reads, [l.mlp_gate, l.mlp_up], joined)
+            else:
+                one(l.mlp_gate, at + "img_mlp.gate_layer")
+                one(l.mlp_up, at + "img_mlp.proj")
+            one(l.mlp_out, at + "img_mlp.out")
+        one(d.norm_out, "norm_out.linear")
+        one(d.proj_out, "proj_out")
 
-    def read_whole(b, m):
-        read(reads(b), m, "dit." if has("dit.txt_in.text_norm.weight") else "")
-        if c.edit and has_prefix("te."):
-            read_tower(b, m.te.tower, "te.model.visual.", False)
-
-    def read(reads, m, p):
-        read_dit(reads, m.dit, p)
+    def read(b, m):
+        staged = reads(b)
+        read_dit(b, staged, m.dit, prefix_of())
         if has_prefix("te."):
-            read_te(reads, m.te)
+            read_te(staged, m.te)
+            if c.edit:
+                read_tower(b, m.te.tower, "te.model.visual.", False)
         if has_prefix("vae."):
-            read_vae(reads, m.vae)
+            read_vae(staged, m.vae)
 
     return [
         checkpoint(
             "hf",
             told = told,
-            recognizes = lambda chk: has("dit.txt_in.text_norm.weight") or has("txt_in.text_norm.weight"),
-            extra = read_whole,
+            recognizes = lambda chk: prefix_of() != None,
+            extra = read,
         ),
     ]
 
@@ -122,5 +211,5 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
-    b.read_tokenizer(s.tokenizer, ["processor/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["processor/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     return checkpoints_of(c)

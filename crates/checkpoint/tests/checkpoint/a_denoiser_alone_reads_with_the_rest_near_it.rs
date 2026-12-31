@@ -5,6 +5,7 @@ use checkpoint::file::snapshot::CONFIG;
 
 const MOSS: &str = "model.diffusion_model.layers.0.proj.ffn_up_gate.weight";
 const ANIMA: &str = "net.llm_adapter.blocks.0.cross_attn.q_proj.weight";
+const QWEN_IMAGE: &str = "txt_in.text_norm.weight";
 const TABLE: &str = "model.embed_tokens.weight";
 const LAYER: &str = "model.layers.27.self_attn.q_norm.weight";
 
@@ -284,6 +285,12 @@ fn a_denoiser_made_smaller_is_named_where_no_import_reads_it() {
     assert_eq!(unread(krea, "I8", &[]), Some("int8"));
     assert_eq!(unread(ANIMA, "I8", &[]), Some("int8"));
     assert_eq!(unread(MOSS, "I8", &[]), None);
+    assert_eq!(unread(MOSS, "F8_E4M3", &[]), Some("fp8"));
+    for dtype in ["I8", "F8_E4M3"] {
+        assert_eq!(unread(QWEN_IMAGE, dtype, &[]), None);
+    }
+    let second: (&str, &[u64]) = ("txt_in.text_norm.weight_scale_2", &[1]);
+    assert_eq!(unread(QWEN_IMAGE, "F8_E4M3", &[second]), Some("nvfp4"));
 }
 
 #[test]
@@ -346,4 +353,34 @@ fn a_flux2_reads_with_the_text_encoder_of_its_size() {
     let vae = decodes("d.safetensors", 512);
     assert_eq!(find(&small).unwrap().unwrap().rest(), [four, vae.clone()]);
     assert_eq!(find(&large).unwrap().unwrap().rest(), [eight, vae]);
+}
+
+/// Qwen-Image 2.1 and FLUX.2 [klein] 9B read text with encoders whose layers are named and shaped
+/// alike: neither is taken for the other.
+#[test]
+fn a_qwen_image_reads_with_a_text_encoder_that_sees() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |path: &str| dir.path().join(path);
+    let table: (&str, &[u64]) = (TABLE, &[151_936, 4096]);
+    let layer: (&str, &[u64]) = ("model.layers.35.self_attn.q_norm.weight", &[128]);
+    let sees: (&str, &[u64]) = ("model.visual.pos_embed.weight", &[2304, 1152]);
+    let tune = file(at("tune.safetensors"), &[(QWEN_IMAGE, &[4096])]);
+    let own = "double_stream_modulation_img.lin.weight";
+    let klein = file(at("klein.safetensors"), &[(own, &[24576, 4096])]);
+    let first: (&str, &[u64]) = ("decoder.conv_in.weight", &[512, 32, 3, 3]);
+    let flux = file(at("a.safetensors"), &[("bn.running_mean", &[128]), first]);
+    // (Qwen-Image's first VAE is another)
+    vae(at("b.safetensors"));
+    let last: (&str, &[u64]) = ("decoder.head.2.weight", &[4, 144, 1, 3, 3]);
+    let first: (&str, &[u64]) = ("decoder.conv1.weight", &[1152, 64, 1, 3, 3]);
+    let decodes = file(at("c.safetensors"), &[first, last]);
+
+    let reads = file(at("d.safetensors"), &[table, layer, sees]);
+    assert_eq!(find(&tune).unwrap().unwrap().rest(), [reads, decodes]);
+    assert!(find(&klein).unwrap_err().contains("qwen_3_8b"));
+    let blind = file(at("e.safetensors"), &[table, layer]);
+    assert_eq!(find(&klein).unwrap().unwrap().rest(), [blind, flux]);
+    std::fs::remove_file(at("d.safetensors")).unwrap();
+    let lacking = find(&tune).unwrap_err();
+    assert!(lacking.contains("qwen3vl_8b_bf16"), "{lacking}");
 }
