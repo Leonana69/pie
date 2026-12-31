@@ -25,6 +25,9 @@ const PYTHON_END: &str = "<|python_end|>";
 /// The release's words ahead of the tools, in the first user turn.
 const JSON_TOOLS: &str = "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
 
+/// The JSON tool instructions where the tools are described in the system turn.
+const JSON_SYSTEM_TOOLS: &str = "You have access to the following functions. To call a function, please respond with JSON for a function call.Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
+
 /// Llama 4's words between a system message and the tools.
 const PYTHONIC_TOOLS: &str = "\nHere is a list of functions in JSON format that you can invoke. Use exact format: [func_name1(param1=value1, param2=value2), func_name2(...)]\n";
 
@@ -84,7 +87,7 @@ const HEADER_START: Markers = Markers {
 };
 
 /// Where the releases differ, as `args` state it:
-/// `{ headers, date, pythonic_tools }`.
+/// `{ headers, date, pythonic_tools, tools_in_user_message }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// `"start_header_id"` (Llama 3) or `"header_start"` (Llama 4): the
@@ -98,6 +101,8 @@ pub struct Variant {
     /// Tools are described in the system turn and called as Python
     /// (Llama 4); otherwise in the first user turn, and called with JSON.
     pub pythonic_tools: bool,
+    /// JSON tools go in the first user turn by default, else in the system turn.
+    pub tools_in_user_message: bool,
     /// How the release reads a picture, where it reads any.
     pub vision: Option<Vision>,
 }
@@ -115,6 +120,7 @@ const FORMATS: &[Named] = &[
         },
         date: String::new(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
@@ -123,18 +129,21 @@ const FORMATS: &[Named] = &[
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     ("llama32", || Variant {
         markers: START_HEADER_ID,
         date: "today".into(),
         pythonic_tools: false,
+        tools_in_user_message: true,
         vision: None,
     }),
     ("llama4", || Variant {
         markers: HEADER_START,
         date: String::new(),
         pythonic_tools: true,
+        tools_in_user_message: true,
         vision: None,
     }),
 ];
@@ -160,6 +169,7 @@ impl Variant {
             variant.date = date;
         }
         args.flag("pythonic_tools", &mut variant.pythonic_tools)?;
+        args.flag("tools_in_user_message", &mut variant.tools_in_user_message)?;
         variant.vision = args.vision()?;
         args.finish()?;
         Ok(variant)
@@ -179,58 +189,87 @@ impl Variant {
         spans: &[Vec<Span>],
     ) -> Result<Pieces, String> {
         let mut p = Pieces::new();
-        p.control(BOS);
         let (system, rest) = match req.messages.split_first() {
-            Some((first, rest)) if first.role == Role::System => (Some(first.content.trim()), rest),
+            Some((first, rest)) if first.role == Role::System => {
+                (Some(first.content.as_str()), rest)
+            }
             _ => (None, req.messages.as_slice()),
         };
-        self.system(&mut p, system, &req.tools, time);
-        // Llama 3 describes the tools in the first user turn.
-        let mut tools = (!self.pythonic_tools && !req.tools.is_empty()).then_some(&req.tools);
+        self.open(&mut p, system, &req.tools, time);
+        let mut tools =
+            (!self.pythonic_tools && self.tools_in_user_message && !req.tools.is_empty())
+                .then_some(req.tools.as_slice());
         let skipped = req.messages.len() - rest.len();
         for (at, m) in rest.iter().enumerate() {
-            match m.role {
-                Role::Tool => {
-                    self.header(&mut p, "ipython");
-                    p.data(&tojson(&Value::String(m.content.clone())));
-                }
-                Role::Assistant if !m.tool_calls.is_empty() => {
-                    self.header(&mut p, "assistant");
-                    self.calls(&mut p, m)?;
-                }
-                role => {
-                    let name = match role {
-                        Role::User => "user",
-                        Role::Assistant => "assistant",
-                        _ => "system",
-                    };
-                    self.header(&mut p, name);
-                    if role == Role::User
-                        && let Some(tools) = tools.take()
-                    {
-                        p.control(JSON_TOOLS);
-                        for tool in tools {
-                            p.data(&indented(tool)).control("\n\n");
-                        }
-                    }
-                    let pictures = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
-                    for span in pictures {
-                        p.span(span.clone());
-                    }
-                    // Text beside a picture is trimmed by either template.
-                    let trims = self.markers.trims || !pictures.is_empty();
-                    p.data(if trims { m.content.trim() } else { &m.content });
-                }
-            }
-            p.control(self.markers.end).close();
+            let pictures = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
+            let first_tools = if m.role == Role::User {
+                tools.take().unwrap_or_default()
+            } else {
+                &[]
+            };
+            self.turn(&mut p, m, first_tools, pictures)?;
         }
         if tools.is_some() {
             return Err(
                 "`tools` are described in the first user message, and there is none".into(),
             );
         }
-        self.header(&mut p, "assistant");
+        self.cue(&mut p);
         Ok(p)
+    }
+
+    /// The caller supplies the definitions only on the first user turn in JSON user-tool mode.
+    pub fn turn(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        first_user_tools: &[String],
+        pictures: &[Span],
+    ) -> Result<(), String> {
+        match m.role {
+            Role::Tool => {
+                self.header(p, "ipython");
+                p.data(&tojson(&Value::String(m.content.clone())));
+            }
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                self.header(p, "assistant");
+                self.calls(p, m)?;
+            }
+            role => {
+                let name = match role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    _ => "system",
+                };
+                self.header(p, name);
+                if role == Role::User
+                    && !self.pythonic_tools
+                    && self.tools_in_user_message
+                    && !first_user_tools.is_empty()
+                {
+                    Self::json_tools(p, first_user_tools, JSON_TOOLS);
+                }
+                for span in pictures {
+                    p.span(span.clone());
+                }
+                // Text beside a picture is trimmed by either template.
+                let trims = self.markers.trims || !pictures.is_empty();
+                p.data(if trims { m.content.trim() } else { &m.content });
+            }
+        }
+        p.control(self.markers.end).close();
+        Ok(())
+    }
+
+    pub fn cue(&self, p: &mut Pieces) {
+        self.header(p, "assistant");
+    }
+
+    fn json_tools(p: &mut Pieces, tools: &[String], instruction: &str) {
+        p.control(instruction);
+        for tool in tools {
+            p.data(&indented(tool)).control("\n\n");
+        }
     }
 
     fn header(&self, p: &mut Pieces, role: &str) {
@@ -241,8 +280,9 @@ impl Variant {
     }
 
     /// The opening system turn, where the template writes one.
-    fn system(&self, p: &mut Pieces, message: Option<&str>, tools: &[String], time: u64) {
-        let message = message.filter(|m| !m.is_empty());
+    pub fn open(&self, p: &mut Pieces, message: Option<&str>, tools: &[String], time: u64) {
+        p.control(BOS);
+        let message = message.map(str::trim).filter(|m| !m.is_empty());
         if message.is_none() && tools.is_empty() && self.date.is_empty() {
             return;
         }
@@ -263,6 +303,9 @@ impl Variant {
                 p.control("Environment: ipython\n");
             }
             self.dates(p, time);
+            if !self.tools_in_user_message && !tools.is_empty() {
+                Self::json_tools(p, tools, JSON_SYSTEM_TOOLS);
+            }
             p.data(message.unwrap_or_default());
         }
         p.control(self.markers.end).close();
