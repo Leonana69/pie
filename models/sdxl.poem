@@ -121,7 +121,7 @@ def sdxl(c, kv = dtype.bf16):
             s.look(reading("look"))
         if c.controls:
             control_hints(s.control, reading("control"), made_for(c.largest * c.largest))
-            control_unions(s.control, reading("control_union"), latents)
+            control_unions(s.control, reading("control_union"))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
         if c.upscaler:
             upscale(s.upscaler, reading("upscale"))

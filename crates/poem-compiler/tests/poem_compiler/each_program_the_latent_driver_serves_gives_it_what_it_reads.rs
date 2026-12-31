@@ -1068,7 +1068,14 @@ fn a_program_of_controls_is_told_what_to_draw_by_a_picture() {
             (opened(entry).trace(entry, Platform::Metal, &Knobs::default()))
                 .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
         };
-        let (plain, controlled) = (traced(&alone).facts, traced(&two).facts);
+        let (plain, controlled) = (traced(&alone).facts, traced(&two));
+        // (the denoiser's: a hint is large, and no other reading holds one)
+        let hints = controlled
+            .inputs
+            .iter()
+            .filter(|i| i.name == "control_1_hint");
+        assert_eq!(hints.count(), 1, "{two}");
+        let controlled = controlled.facts;
         for (switch, case) in [
             ("reading", "control"),
             ("control_1", "on"),

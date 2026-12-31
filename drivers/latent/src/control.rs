@@ -9,9 +9,10 @@
 //! at every step, by its switch (`control_1`), beside how strongly it counts.
 //! Of one that reads many kinds of picture (a union), the reading
 //! `control_union`, told which this is (`control_1_kind`, a place in the
-//! `kinds` the meta names), makes another of that hint, and what the lane
-//! under it adds to its timestep's embedding (`control_1_given`, zeros under
-//! any other).
+//! `kinds` the meta names) and that hint's mean (`control_1_mean`), makes what
+//! is added to each of its cells (`control_1_shift`), and what the lane under
+//! it adds to its timestep's embedding (`control_1_given`, zeros under any
+//! other).
 //! A step outside the part of the drawing a control is asked for turns the
 //! switch off, and takes no longer than one of no control.
 
@@ -28,7 +29,7 @@ use crate::{Failed, init, on};
 /// The reading that makes a picture's hint, and the key a request asks by.
 const CONTROL: &str = "control";
 
-/// The reading that makes a union's own of that hint.
+/// The reading that makes what a union shifts that hint by.
 const UNION: &str = "control_union";
 
 fn refused(why: impl Into<String>) -> ApiError {
@@ -301,14 +302,21 @@ fn union(
     on(&pass, 0, UNION, "latents")?;
     let control = switch(at);
     pass.switch(0, &control, "on")?;
-    pass.input(0, &format!("{control}_kind"), &Channel::from([kind]))?;
-    pass.input(0, &format!("{control}_hint"), hint)?;
+    let row = Channel::from_shaped([1, 1], vec![kind]);
+    pass.input(0, &format!("{control}_kind"), &row)?;
+    let (hint, cells) = (*hint, height * width);
+    let mean = Channel::new([channels], dtype::f32).queued();
+    pass.prologue(move || {
+        let columns = transpose(reshape(hint.read(), [cells, channels]));
+        mean.put(reduce_sum(columns) * (1.0 / cells as f32));
+    });
+    pass.input(0, &format!("{control}_mean"), &mean)?;
     let shape = [1, height, width, channels];
     let made = Channel::new(shape, dtype::f32).queued();
     let given = Channel::new([wide], dtype::f32).queued();
     pass.epilogue(move || {
-        let rows = intrinsics::output_rows(0, &format!("{control}_hint"), height * width);
-        made.put(reshape(rows, shape));
+        let shift = intrinsics::output(0, &format!("{control}_shift"));
+        made.put(hint.read() + broadcast(reshape(shift, [1, 1, 1, channels]), shape));
         let row = intrinsics::output(0, &format!("{control}_given"));
         given.put(reshape(row, [wide]));
     });

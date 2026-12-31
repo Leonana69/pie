@@ -267,14 +267,12 @@ def _union_given(u, kind):
     rows = [sinusoid(given(at), _UNION_IDS, 10000.0, True, 1.0).cast(dtype.bf16) for at in range(_UNION_ROWS)]
     return u.given(ops.gather.concat_cols(rows))
 
-def _union_shift(u, kind, hint, arm):
-    """The shift of each of `arm`'s lanes' `hint`, on each of its voxels."""
-    rows = ops.conv.patchify(hint, arm.grid(), [1, 1, 1], arm.token_grid([1, 1, 1]))
-    mean = ops.gather.segment_pool(ops.gather.pack_rows(rows, arm.row_permutation()), arm.lane_indptr(), "mean")
+def _union_shift(u, kind, mean):
+    """The shift of each lane's hint, of the hint's `mean`."""
     x = mean + ops.gather.embed(kind, u.kinds, _UNION_ROWS)
     x = x + u.out(u.v(u.norm1(x)))
     x = x + u.ff_out(quick_gelu(u.ff_in(u.norm2(x))))
-    return _on_voxels(arm, arm.grid(), [u.shift(x)])
+    return u.shift(x)
 
 def control_net(c, head_dims, mid_depth, add_embed_in = None, union = False):
     """A ControlNet of the U-Net of the dimensions `c` (Zhang et al., arXiv
@@ -347,18 +345,22 @@ def control_hints(controls, arm, pixels = None):
             x = silu(x)
         output(control_switch(n) + "_hint", net.hint_out(x, g, shape3)[0], grid = g)
 
-def control_unions(controls, arm, hints = None):
+def control_unions(controls, arm):
     """The reading `control_union`: what a union, told the kind of its picture
     (`control_N_kind`, a place among `UNION_KINDS`), makes of the
-    `control_N_hint` it read of it, which a `denoise` lane under it is given in
-    its place; and `control_N_given`, what that lane adds to its timestep's
-    embedding."""
+    `control_N_hint` it read of it, given its mean over the hint's cells
+    (`control_N_mean`): `control_N_shift`, added to each cell of the hint a
+    `denoise` lane under it is given; and `control_N_given`, what that lane
+    adds to its timestep's embedding. (A hint is large: whoever runs the lane
+    takes the mean and adds the shift, and no second one is held here.)"""
     for n, net in enumerate(controls):
         at = arm.on(fact.switch(control_switch(n), "on"))
-        kind = at.input(control_switch(n) + "_kind", dtype.i32, "lane", 1)
-        hint = at.input(control_switch(n) + "_hint", dtype.bf16, "voxel", net.union.kinds.shape[1], rows = hints)
-        shifted = hint.cast(dtype.f32) + _union_shift(net.union, kind, hint, at).cast(dtype.f32)
-        output(control_switch(n) + "_hint", shifted.cast(hint.dtype), grid = at.grid())
+        # (the lane's one row)
+        kind = at.input(control_switch(n) + "_kind", dtype.i32, "row", 1)
+        kind = ops.gather.pack_rows(kind.cast(dtype.f32), at.row_permutation())
+        kind = ops.gather.segment_pool(kind, at.lane_indptr(), "last").cast(dtype.i32)
+        mean = at.input(control_switch(n) + "_mean", dtype.f32, "lane", net.union.kinds.shape[1])
+        output(control_switch(n) + "_shift", _union_shift(net.union, kind, mean).cast(dtype.bf16))
         output(control_switch(n) + "_given", _union_given(net.union, kind))
 
 def _on_voxels(img_in, grid, columns):
