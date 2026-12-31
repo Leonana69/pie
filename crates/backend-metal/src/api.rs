@@ -1,4 +1,6 @@
 #![allow(unsafe_code)]
+mod weight_memory;
+
 use std::collections::BTreeMap;
 
 use engine::Engine;
@@ -38,6 +40,9 @@ pub struct DeviceBoot {
     /// `[metal] measure`: whether a load times what no stored or committed
     /// profile states under a matching key.
     pub measure: engine::rates::Measuring,
+    /// `[metal] weight_status`: where a one-process load writes its private
+    /// weight memory; `None` writes nothing.
+    pub weight_status: Option<std::path::PathBuf>,
     /// Tests only (`test-limits`): the top rung a load serves, `None` the
     /// ruling's (`Top::Ruled`, as every served load). A test that hand-builds
     /// frames wider than a miniature's ruled top (which the runtime's step
@@ -81,6 +86,7 @@ pub struct Metal {
     adapters: BTreeMap<InstanceId, u32>,
     /// What the load armed and what its fires tallied (`engine::live`).
     live: engine::live::Live,
+    weight_memory: Option<weight_memory::WeightMemory>,
     /// Where a tier copy still landing is told landed
     /// (`Engine::copy_slots_landing`).
     landed: Option<engine::LandingSink>,
@@ -153,6 +159,7 @@ impl Metal {
             pending: None,
             adapters: BTreeMap::new(),
             live: engine::live::Live::armed(),
+            weight_memory: None,
             landed: None,
             torn: false,
             host_comm: None,
@@ -168,6 +175,12 @@ impl Metal {
 
     pub fn shell_mut(&mut self) -> Option<&mut Shell> {
         self.shell.as_mut()
+    }
+
+    fn publish_weight_memory(&mut self) {
+        if let (Some(report), Some(shell)) = (&mut self.weight_memory, &self.shell) {
+            report.publish(shell.private_weight_bytes());
+        }
     }
 
     pub fn open(&mut self, slot: u32) -> EngineResult<()> {
@@ -851,6 +864,9 @@ impl Engine for Metal {
                 "this metal engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        let status_path = (self.tp.1 == 1 && self.host_comm.is_none() && self.reads_out)
+            .then_some(self.boot.weight_status.as_deref())
+            .flatten();
         engine::load::refuse_packed_kv("metal", &request.trace)?;
         let LoadRequest {
             trace,
@@ -876,6 +892,8 @@ impl Engine for Metal {
                     .into(),
             ));
         };
+        let weight_memory =
+            status_path.and_then(|status| weight_memory::WeightMemory::for_load(status, &path));
         let contract = match contract {
             Some(sent) => sent,
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
@@ -1540,6 +1558,8 @@ impl Engine for Metal {
             shell.on_device_loss(sink.clone());
         }
         self.shell = Some(shell);
+        self.weight_memory = weight_memory.filter(|report| report.matches(&path));
+        self.publish_weight_memory();
         self.caps = Some(caps.clone());
         Ok(Loaded {
             facts: LoadFacts {
@@ -1977,10 +1997,12 @@ impl engine::WeightCache for Metal {
     fn set_residency(&mut self, residency: &engine::chunk::WeightResidency) -> EngineResult<u64> {
         // This engine holds back none of the chunks it states
         // (`ChunkFacts::held_bytes` is 0 at load): the answer repeats it.
-        self.loaded_mut()?
-            .weight_residency(residency)
-            .map(|()| 0)
-            .map_err(fault)
+        if let Err(error) = self.loaded_mut()?.weight_residency(residency) {
+            self.weight_memory = None;
+            return Err(fault(error));
+        }
+        self.publish_weight_memory();
+        Ok(0)
     }
 
     fn reload(&mut self, reload: &engine::load::Reload) -> EngineResult<engine::load::Reloaded> {
@@ -1990,6 +2012,7 @@ impl engine::WeightCache for Metal {
             .as_mut()
             .ok_or_else(|| Error::Load("the metal engine has no model loaded".into()))?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
+        self.weight_memory = None;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, &mut self.torn)
             .map_err(fault)?;
