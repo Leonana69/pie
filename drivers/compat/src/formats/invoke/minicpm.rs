@@ -2,7 +2,7 @@
 //! with a thinking block, and calls as `<function>` elements whose tags are
 //! special tokens.
 
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::pieces::Pieces;
 
 use super::calls::{CDATA, CDATA_END, Shape, definition, spelled};
@@ -35,72 +35,104 @@ const TOOLS_TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call z
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let mut p = Pieces::new();
     let (system, rest) = super::split_system(req);
+    open(&mut p, system, &req.tools);
+    for (at, m) in rest.iter().enumerate() {
+        match m.role {
+            Role::System => system_turn(&mut p, &m.content),
+            Role::User => user(&mut p, &m.content),
+            Role::Assistant => assistant_turn(&mut p, m, Splits::Unstated)?,
+            Role::Tool => result(
+                &mut p,
+                &m.content,
+                at == 0 || rest[at - 1].role != Role::Tool,
+                rest.get(at + 1).is_none_or(|next| next.role != Role::Tool),
+            ),
+        }
+    }
+    cue(&mut p, req.thinking != Thinking::Disabled);
+    Ok(p)
+}
+
+pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) {
     p.control(BOS);
-    if system.is_some() || !req.tools.is_empty() {
+    if system.is_some() || !tools.is_empty() {
         p.control("<|im_start|>system\n");
-        let tools = |p: &mut Pieces| {
+        let definitions = |p: &mut Pieces| {
             p.control(TOOLS_HEAD);
-            for tool in &req.tools {
+            for tool in tools {
                 p.control("\n").data(&definition(tool));
             }
             p.control(TOOLS_TAIL);
         };
         match system {
-            Some(system) if req.tools.is_empty() => {
+            Some(system) if tools.is_empty() => {
                 p.data(system);
             }
             Some(system) if system.contains(TOOLS_HERE) => {
                 for (at, part) in system.split(TOOLS_HERE).enumerate() {
                     if at > 0 {
-                        tools(&mut p);
+                        definitions(p);
                     }
                     p.data(part);
                 }
             }
             Some(system) => {
                 p.data(system).control("\n\n");
-                tools(&mut p);
+                definitions(p);
             }
-            None => tools(&mut p),
+            None => definitions(p),
         }
         p.control(END).close();
     }
-    for (at, m) in rest.iter().enumerate() {
-        match m.role {
-            Role::System | Role::User => {
-                if m.role == Role::User {
-                    p.control("<|im_start|>user\n").user(&m.content, &SWITCHES);
-                } else {
-                    p.control("<|im_start|>system\n").data(&m.content);
-                }
-            }
-            Role::Assistant => assistant(&mut p, m)?,
-            Role::Tool => {
-                if at == 0 || rest[at - 1].role != Role::Tool {
-                    p.control("<|im_start|>user");
-                }
-                p.control("\n<tool_response>\n")
-                    .data(&m.content)
-                    .control("\n</tool_response>");
-                if rest.get(at + 1).is_some_and(|next| next.role == Role::Tool) {
-                    continue;
-                }
-            }
-        }
-        p.control(END).close();
-    }
-    p.control("<|im_start|>assistant\n<think>\n");
-    if req.thinking == Thinking::Disabled {
-        p.control("\n</think>\n\n");
-    }
-    Ok(p)
 }
 
-/// An assistant turn up to its end marker.
-fn assistant(p: &mut Pieces, m: &Message) -> Result<(), String> {
-    let (reasoning, content) = super::reasoned(m);
+fn system_turn(p: &mut Pieces, text: &str) {
+    p.control("<|im_start|>system\n")
+        .data(text)
+        .control(END)
+        .close();
+}
+
+pub fn user(p: &mut Pieces, text: &str) {
+    p.control("<|im_start|>user\n")
+        .user(text, &SWITCHES)
+        .control(END)
+        .close();
+}
+
+/// The caller marks the first and last results of this consecutive result run.
+pub fn result(p: &mut Pieces, text: &str, first: bool, last: bool) {
+    if first {
+        p.control("<|im_start|>user");
+    }
+    p.control("\n<tool_response>\n")
+        .data(text)
+        .control("\n</tool_response>");
+    if last {
+        p.control(END).close();
+    }
+}
+
+pub fn cue(p: &mut Pieces, thinking: bool) {
+    p.control("<|im_start|>assistant\n<think>\n");
+    if !thinking {
+        p.control("\n</think>\n\n");
+    }
+}
+
+/// The caller chooses whether to read thinking markers from the answer or keep it literal.
+/// Past reasoning is always retained.
+pub fn assistant_turn(p: &mut Pieces, m: &Message, splits: Splits) -> Result<(), String> {
+    let (reasoning, content) = m
+        .inline(splits, "<think>", "</think>")
+        .map_or((m.thought(), m.content.as_str()), |(thought, answer)| {
+            (thought.trim_matches('\n'), answer.trim_start_matches('\n'))
+        });
     p.control("<|im_start|>assistant\n");
-    if reasoning.is_empty() && (content.contains("<think>") || content.contains("</think>")) {
+    if splits != Splits::Never
+        && reasoning.is_empty()
+        && (content.contains("<think>") || content.contains("</think>"))
+    {
         p.data(content);
     } else {
         p.control("<think>\n")
@@ -127,5 +159,6 @@ fn assistant(p: &mut Pieces, m: &Message) -> Result<(), String> {
         }
         p.control(FUNCTION_END);
     }
+    p.control(END).close();
     Ok(())
 }
