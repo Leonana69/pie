@@ -24,6 +24,9 @@ use web_std::opfs::File;
 /// Slot offsets and lengths are multiples of this, as direct I/O asks.
 pub const ALIGN: usize = 4096;
 
+/// Apple silicon's page, a multiple of the 4 KiB most other systems have.
+const PAGE: usize = 16384;
+
 #[derive(Debug)]
 pub struct SlotFile {
     file: File,
@@ -356,8 +359,10 @@ impl FileExt for File {
     }
 }
 
-/// A heap buffer of `len` bytes that starts on an `ALIGN` boundary: the
-/// stage one page goes through on an engine whose kv lives in host memory.
+/// A heap buffer of `len` bytes, the stage one page goes through on an engine
+/// whose kv lives in host memory. It shares no `PAGE` with other data: macOS
+/// takes a page for unchanged after a direct read of a file's hole into any
+/// part of it, and drops all it holds when memory runs short.
 #[derive(Debug, Default)]
 pub struct Aligned {
     bytes: Vec<u8>,
@@ -368,8 +373,8 @@ pub struct Aligned {
 impl Aligned {
     #[must_use]
     pub fn zeroed(len: usize) -> Self {
-        let bytes = vec![0u8; len + ALIGN];
-        let at = bytes.as_ptr().align_offset(ALIGN);
+        let bytes = vec![0u8; len.next_multiple_of(PAGE) + PAGE];
+        let at = bytes.as_ptr().align_offset(PAGE);
         Self { bytes, at, len }
     }
 

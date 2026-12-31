@@ -387,6 +387,17 @@ mod tests {
 
     #[test]
     fn a_slot_reads_back_what_was_written_and_each_server_has_its_own_file() {
+        let page = 16 * 1024;
+        for len in [4096, 8192, page, page + 4096, page + 1] {
+            let mut buffer = Aligned::zeroed(len);
+            let start = buffer.as_slice().as_ptr() as usize;
+            let base = buffer.bytes.as_ptr() as usize;
+            assert_eq!(buffer.as_slice().len(), len);
+            assert_eq!(buffer.as_mut_slice().len(), len);
+            assert_eq!(start % page, 0);
+            assert!(start >= base);
+            assert!(start + len.next_multiple_of(page) <= base + buffer.bytes.len());
+        }
         let dir = std::env::temp_dir().join(format!("pie-slot-file-{}", std::process::id()));
         let file = SlotFile::open(&dir, "r0.kv", 5000, 4 * 8192)
             .unwrap()
