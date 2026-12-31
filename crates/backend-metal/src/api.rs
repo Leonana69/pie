@@ -867,6 +867,13 @@ impl Engine for Metal {
         let status_path = (self.tp.1 == 1 && self.host_comm.is_none() && self.reads_out)
             .then_some(self.boot.weight_status.as_deref())
             .flatten();
+        let timing_status = status_path.map(|path| path.with_added_extension("timing"));
+        if let Some(path) = &timing_status
+            && let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(?path, %error, "could not clear timing status");
+        }
         engine::load::refuse_packed_kv("metal", &request.trace)?;
         let LoadRequest {
             trace,
@@ -1551,6 +1558,18 @@ impl Engine for Metal {
         tracing::info!(
             "metal: Metal's driver holds memory outside budget_device that the device's allocated size does not show; it is not carved from the budget"
         );
+        if let Some(path) = &timing_status {
+            let mut untimed = shell.tuning().profile().tuned().skipped.clone();
+            untimed.sort_unstable();
+            untimed.dedup();
+            let device = shell.measured_on();
+            let record = serde_json::json!({"device": device, "untimed": untimed});
+            if let Err(error) =
+                weight_memory::write_atomic(path, "timing-partial", record.to_string())
+            {
+                tracing::warn!(?path, %error, "could not write timing status");
+            }
+        }
         // Counted from ready on: what the load's own fires read is not.
         shell.take_weights_read();
         self.vocab = engine::ports::token_rows(shell.trace());

@@ -546,6 +546,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "serde_json",
  "toml",
  "tracing",
  "ztensor",
