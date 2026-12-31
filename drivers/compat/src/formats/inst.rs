@@ -223,13 +223,7 @@ impl Variant {
             self.format,
             Format::V7 | Format::V13 | Format::V13Think | Format::V15
         ) {
-            p.control(BOS);
-            if let Some(text) = &default {
-                p.control("[SYSTEM_PROMPT]")
-                    .control(text)
-                    .control("[/SYSTEM_PROMPT]")
-                    .close();
-            }
+            self.opening(&mut p, default.as_deref());
             match self.format {
                 Format::V15 => v15(&mut p, &turns, tools, Some(&v15_settings(req)?), true),
                 Format::V13 | Format::V13Think => {
@@ -237,7 +231,7 @@ impl Variant {
                 }
                 _ => self.v7(&mut p, &turns, tools)?,
             }
-            p.close();
+            self.cue(&mut p);
             return Ok(p);
         }
 
@@ -340,12 +334,7 @@ impl Variant {
         let last_user = turns.iter().rposition(|t| t.role == Role::User);
         for (at, turn) in turns.iter().enumerate() {
             match turn.role {
-                Role::System => {
-                    p.control("[SYSTEM_PROMPT]")
-                        .data(&turn.text())
-                        .control("[/SYSTEM_PROMPT]")
-                        .close();
-                }
+                Role::System => self.system(p, &turn.text()),
                 Role::User => {
                     if last_user == Some(at) && !tools.is_empty() {
                         let tools = tools.iter().map(|tool| v7_tool(tool)).collect();
@@ -353,23 +342,9 @@ impl Variant {
                             .data(&tojson(&Value::Array(tools)))
                             .control("[/AVAILABLE_TOOLS]");
                     }
-                    p.control("[INST]");
-                    for (pictures, text) in &turn.parts {
-                        for span in *pictures {
-                            p.span(span.clone());
-                        }
-                        p.data(text);
-                    }
-                    p.control("[/INST]");
+                    self.user_parts(p, &turn.parts);
                 }
-                Role::Assistant => {
-                    p.data(&turn.text());
-                    if !turn.calls.is_empty() {
-                        p.control(TOOL_CALLS);
-                        calls(p, &turn.calls, &mut ids);
-                    }
-                    p.control(EOS).close();
-                }
+                Role::Assistant => Self::v7_assistant(p, &turn.text(), &turn.calls, &mut ids),
                 Role::Tool => {
                     p.control("[TOOL_RESULTS]")
                         .control(&ids.answer(turn.message)?)
@@ -380,6 +355,71 @@ impl Variant {
             }
         }
         Ok(())
+    }
+
+    /// Opens a V7 conversation written one turn at a time without tools.
+    pub fn open(&self, p: &mut Pieces, system: Option<&str>, time: u64) -> Result<(), String> {
+        if self.format != Format::V7 || self.tools {
+            return Err("single turns require V7 without tools".into());
+        }
+        let default =
+            (system.is_none() && !self.default_system.is_empty()).then(|| self.default_text(time));
+        self.opening(p, default.as_deref());
+        if let Some(text) = system {
+            self.system(p, text);
+        }
+        Ok(())
+    }
+
+    fn opening(&self, p: &mut Pieces, default: Option<&str>) {
+        p.control(BOS);
+        if let Some(text) = default {
+            p.control("[SYSTEM_PROMPT]")
+                .control(text)
+                .control("[/SYSTEM_PROMPT]")
+                .close();
+        }
+    }
+
+    pub fn system(&self, p: &mut Pieces, text: &str) {
+        p.control("[SYSTEM_PROMPT]")
+            .data(text)
+            .control("[/SYSTEM_PROMPT]")
+            .close();
+    }
+
+    /// Write one V7 user turn; the caller joins its texts only when they are one turn.
+    pub fn user(&self, p: &mut Pieces, text: &str, pictures: &[Span]) {
+        self.user_parts(p, &[(pictures, text)]);
+    }
+
+    fn user_parts(&self, p: &mut Pieces, parts: &[(&[Span], impl AsRef<str>)]) {
+        p.control("[INST]");
+        for (pictures, text) in parts {
+            for span in *pictures {
+                p.span(span.clone());
+            }
+            p.data(text.as_ref());
+        }
+        p.control("[/INST]");
+    }
+
+    /// A V7 answer without tool calls; the template does not replay separate reasoning.
+    pub fn assistant(&self, p: &mut Pieces, text: &str) {
+        Self::v7_assistant(p, text, &[], &mut Ids::default());
+    }
+
+    fn v7_assistant(p: &mut Pieces, text: &str, called: &[&ToolCall], ids: &mut Ids) {
+        p.data(text);
+        if !called.is_empty() {
+            p.control(TOOL_CALLS);
+            calls(p, called, ids);
+        }
+        p.control(EOS).close();
+    }
+
+    pub fn cue(&self, p: &mut Pieces) {
+        p.close();
     }
 
     /// Whether each call has a `[TOOL_CALLS]` of its own.
