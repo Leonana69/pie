@@ -9,7 +9,7 @@ pub mod notation;
 
 use crate::args::Args;
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
+use crate::{ChatRequest, Message, Part, Role, Splits, Thinking, ToolChoice};
 use inferlet::pieces::{Pieces, Span};
 use inferlet::stand_in::{CHARS, literal};
 use serde_json::Value;
@@ -23,6 +23,7 @@ pub const THOUGHT: &str = "thought";
 pub const CALL_OPEN: &str = "<|tool_call>";
 pub const CALL_CLOSE: &str = "<tool_call|>";
 pub const QUOTE: &str = "<|\"|>";
+const RESPONSE_OPEN: &str = "<|tool_response>";
 
 /// Which release's template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,28 +177,15 @@ impl Variant {
     ) -> Result<(Pieces, bool), String> {
         let thinks = req.thinking == Thinking::Enabled;
         let mut p = Pieces::new();
-        p.control(BOS);
         let mut messages = req.messages.as_slice();
         let system = match messages.split_first() {
             Some((first, rest)) if first.role == Role::System => {
                 messages = rest;
-                Some(system_text(first))
+                Some(first)
             }
             _ => None,
         };
-        if thinks || system.is_some() || !req.tools.is_empty() {
-            p.control("<|turn>system\n");
-            if thinks {
-                p.control("<|think|>\n");
-            }
-            p.data(&system.unwrap_or_default());
-            for tool in &req.tools {
-                p.control("<|tool>");
-                notation::declaration(&mut p, tool)?;
-                p.control("<tool|>");
-            }
-            p.control("<turn|>\n").close();
-        }
+        self.open(&mut p, system, &req.tools, thinks)?;
 
         let skipped = req.messages.len() - messages.len();
         let last_user = messages.iter().rposition(|m| m.role == Role::User);
@@ -211,57 +199,29 @@ impl Variant {
                 continue;
             }
             let model = m.role == Role::Assistant;
-            if !(model && previous == Some(Role::Assistant)) {
-                p.control("<|turn>").control(role(m)).control("\n");
-            }
-            let preserved = req.preserve_thinking == Some(true) && !m.tool_calls.is_empty();
-            if !m.thought().is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
-                p.control(CHANNEL_OPEN)
-                    .control("thought\n")
-                    .data(m.thought())
-                    .control("\n")
-                    .control(CHANNEL_CLOSE);
-            }
+            self.start(
+                &mut p,
+                m,
+                model && previous == Some(Role::Assistant),
+                last_user.is_none_or(|user| at > user),
+                req.preserve_thinking,
+            );
             // A message's words, and whether it has none.
             let words = |p: &mut Pieces| {
-                let mut empty = true;
-                for part in &m.parts {
-                    match part {
-                        Part::Text(text) => {
-                            let text = if model {
-                                without_thoughts(text)
-                            } else {
-                                text.clone()
-                            };
-                            empty &= text.trim().is_empty();
-                            p.data(text.trim());
-                        }
-                        Part::Image(i) => {
-                            empty = false;
-                            p.span(span(spans, skipped + at, *i));
-                        }
-                        Part::Said(mark, text) => {
-                            p.push(*mark, text);
-                        }
-                        Part::Video(_) => {}
-                        Part::Audio(i) => {
-                            empty = false;
-                            p.span(span(sounds, skipped + at, *i));
-                        }
-                    }
-                }
-                empty
+                self.content(
+                    p,
+                    m,
+                    spans.get(skipped + at).map_or(&[], Vec::as_slice),
+                    sounds.get(skipped + at).map_or(&[], Vec::as_slice),
+                    Splits::Always,
+                )
             };
             called = !m.tool_calls.is_empty();
             let words_first = called && self.words_before_calls;
             if words_first {
                 words(&mut p);
             }
-            for call in &m.tool_calls {
-                p.control(CALL_OPEN);
-                notation::call(&mut p, &call.name, &call.arguments)?;
-                p.control(CALL_CLOSE);
-            }
+            self.calls(&mut p, &m.tool_calls)?;
             let results = if called {
                 let rest = &messages[at + 1..];
                 let run = rest.iter().take_while(|m| m.role == Role::Tool).count();
@@ -278,13 +238,7 @@ impl Variant {
                     .map(|call| call.name.as_str())
                     .or(result.tool_name.as_deref())
                     .unwrap_or("unknown");
-                p.control("<|tool_response>response:")
-                    .data(name)
-                    .control("{value:")
-                    .control(QUOTE)
-                    .data(&result.content)
-                    .control(QUOTE)
-                    .control("}<tool_response|>");
+                self.result(&mut p, name, &result.content, true);
             }
             let empty = words_first || words(&mut p);
 
@@ -295,14 +249,145 @@ impl Variant {
                 .find(|m| m.role != Role::Tool)
                 .map(|m| m.role);
             let goes_on = model && next == Some(Role::Assistant) && (!called || answered);
-            if called && !answered {
-                p.control("<|tool_response>");
-            } else if !goes_on && !(answered && empty && next.is_none()) {
-                p.control("<turn|>\n").close();
-            }
+            self.end(
+                &mut p,
+                called && !answered,
+                goes_on || (answered && empty && next.is_none()),
+            );
             previous = Some(m.role);
         }
 
+        let opens = self.cue(&mut p, thinks, called, answered);
+        Ok((p, opens))
+    }
+
+    /// Gemma 4's opening, shaping system text from its message parts.
+    pub fn open(
+        &self,
+        p: &mut Pieces,
+        system: Option<&Message>,
+        tools: &[String],
+        thinks: bool,
+    ) -> Result<(), String> {
+        p.control(BOS);
+        if thinks || system.is_some() || !tools.is_empty() {
+            p.control("<|turn>system\n");
+            if thinks {
+                p.control("<|think|>\n");
+            }
+            p.data(&system.map(system_text).unwrap_or_default());
+            for tool in tools {
+                p.control("<|tool>");
+                notation::declaration(p, tool)?;
+                p.control("<tool|>");
+            }
+            self.end(p, false, false);
+        }
+        Ok(())
+    }
+
+    /// The start of a Gemma 4 message, including its reasoning. The turn is
+    /// already open if it continues a preceding assistant's message.
+    pub fn start(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        continues: bool,
+        current: bool,
+        preserve: Option<bool>,
+    ) {
+        if !continues {
+            p.control("<|turn>").control(role(m)).control("\n");
+        }
+        let preserved = preserve == Some(true) && !m.tool_calls.is_empty();
+        if !m.thought().is_empty() && (preserved || current) {
+            p.control(CHANNEL_OPEN)
+                .control("thought\n")
+                .data(m.thought())
+                .control("\n")
+                .control(CHANNEL_CLOSE);
+        }
+    }
+
+    /// Calls in a Gemma 4 message, before or after its words as the variant states.
+    pub fn calls(&self, p: &mut Pieces, calls: &[crate::ToolCall]) -> Result<(), String> {
+        for call in calls {
+            p.control(CALL_OPEN);
+            notation::call(p, &call.name, &call.arguments)?;
+            p.control(CALL_CLOSE);
+        }
+        Ok(())
+    }
+
+    /// One result in Gemma 4's model turn. Set `open` false when the
+    /// preceding calling reply has already written the first result opener.
+    pub fn result(&self, p: &mut Pieces, name: &str, text: &str, open: bool) {
+        if open {
+            p.control(RESPONSE_OPEN);
+        }
+        p.control("response:")
+            .data(name)
+            .control("{value:")
+            .control(QUOTE)
+            .data(text)
+            .control(QUOTE)
+            .control("}<tool_response|>");
+    }
+
+    /// Gemma 4's message content, before calls or after results.
+    /// Reports whether the template regards it as empty. Spans are this message's pictures and clips.
+    /// The caller states whether the answer contains inline reasoning.
+    pub fn content(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        spans: &[Span],
+        sounds: &[Span],
+        splits: Splits,
+    ) -> bool {
+        let strip = m.role == Role::Assistant
+            && (splits == Splits::Always || (splits == Splits::Unstated && m.reasoning.is_none()));
+        let mut empty = true;
+        for part in &m.parts {
+            match part {
+                Part::Text(text) => {
+                    let text = if strip {
+                        without_thoughts(text)
+                    } else {
+                        text.clone()
+                    };
+                    empty &= text.trim().is_empty();
+                    p.data(text.trim());
+                }
+                Part::Image(i) => {
+                    empty = false;
+                    p.span(spans.get(*i).cloned().unwrap_or_default());
+                }
+                Part::Said(mark, text) => {
+                    p.push(*mark, text);
+                }
+                Part::Video(_) => {}
+                Part::Audio(i) => {
+                    empty = false;
+                    p.span(sounds.get(*i).cloned().unwrap_or_default());
+                }
+            }
+        }
+        empty
+    }
+
+    /// Gemma 4's turn end. Calls waiting on results open the response;
+    /// consecutive model messages or an empty reply after results stay open.
+    pub fn end(&self, p: &mut Pieces, waiting: bool, goes_on: bool) {
+        if waiting {
+            p.control(RESPONSE_OPEN);
+        } else if !goes_on {
+            p.control("<turn|>\n").close();
+        }
+    }
+
+    /// Gemma 4's generation cue, reporting whether it opens a thought channel.
+    pub fn cue(&self, p: &mut Pieces, thinks: bool, called: bool, answered: bool) -> bool {
         if !called {
             p.control("<|turn>model\n");
             if !thinks && self.thought_cue {
@@ -312,9 +397,9 @@ impl Variant {
             }
         } else if answered && thinks {
             p.control(CHANNEL_OPEN).control("thought\n");
-            return Ok((p, true));
+            return true;
         }
-        Ok((p, false))
+        false
     }
 
     /// The grammar a forced call is held to: calls to the tools named, a
