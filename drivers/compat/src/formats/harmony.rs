@@ -8,7 +8,7 @@ pub mod demux;
 pub mod forced;
 
 use crate::tools::schema::{tojson, truthy};
-use crate::{ChatRequest, Effort, Message, Role, ToolCall};
+use crate::{ChatRequest, Effort, Message, Role, Splits, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
 use serde_json::Value;
@@ -40,20 +40,22 @@ pub fn read_args(args: &Value) -> Result<(), String> {
 
 /// The level written for what the request asks. The release has three; one
 /// past `high` is `high`.
-fn effort(req: &ChatRequest) -> &'static str {
-    match req.effort {
+fn effort(effort: Option<Effort>) -> &'static str {
+    match effort {
         Some(Effort::Low) => "low",
         None | Some(Effort::Medium) => "medium",
         Some(Effort::High | Effort::Xhigh) => "high",
     }
 }
 
-/// The conversation and the cue, dated by `time` (Unix seconds).
-pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
-    if req.messages.iter().any(|m| !m.images.is_empty()) {
-        return Err("this model takes no pictures".into());
-    }
-    let mut p = Pieces::new();
+/// The dated system and optional developer message.
+pub fn open(
+    p: &mut Pieces,
+    developer: &str,
+    tools: &[String],
+    level: Option<Effort>,
+    time: u64,
+) -> Result<(), String> {
     let (year, month, day) = ymd(time);
     p.control(START)
         .control("system")
@@ -65,29 +67,40 @@ pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
              Reasoning: {}\n\n\
              # Valid channels: analysis, commentary, final. Channel must be included for every \
              message.",
-            effort(req)
+            effort(level)
         ));
-    if !req.tools.is_empty() {
+    if !tools.is_empty() {
         p.control("\nCalls to these tools must go to the commentary channel: 'functions'.");
     }
     p.control(END).close();
 
-    let (developer, turns) = match req.messages.split_first() {
-        Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
-        _ => ("", req.messages.as_slice()),
-    };
-    if !developer.is_empty() || !req.tools.is_empty() {
+    if !developer.is_empty() || !tools.is_empty() {
         p.control(START).control("developer").control(MESSAGE);
         if !developer.is_empty() {
             p.control("# Instructions\n\n")
                 .data(developer)
                 .control("\n\n");
         }
-        if !req.tools.is_empty() {
-            p.control("# Tools\n\n").data(&namespace(&req.tools)?);
+        if !tools.is_empty() {
+            p.control("# Tools\n\n").data(&namespace(tools)?);
         }
         p.control(END).close();
     }
+
+    Ok(())
+}
+
+/// The conversation and the cue, dated by `time` (Unix seconds).
+pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
+    if req.messages.iter().any(|m| !m.images.is_empty()) {
+        return Err("this model takes no pictures".into());
+    }
+    let mut p = Pieces::new();
+    let (developer, turns) = match req.messages.split_first() {
+        Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
+        _ => ("", req.messages.as_slice()),
+    };
+    open(&mut p, developer, &req.tools, req.effort, time)?;
 
     // The calls the results answer: the latest message's, and how many
     // results have followed it.
@@ -97,50 +110,75 @@ pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
         match m.role {
             // The template writes the first system message alone.
             Role::System => continue,
-            Role::User => {
-                p.control(START).control("user").control(MESSAGE);
-                p.data(&m.content).control(END);
-            }
+            Role::User => user(&mut p, &m.content),
             Role::Tool => {
                 let call = answered(calls, results, m).ok_or("a tool's result follows no call")?;
                 results += 1;
-                p.control(START).control(NAMESPACE).data(&call.name);
-                p.control(" to=assistant<|channel|>commentary")
-                    .control(MESSAGE)
-                    .data(&Value::String(m.content.clone()).to_string())
-                    .control(END);
+                result(&mut p, &call.name, &m.content);
             }
             Role::Assistant => {
-                plain(&m.content)?;
-                plain(m.thought())?;
                 (calls, results) = (m.tool_calls.as_slice(), 0);
-                if calls.is_empty() {
-                    on_channel(&mut p, "final", &m.content);
-                } else {
-                    // An answer since leaves the thinking behind its calls unsaid.
-                    let answered = turns[at + 1..]
+                // An answer since leaves the thinking behind its calls unsaid.
+                let answered = !calls.is_empty()
+                    && turns[at + 1..]
                         .iter()
                         .any(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
-                    if !answered {
-                        thinking(&mut p, m);
-                    }
-                }
-                // Every call, each as the template writes one: it writes the
-                // first alone, which leaves the others' results without theirs.
-                for call in calls {
-                    p.control(START).control("assistant to=").control(NAMESPACE);
-                    p.data(&call.name)
-                        .control("<|channel|>commentary json")
-                        .control(MESSAGE)
-                        .data(&tojson(&arguments(&call.name, &call.arguments)?))
-                        .control("<|call|>");
-                }
+                assistant(&mut p, m, answered, Splits::Always)?;
             }
         }
-        p.close();
     }
-    p.control(START).control("assistant");
+    cue(&mut p);
     Ok(p)
+}
+
+pub fn user(p: &mut Pieces, text: &str) {
+    p.control(START).control("user").control(MESSAGE);
+    p.data(text).control(END).close();
+}
+
+/// The result's function name is the name of the call the caller matched it to.
+pub fn result(p: &mut Pieces, name: &str, text: &str) {
+    p.control(START).control(NAMESPACE).data(name);
+    p.control(" to=assistant<|channel|>commentary")
+        .control(MESSAGE)
+        .data(&Value::String(text.to_string()).to_string())
+        .control(END)
+        .close();
+}
+
+/// The caller knows whether a final answer follows this turn's calls,
+/// and whether the separately supplied answer may quote a channel marker.
+pub fn assistant(
+    p: &mut Pieces,
+    m: &Message,
+    answered: bool,
+    splits: Splits,
+) -> Result<(), String> {
+    if splits == Splits::Always || (splits == Splits::Unstated && m.reasoning.is_none()) {
+        plain(&m.content)?;
+        plain(m.thought())?;
+    }
+    if m.tool_calls.is_empty() {
+        on_channel(p, "final", &m.content);
+    } else if !answered {
+        thinking(p, m);
+    }
+    // Every call, each as the template writes one: it writes the
+    // first alone, which leaves the others' results without theirs.
+    for call in &m.tool_calls {
+        p.control(START).control("assistant to=").control(NAMESPACE);
+        p.data(&call.name)
+            .control("<|channel|>commentary json")
+            .control(MESSAGE)
+            .data(&tojson(&arguments(&call.name, &call.arguments)?))
+            .control("<|call|>");
+    }
+    p.close();
+    Ok(())
+}
+
+pub fn cue(p: &mut Pieces) {
+    p.control(START).control("assistant");
 }
 
 /// The call `result` answers: the one it names, else the next in order.
