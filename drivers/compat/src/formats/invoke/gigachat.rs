@@ -4,7 +4,7 @@
 //! TypeScript in a turn of their own; each past assistant turn with a
 //! thinking block; and a turn's results in the order of its calls.
 
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::Value;
 
@@ -23,7 +23,8 @@ pub const SHAPE: Shape = Shape {
 
 pub const BOS: &str = "<s>";
 const ROLE_END: &str = "<|role_sep|>\n";
-const END: &str = "<|message_sep|>\n\n";
+/// The separator after a generated turn, in place of the stop token.
+pub const END: &str = "<|message_sep|>\n\n";
 const DEFAULT_SYSTEM: &str = "Ты — GigaChat 4. Соответствуешь законодательству Российской Федерации. Ограничение знаний: ноябрь, 2026 год.";
 
 /// Whether the template writes a cue: it writes none past an assistant's
@@ -37,39 +38,20 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let off = req.thinking == Thinking::Disabled;
     let mut p = Pieces::new();
     let (system, rest) = super::split_system(req);
-    p.control(BOS).control("system").control(ROLE_END);
-    match system {
-        Some(system) => p.data(system),
-        None => p.control(DEFAULT_SYSTEM),
-    };
-    p.control(END);
-    if !req.tools.is_empty() {
-        p.control("function descriptions")
-            .control(ROLE_END)
-            .data(&declared(&req.tools)?)
-            .control("\n\n")
-            .control(END);
-    }
+    open(&mut p, system, &req.tools)?;
     // The calls of the assistant turn last written with any.
     let mut called: &[crate::ToolCall] = &[];
     let mut at = 0;
     while let Some(m) = rest.get(at) {
         match m.role {
-            Role::System | Role::User => {
-                p.control(if m.role == Role::User {
-                    "user"
-                } else {
-                    "system"
-                })
-                .control(ROLE_END)
-                .data(&m.content);
-            }
+            Role::System => text_turn(&mut p, "system", &m.content),
+            Role::User => user(&mut p, &m.content),
             Role::Assistant => {
                 if !m.tool_calls.is_empty() {
                     ids(&m.tool_calls, rest.get(at + 1))?;
                     called = &m.tool_calls;
                 }
-                assistant(&mut p, m, off)?;
+                assistant_turn(&mut p, m, !off, Splits::Always)?;
             }
             Role::Tool => {
                 let run = rest[at..].iter().take_while(|m| m.role == Role::Tool);
@@ -84,21 +66,63 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
                         .data(&m.content)
                         .control("</function_response>");
                 }
+                p.control(END);
                 at += run.len() - 1;
             }
         }
-        p.control(END);
         at += 1;
     }
     if cues(req) {
-        speak(&mut p);
-        if off {
-            p.control("</think>\n\n");
-        }
+        cue(&mut p, !off);
     } else {
         p.close();
     }
     Ok(p)
+}
+
+pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) -> Result<(), String> {
+    p.control(BOS).control("system").control(ROLE_END);
+    match system {
+        Some(system) => p.data(system),
+        None => p.control(DEFAULT_SYSTEM),
+    };
+    p.control(END);
+    if !tools.is_empty() {
+        p.control("function descriptions")
+            .control(ROLE_END)
+            .data(&declared(tools)?)
+            .control("\n\n")
+            .control(END);
+    }
+    Ok(())
+}
+
+fn text_turn(p: &mut Pieces, role: &str, text: &str) {
+    p.control(role).control(ROLE_END).data(text).control(END);
+}
+
+pub fn user(p: &mut Pieces, text: &str) {
+    text_turn(p, "user", text);
+}
+
+/// The caller decides whether to retain the past thought independently of the next cue,
+/// and whether the answer's literal thinking markers are data.
+pub fn assistant_turn(
+    p: &mut Pieces,
+    m: &Message,
+    kept: bool,
+    splits: Splits,
+) -> Result<(), String> {
+    assistant(p, m, kept, splits)?;
+    p.control(END);
+    Ok(())
+}
+
+pub fn cue(p: &mut Pieces, thinking: bool) {
+    speak(p);
+    if !thinking {
+        p.control("</think>\n\n");
+    }
 }
 
 /// Opens an assistant turn's thinking block. That is the one special token a
@@ -194,14 +218,19 @@ fn results<'a>(
 
 /// An assistant turn up to its separator: its thinking, text and calls, a
 /// blank line between.
-fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
+fn assistant(p: &mut Pieces, m: &Message, kept: bool, splits: Splits) -> Result<(), String> {
     speak(p);
-    if !off {
+    if kept {
         p.data(m.thought());
     }
     p.control("</think>");
     if !m.content.is_empty() {
-        p.control("\n\n").answer(&m.content, "<think>", "</think>");
+        p.control("\n\n");
+        match splits {
+            Splits::Never => p.data(&m.content),
+            Splits::Unstated if m.reasoning.is_some() => p.data(&m.content),
+            _ => p.answer(&m.content, "<think>", "</think>"),
+        };
     }
     if m.tool_calls.is_empty() {
         return Ok(());
