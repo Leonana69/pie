@@ -208,6 +208,7 @@ pub fn lacked(program: &poem::star::Program, weights: &Path) -> Result<Vec<(Stri
 enum Place<'a> {
     File(PathBuf),
     Shifted(PathBuf),
+    Resplit(PathBuf, &'a str),
     VocabMerges {
         vocab: PathBuf,
         merges: PathBuf,
@@ -245,6 +246,10 @@ fn find<'a>(candidates: &'a [String], weights: &Path) -> Result<Option<Place<'a>
             Candidate::Shifted(relative) => {
                 let path = dir.join(relative);
                 path.is_file().then_some(Place::Shifted(path))
+            }
+            Candidate::Resplit { file, split } => {
+                let path = dir.join(file);
+                path.is_file().then_some(Place::Resplit(path, split))
             }
             Candidate::VocabMerges { vocab, merges } => {
                 let (vocab, merges) = (dir.join(vocab), dir.join(merges));
@@ -286,6 +291,12 @@ impl Place<'_> {
         match self {
             Place::File(path) => Tokenizer::from_spec_file(spec, path),
             Place::Shifted(path) => Tokenizer::from_spec_file(&spec.at_the_models_ids()?, path),
+            Place::Resplit(path, older) => {
+                let json =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                Tokenizer::from_spec(spec, Source::HfJsonResplit { json: &json, older })
+                    .with_context(|| format!("reading {}", path.display()))
+            }
             Place::VocabMerges { vocab, merges } => Tokenizer::from_spec_pair(spec, vocab, merges),
             Place::CharMap { file, key } => Tokenizer::from_spec_char_map(spec, file, key),
             Place::GgufJson { gguf, key, json } => {
@@ -310,7 +321,7 @@ impl Place<'_> {
     /// What tells `tokenizer`, read from here, from another: the bytes of a
     /// `tokenizer.json`, else what an artifact would carry of it.
     fn identity(&self, tokenizer: &Tokenizer) -> Result<Vec<u8>> {
-        if let Place::File(path) = self
+        if let Place::File(path) | Place::Resplit(path, _) = self
             && path
                 .file_name()
                 .is_some_and(|name| name == "tokenizer.json")
@@ -760,6 +771,42 @@ mod tests {
 
     fn candidates(list: &[&str]) -> Vec<String> {
         list.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn an_explicit_older_split_is_read_with_the_model_s_split() {
+        const OLDER: &str = r"\p{L}|\p{N}|\s+|[^\s\p{L}\p{N}]+";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&tokenizer_json()).unwrap();
+        json["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = OLDER.into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let read_with = |candidate: &str| read(&spec(), &candidates(&[candidate]), dir.path());
+
+        assert!(read_with("tokenizer.json").is_err());
+        let candidate = format!("resplit:tokenizer.json:{OLDER}");
+        let tokenizer = read_with(&candidate).unwrap();
+        assert!(tokenizer.encode("abc ab<|end|>") == [257, 32, 256, 258]);
+        assert!(read_with(r"resplit:tokenizer.json:\p{N}").is_err());
+        std::fs::write(&path, tokenizer_json()).unwrap();
+        let ordinary = read_with("tokenizer.json").unwrap();
+        let opted_in = read_with(&candidate).unwrap();
+        assert!(ordinary.encode("abc ab<|end|>") == opted_in.encode("abc ab<|end|>"));
+    }
+
+    #[test]
+    fn the_qwen35_importer_names_the_older_qwen_split() {
+        let source = poem::star::Source::dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models"));
+        let older = poem::star::Program::open(&source, "qwen3.poem").unwrap();
+        let program = poem::star::Program::open(&source, "qwen35.poem").unwrap();
+        let Kind::ByteBpe {
+            split: Some(split), ..
+        } = &older.tokenizers()["tokenizer"].0.kind
+        else {
+            panic!("Qwen 3 has a byte BPE split");
+        };
+        let candidate = format!("resplit:tokenizer.json:{}", split.one().unwrap());
+        assert_eq!(program.tokenizers()["tokenizer"].1[0], candidate);
     }
 
     #[test]
