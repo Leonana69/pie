@@ -6,7 +6,7 @@
 
 use crate::args::Args;
 use crate::tools::schema::{arguments, tojson, typed};
-use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Role, Splits, Thinking};
 use inferlet::pieces::{Mark, Pieces, answer};
 use serde_json::{Map, Value};
 
@@ -116,8 +116,8 @@ impl Variant {
 
     /// What the last user's message ends on: the switch, where the effort
     /// asked for is the switch's or below. More, or none, is the default.
-    fn effort(&self, req: &ChatRequest) -> &'static str {
-        match (self.effort_switch, req.effort) {
+    fn effort(&self, effort: Option<Effort>) -> &'static str {
+        match (self.effort_switch, effort) {
             (Some(EffortSwitch::Low), Some(Effort::Low)) => "\n\n{reasoning effort: low}",
             (Some(EffortSwitch::Medium), Some(Effort::Low | Effort::Medium)) => {
                 "\n\n{reasoning effort: efficient}"
@@ -136,65 +136,89 @@ impl Variant {
             Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
             _ => ("", req.messages.as_slice()),
         };
+        self.open(&mut p, system, &req.tools)?;
+        let last_user = turns.iter().rposition(|m| m.role == Role::User);
+        for (at, m) in turns.iter().enumerate() {
+            match m.role {
+                Role::System | Role::User => {
+                    self.text(&mut p, m, req.effort.filter(|_| last_user == Some(at)))
+                }
+                Role::Tool => self.result(
+                    &mut p,
+                    &m.content,
+                    at == 0 || turns[at - 1].role != Role::Tool,
+                    turns.get(at + 1).is_none_or(|m| m.role != Role::Tool),
+                ),
+                Role::Assistant => self.assistant(
+                    &mut p,
+                    m,
+                    last_user.is_none_or(|last| at >= last),
+                    Splits::Always,
+                )?,
+            }
+        }
+        self.cue(&mut p, self.cue_opens(req));
+        Ok(p)
+    }
+
+    /// The opening system turn and its tools.
+    pub fn open(&self, p: &mut Pieces, system: &str, tools: &[String]) -> Result<(), String> {
         p.control(TURN).control("system\n").data(system);
-        if !req.tools.is_empty() {
+        if !tools.is_empty() {
             if !system.is_empty() {
                 p.control("\n\n");
             }
             p.control(TOOLS_HEAD);
-            for tool in &req.tools {
+            for tool in tools {
                 let tool: Value = serde_json::from_str(tool).map_err(|e| format!("a tool: {e}"))?;
                 p.control("\n").data(&described(&tool));
             }
             p.control(TOOLS_TAIL);
         }
         p.control(TURN_END).close();
+        Ok(())
+    }
 
-        let last_user = turns.iter().rposition(|m| m.role == Role::User);
-        for (at, m) in turns.iter().enumerate() {
-            match m.role {
-                Role::System | Role::User => {
-                    let role = if m.role == Role::User {
-                        "user\n"
-                    } else {
-                        "system\n"
-                    };
-                    p.control(TURN).control(role);
-                    p.data(&m.content);
-                    if last_user == Some(at) {
-                        p.control(self.effort(req));
-                    }
-                    p.control(TURN_END).close();
-                }
-                Role::Tool => {
-                    // Results in a row are one turn.
-                    if at == 0 || turns[at - 1].role != Role::Tool {
-                        p.control(TURN).control(if self.keeps_reasoning {
-                            "tool\n"
-                        } else {
-                            "user\n"
-                        });
-                    }
-                    p.control("<tool_response>\n")
-                        .data(&m.content)
-                        .control("\n</tool_response>\n");
-                    if turns.get(at + 1).is_none_or(|m| m.role != Role::Tool) {
-                        p.control(TURN_END).close();
-                    }
-                }
-                Role::Assistant => {
-                    let past = !self.keeps_reasoning && last_user.is_some_and(|last| at < last);
-                    self.assistant(&mut p, m, past)?;
-                }
-            }
+    /// A system or user turn. Only the last user receives the requested effort.
+    pub fn text(&self, p: &mut Pieces, m: &Message, effort: Option<Effort>) {
+        let role = if m.role == Role::User {
+            "user\n"
+        } else {
+            "system\n"
+        };
+        p.control(TURN).control(role);
+        p.data(&m.content);
+        if m.role == Role::User {
+            p.control(self.effort(effort));
         }
+        p.control(TURN_END).close();
+    }
+
+    /// One result, marking the first and last of its consecutive group.
+    pub fn result(&self, p: &mut Pieces, text: &str, first: bool, last: bool) {
+        if first {
+            p.control(TURN).control(if self.keeps_reasoning {
+                "tool\n"
+            } else {
+                "user\n"
+            });
+        }
+        p.control("<tool_response>\n")
+            .data(text)
+            .control("\n</tool_response>\n");
+        if last {
+            p.control(TURN_END).close();
+        }
+    }
+
+    /// The generation cue, with the caller's thinking choice.
+    pub fn cue(&self, p: &mut Pieces, thinking: bool) {
         p.control(TURN).control("assistant\n");
-        if self.cue_opens(req) {
+        if thinking {
             p.control(self.think_open());
         } else {
             p.control(NO_THOUGHT);
         }
-        Ok(p)
     }
 
     fn think_open(&self) -> &'static str {
@@ -205,9 +229,19 @@ impl Variant {
         }
     }
 
-    /// An assistant's turn; one `past` a later user's has its reasoning cut.
-    fn assistant(&self, p: &mut Pieces, m: &Message, past: bool) -> Result<(), String> {
-        let parts = if !m.thought().trim().is_empty() {
+    /// An assistant turn; `current` is false before a later user, and `splits` says whether the answer contains inline reasoning.
+    pub fn assistant(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        current: bool,
+        splits: Splits,
+    ) -> Result<(), String> {
+        let past = !self.keeps_reasoning && !current;
+        let splits =
+            splits == Splits::Always || (splits == Splits::Unstated && m.reasoning.is_none());
+        let has_thought = !m.thought().trim().is_empty();
+        let parts = if has_thought {
             let close = if self.tight_reasoning {
                 "</think>"
             } else {
@@ -224,16 +258,23 @@ impl Variant {
                 (Mark::Control, close),
                 (Mark::Data, content),
             ]
-        } else if m.content.contains(THINK_OPEN) || m.content.contains(THINK_CLOSE) {
+        } else if splits && (m.content.contains(THINK_OPEN) || m.content.contains(THINK_CLOSE)) {
             answer(&m.content, THINK_OPEN, THINK_CLOSE)
         } else {
             vec![(Mark::Control, NO_THOUGHT), (Mark::Data, &m.content)]
         };
         let said: String = parts.iter().map(|(_, text)| *text).collect();
+        let after = if splits {
+            said.rsplit_once(THINK_CLOSE).map(|(_, answer)| answer)
+        } else {
+            let trailing = parts.last().unwrap().1.len();
+            let gap = usize::from(has_thought && !self.tight_reasoning);
+            Some(&said[said.len() - trailing - gap..])
+        };
         p.control(TURN).control("assistant\n");
         if m.tool_calls.is_empty() {
-            match said.rsplit_once(THINK_CLOSE) {
-                Some((_, answer)) if past && said.contains(THINK_OPEN) => {
+            match after {
+                Some(answer) if past && said.contains(THINK_OPEN) => {
                     p.control(NO_THOUGHT).data(answer.trim_end());
                 }
                 _ => trimmed(p, parts),
@@ -242,8 +283,8 @@ impl Variant {
             return Ok(());
         }
         if past {
-            let answer = match (said.rsplit_once(THINK_CLOSE), said.split_once(THINK_OPEN)) {
-                (Some((_, answer)), _) => answer,
+            let answer = match (after, said.split_once(THINK_OPEN)) {
+                (Some(answer), _) => answer,
                 (None, Some((ahead, _))) => ahead,
                 (None, None) => &said,
             };
