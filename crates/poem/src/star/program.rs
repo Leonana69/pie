@@ -2066,6 +2066,18 @@ impl Program {
         ))
     }
 
+    /// The tensors of a release the importer reads, in any layout it reads
+    /// one in, each with a weight that reads it. No checkpoint is read; the
+    /// importer says it.
+    pub fn released(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        let (leaves, _) = self.surveyed(crate::import::lay::Shapes::new(), false)?;
+        Ok((leaves.into_iter())
+            .flat_map(|(weight, (_, names, _))| {
+                (names.into_iter()).map(move |name| (name, weight.clone()))
+            })
+            .collect())
+    }
+
     /// Where adapters trained on a release's tensors `shapes` correct this
     /// program: each `linear` read of any of them, and of which rows and
     /// columns. No checkpoint is read; the importer says it.

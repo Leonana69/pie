@@ -42,6 +42,10 @@ pub struct Adapter {
     pub targets: Vec<String>,
     /// Its rank, where it has one.
     pub rank: Option<u64>,
+    /// The models installed that take it whole, where none was named to check
+    /// it against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 /// One local check's answer.
@@ -204,7 +208,7 @@ fn configured_platform(doc: &str) -> Result<Option<Engine>> {
     parse_engine(kind).map(Some)
 }
 
-/// Checks a local checkpoint/adapter directory or packed `.zt` artifact at
+/// Checks a local checkpoint/adapter directory, LoRA file or packed `.zt` artifact at
 /// `source`: a `.zt` as the architecture `arch` serves it.
 pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -> Result<Checked> {
     runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -216,8 +220,13 @@ pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -
     {
         return Ok(of_zt_file(source, path, engine, arch));
     }
+    if runtime::adapters::Adapter::is_one(path) {
+        return Ok(adapter(source, path, engine, arch));
+    }
     if !path.is_dir() {
-        bail!("{source}: expected a local checkpoint/adapter directory or `.zt` artifact");
+        bail!(
+            "{source}: expected a local checkpoint/adapter directory, `.zt` artifact or LoRA file"
+        );
     }
     Ok(of_folder(source, path, engine, arch))
 }
@@ -368,9 +377,6 @@ fn of_folder(
     engine: Engine,
     arch: Option<&runtime::arch::Arch>,
 ) -> Checked {
-    if runtime::adapters::Adapter::is_one(dir) {
-        return peft(source, dir, engine, arch);
-    }
     if !dir.join("config.json").is_file() {
         let zts = checkpoint::file::read::discover_zt_files(dir);
         if let [only] = zts.as_slice() {
@@ -657,17 +663,31 @@ fn quantization_words(quantization: &serde_json::Value) -> String {
     }
 }
 
-/// The LoRA adapter in `dir`, read as a server reads one; and, where `arch`
+/// The LoRA adapter at `path`, read as a server reads one; and, where `arch`
 /// names the model it is to ride on, laid onto that model.
-fn peft(source: &str, dir: &Path, engine: Engine, arch: Option<&runtime::arch::Arch>) -> Checked {
+fn adapter(
+    source: &str,
+    path: &Path,
+    engine: Engine,
+    arch: Option<&runtime::arch::Arch>,
+) -> Checked {
     let checked = blank(source, Kind::Adapter);
-    let read = match runtime::adapters::Adapter::read(dir) {
+    let read = match runtime::adapters::Adapter::read(path) {
         Ok(read) => read,
         Err(why) => return unsupported(checked, &why.0),
     };
     let mut targets: Vec<String> = (read.modules())
-        .filter_map(|module| module.rsplit('.').next())
-        .map(str::to_string)
+        .map(|module| match module.rsplit_once('.') {
+            Some((_, leaf)) => leaf.to_string(),
+            // (a trainer's flat name: its layers told as one)
+            None => (module.split('_'))
+                .map(|word| match word.parse::<usize>() {
+                    Ok(_) => "*",
+                    Err(_) => word,
+                })
+                .collect::<Vec<_>>()
+                .join("_"),
+        })
         .collect();
     targets.sort_unstable();
     targets.dedup();
@@ -677,6 +697,7 @@ fn peft(source: &str, dir: &Path, engine: Engine, arch: Option<&runtime::arch::A
             kind: "lora".to_string(),
             targets,
             rank: Some(read.rank() as u64),
+            models: Vec::new(),
         }),
         ..checked
     };
@@ -685,8 +706,16 @@ fn peft(source: &str, dir: &Path, engine: Engine, arch: Option<&runtime::arch::A
         return unsupported(checked, &format!("the {engine} engine serves no adapters"));
     }
     let Some(arch) = arch else {
+        let models = read.models();
         checked.verdict = Verdict::Ready;
-        checked.unchecked = Some("whether its base model takes it: name that by `--arch`".into());
+        if models.is_empty() {
+            checked.unchecked = Some(
+                "whether its base model takes it: no model installed does as its releases are \
+                 named; name one by `--arch` to read why"
+                    .into(),
+            );
+        }
+        checked.adapter.as_mut().expect("set above").models = models;
         return checked;
     };
     checked.package = Some(arch.stem().to_string());

@@ -106,16 +106,21 @@ def checkpoints_of(c):
             return "dit."
         return ""
 
-    def read_text(reads, m, prefixes):
+    def read_text(reads, m, prefixes, unet):
         for p in prefixes:
             for model in ["text_model.", ""]:
                 if has(p + model + "embeddings.token_embedding.weight"):
                     read_clip(reads, m.te, p, model)
                     return
 
+        # (no checkpoint is at hand, as where a LoRA's layers are found: as a
+        # pipeline holds it. A bare U-Net, which is one, holds none.)
+        if not has(unet):
+            read_clip(reads, m.te, prefixes[0])
+
     def read_pipeline(reads, m):
         read_unet(reads, m.unet, diffusers_names(unet_prefix()))
-        read_text(reads, m, ["te.", "text_encoder."])
+        read_text(reads, m, ["te.", "text_encoder."], unet_prefix() + "conv_in.weight")
         if has_prefix("vae."):
             read_vae(reads, m.vae, "vae.")
 
@@ -126,7 +131,7 @@ def checkpoints_of(c):
             what = OTHER_INPUTS.get(channels, "is no plain Stable Diffusion 1.5")
             fail("this checkpoint's U-Net reads {} channels where this program gives it {}: it {}".format(channels, c.latent_ch, what))
         read_unet(reads, m.unet, stability_names(at.unet, m.unet))
-        read_text(reads, m, [at.te])
+        read_text(reads, m, [at.te], at.unet + "input_blocks.0.0.weight")
         if has_prefix(at.vae):
             read_vae(reads, m.vae, at.vae)
 

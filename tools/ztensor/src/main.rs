@@ -70,7 +70,7 @@ enum Command {
         args: Vec<String>,
     },
 
-    /// Check whether a local checkpoint or adapter directory is supported by the catalog: exits 1
+    /// Check whether a local checkpoint, adapter directory or LoRA file is supported by the catalog: exits 1
     /// where nothing serves it.
     Check(CheckArgs),
 
@@ -184,7 +184,7 @@ pub struct ImportArgs {
 
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// Local checkpoint/adapter directory or `.zt` serving artifact.
+    /// Local checkpoint/adapter directory, LoRA file or `.zt` serving artifact.
     #[arg(required_unless_present = "many")]
     pub source: Option<String>,
 
@@ -300,6 +300,9 @@ impl ui::Report for CheckedReport {
             Verdict::Unsupported => "unsupported",
         };
         println!("{}: {verdict}", self.0.source);
+        let models = (self.0.adapter.iter()).flat_map(|adapter| &adapter.models);
+        let models: Vec<&str> = models.map(String::as_str).collect();
+        let taken_by = (!models.is_empty()).then(|| models.join(", "));
         for (label, value) in [
             ("deployment", self.0.deployment.clone()),
             ("backend", self.0.backend.clone()),
@@ -307,6 +310,7 @@ impl ui::Report for CheckedReport {
             ("stale", self.0.stale.clone()),
             ("package", self.0.package.clone()),
             ("base", self.0.base.clone()),
+            ("taken by", taken_by),
             ("reason", self.0.reason.clone()),
             ("unchecked", self.0.unchecked.clone()),
         ] {

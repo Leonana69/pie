@@ -1,7 +1,7 @@
-//! LoRA adapters as Hugging Face PEFT writes them: a folder's
-//! `adapter_config.json` and its tensors, read onto the `linear`s of the
-//! program that serves their base model; and those of a method of one's own
-//! ([`own`]).
+//! LoRA adapters as Hugging Face PEFT writes them, a folder's
+//! `adapter_config.json` and its tensors, or as a diffusion model's trainer
+//! does, one file ([`trained`]), read onto the `linear`s of the program that
+//! serves their base model; and those of a method of one's own ([`own`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,8 +16,9 @@ pub use crate::catalog::Refused;
 pub use own::method;
 
 mod own;
+mod trained;
 
-/// A PEFT folder's adapter: what it adds to each module it was trained on.
+/// An adapter: what it adds to each module it was trained on.
 #[derive(Debug, Clone)]
 pub struct Adapter {
     /// The model it says it was trained on.
@@ -26,6 +27,9 @@ pub struct Adapter {
     pub identity: [u8; 32],
     /// Whether its modules hold their weights input by output.
     turned: bool,
+    /// Whether its modules go by their trainer's names, each to be found among
+    /// the tensors a release holds ([`trained::released`]).
+    trained: bool,
     modules: BTreeMap<String, Module>,
 }
 
@@ -92,7 +96,7 @@ pub fn clear() {
     *SERVED.write().expect("the adapters' lock is poisoned") = None;
 }
 
-/// An adapter asked for: the name requests ask for it by, its folder, and,
+/// An adapter asked for: the name requests ask for it by, its folder or file, and,
 /// where that is not LoRA as PEFT writes it, the method it is of
 /// ([`method`]) and the rank its banks are shaped at.
 #[derive(Debug, Clone, Copy)]
@@ -184,19 +188,31 @@ fn refused(dir: &Path, why: impl std::fmt::Display) -> Refused {
 }
 
 impl Adapter {
-    /// Whether `dir` is a PEFT folder.
+    /// Whether `path` is a PEFT folder, or a file that holds an adapter alone.
     #[must_use]
-    pub fn is_one(dir: &Path) -> bool {
-        dir.join("adapter_config.json").is_file()
+    pub fn is_one(path: &Path) -> bool {
+        if path.is_dir() {
+            return path.join("adapter_config.json").is_file();
+        }
+        path.extension().is_some_and(|ext| ext == "safetensors")
+            && safetensors(path).is_ok_and(|source| trained::is_one(source.names()))
     }
 
-    /// The adapter in the folder `dir`.
+    /// The adapter in the folder, or the file, `path`.
     ///
     /// # Errors
     ///
-    /// A folder that does not read, or one whose adapter is more than low-rank
+    /// One that does not read, or whose adapter is more than low-rank
     /// corrections of matrix products: each such thing is named.
-    pub fn read(dir: &Path) -> Result<Adapter, Refused> {
+    pub fn read(path: &Path) -> Result<Adapter, Refused> {
+        if path.is_dir() {
+            return Adapter::read_folder(path);
+        }
+        let source = safetensors(path).map_err(|why| refused(path, why))?;
+        trained::read(path, &source)
+    }
+
+    fn read_folder(dir: &Path) -> Result<Adapter, Refused> {
         let config = std::fs::read(dir.join("adapter_config.json"))
             .map_err(|e| refused(dir, format!("its adapter_config.json: {e}")))?;
         let config: Value = serde_json::from_slice(&config)
@@ -222,33 +238,12 @@ impl Adapter {
             halves.entry(module.to_string()).or_default()[half] = Some(matrix);
         }
         let mut modules = BTreeMap::new();
-        let mut hasher = blake3::Hasher::new();
         for (name, halves) in halves {
             let [Some(a), Some(b)] = halves else {
                 return Err(refused(dir, format!("`{name}` holds one half of a pair")));
             };
-            if a.rows != b.cols || a.rows == 0 {
-                return Err(refused(
-                    dir,
-                    format!("`{name}` is of rank {} and of rank {}", a.rows, b.cols),
-                ));
-            }
             let scale = scales.of_module(&name, a.rows);
-            let module = Module {
-                rank: a.rows,
-                inputs: a.cols,
-                outputs: b.rows,
-                a: a.values,
-                b: b.values.into_iter().map(|x| x * scale).collect(),
-            };
-            hasher.update(&(name.len() as u64).to_le_bytes());
-            hasher.update(name.as_bytes());
-            for extent in [module.rank, module.inputs, module.outputs] {
-                hasher.update(&(extent as u64).to_le_bytes());
-            }
-            for value in module.a.iter().chain(&module.b) {
-                hasher.update(&value.to_le_bytes());
-            }
+            let module = Module::of(&name, a, b, scale).map_err(|why| refused(dir, why))?;
             modules.insert(name, module);
         }
         if modules.is_empty() {
@@ -259,8 +254,9 @@ impl Adapter {
                 .as_str()
                 .filter(|base| !base.is_empty())
                 .map(str::to_string),
-            identity: hasher.finalize().into(),
+            identity: hashed(&modules),
             turned: config["fan_in_fan_out"].as_bool().unwrap_or(false),
+            trained: false,
             modules,
         })
     }
@@ -276,6 +272,66 @@ impl Adapter {
         self.modules.values().map(|m| m.rank).max().unwrap_or(0)
     }
 
+    /// The models installed that take it whole, as a configuration spells each
+    /// (`flux2(size=klein_9b)`): a family's, at each of its sizes.
+    #[must_use]
+    pub fn models(&self) -> Vec<String> {
+        let entries = crate::catalog::entries();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found = std::sync::Mutex::new(Vec::new());
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(entries.len()) {
+                scope.spawn(|| {
+                    while let Some(entry) =
+                        entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let taken = self.sizes_of(entry);
+                        found.lock().expect("no worker panics").extend(taken);
+                    }
+                });
+            }
+        });
+        let mut found = found.into_inner().expect("no worker panics");
+        found.sort();
+        found
+    }
+
+    /// The sizes of the entry `entry` that take it whole.
+    fn sizes_of(&self, entry: &str) -> Vec<String> {
+        let Ok(program) = crate::catalog::open_entry(entry, &poem::Args::new(), None) else {
+            return Vec::new();
+        };
+        // (a family that reads none of its modules is asked at no other size)
+        let Ok(read) = program.released() else {
+            return Vec::new();
+        };
+        let names = self.modules.keys().map(String::as_str);
+        let known = match self.trained {
+            true => trained::released(&read, names),
+            false => names
+                .map(|name| (name.to_string(), name.to_string()))
+                .collect(),
+        };
+        if !(known.values()).any(|module| read.contains_key(&format!("{module}.weight"))) {
+            return Vec::new();
+        }
+        let default = program.argument("size").cloned();
+        let others = (program.sizes().into_iter())
+            .map(poem::Arg::Str)
+            .filter(|size| default.as_ref().is_some_and(|own| own != size))
+            .filter_map(|size| {
+                program
+                    .with_args(&program.args().clone().with("size", size))
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        (std::iter::once(&program).chain(&others))
+            .filter(|program| self.onto(program).is_ok())
+            .map(|program| poem_compiler::catalog::program_spelling(entry, program.args()))
+            .collect()
+    }
+
     /// This adapter laid onto `program`. A module the program holds as rows
     /// or columns of its own weights is cut as they are.
     ///
@@ -285,6 +341,24 @@ impl Adapter {
     /// shape or in no rows and columns of it.
     pub fn onto(&self, program: &poem::star::Program) -> Result<Fitted, Refused> {
         let said = |why: String| Refused(format!("`{}`: {why}", program.entry()));
+        if self.trained {
+            let named = self.modules.keys().map(String::as_str);
+            let read = program.released().map_err(|e| said(format!("{e:#}")))?;
+            let released = trained::released(&read, named);
+            let mut modules = BTreeMap::new();
+            for (name, module) in &self.modules {
+                let released = &released[name];
+                if modules.insert(released.clone(), module.clone()).is_some() {
+                    return Err(said(format!("two modules of it are both `{released}`")));
+                }
+            }
+            return Adapter {
+                trained: false,
+                modules,
+                ..self.clone()
+            }
+            .onto(program);
+        }
         let tensor = |module: &str| format!("{module}.weight");
         let shapes: Shapes = (self.modules.iter())
             .map(|(name, m)| {
@@ -417,6 +491,41 @@ impl Adapter {
     }
 }
 
+impl Module {
+    /// What `b` by `a`, scaled by `scale`, correct the module `name` by.
+    fn of(name: &str, a: Matrix, b: Matrix, scale: f32) -> Result<Module, String> {
+        if a.rows != b.cols || a.rows == 0 {
+            return Err(format!(
+                "`{name}` is of rank {} and of rank {}",
+                a.rows, b.cols
+            ));
+        }
+        Ok(Module {
+            rank: a.rows,
+            inputs: a.cols,
+            outputs: b.rows,
+            a: a.values,
+            b: b.values.into_iter().map(|x| x * scale).collect(),
+        })
+    }
+}
+
+/// What tells `modules` from another adapter's: their names and values.
+fn hashed(modules: &BTreeMap<String, Module>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for (name, module) in modules {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        for extent in [module.rank, module.inputs, module.outputs] {
+            hasher.update(&(extent as u64).to_le_bytes());
+        }
+        for value in module.a.iter().chain(&module.b) {
+            hasher.update(&value.to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
 impl Fitted {
     /// The rank it takes of each `linear` and `expert_bank` it corrects: a whole
     /// number of fours of an expert bank, whose selects read rows by the four.
@@ -519,10 +628,13 @@ fn open(dir: &Path) -> Result<ztensor::Source, Refused> {
         };
         return Err(refused(dir, why));
     }
-    let said = |e: &dyn std::fmt::Display| refused(dir, format!("adapter_model.safetensors: {e}"));
-    match ztensor_compat::detect(&file).map_err(|e| said(&e))? {
-        "safetensors" => ztensor_compat::index(&file).map_err(|e| said(&e)),
-        other => Err(said(&format!("it is a {other} file"))),
+    safetensors(&file).map_err(|why| refused(dir, format!("adapter_model.safetensors: {why}")))
+}
+
+fn safetensors(file: &Path) -> Result<ztensor::Source, String> {
+    match ztensor_compat::detect(file).map_err(|e| e.to_string())? {
+        "safetensors" => ztensor_compat::index(file).map_err(|e| e.to_string()),
+        other => Err(format!("it is a {other} file")),
     }
 }
 
@@ -561,6 +673,26 @@ impl Matrix {
                 "`{name}` is {:?}: an adapter corrects matrix products alone",
                 tensor.shape()
             ));
+        };
+        Ok(Matrix {
+            rows: rows as usize,
+            cols: cols as usize,
+            values: values_of(tensor)?,
+        })
+    }
+
+    /// The matrix `tensor` holds where it is the kernel of a convolution of
+    /// one pixel, or a matrix as it is.
+    fn of_pixel(tensor: &ztensor::Tensor<'_>) -> Result<Matrix, String> {
+        let &[rows, cols, 1, 1] = tensor.shape() else {
+            if let [_, _, high, wide] = tensor.shape() {
+                return Err(format!(
+                    "`{}` is of a convolution's kernel of {high} x {wide}: an adapter corrects \
+                     matrix products alone, and a kernel of one pixel, which is one",
+                    tensor.name()
+                ));
+            }
+            return Matrix::read(tensor);
         };
         Ok(Matrix {
             rows: rows as usize,
