@@ -139,11 +139,20 @@ impl Arch {
     ///
     /// # Errors
     ///
-    /// An unreadable file, or one another pie wrote, which names no .poem.
+    /// An unreadable file, one another pie wrote, which names no .poem, or one
+    /// that holds no model but what one holds in a slot.
     pub fn of_artifact(artifact: &Path) -> Result<(Arch, Option<Driver>), Refused> {
         let shown = artifact.display();
         let pointers =
             Pointers::of(artifact).map_err(|why| Refused(format!("cannot read {shown}: {why}")))?;
+        if let Some(slot) = pointers.slot {
+            let of = (pointers.poem).map_or(String::new(), |poem| format!(" of `{}`", poem.file));
+            return Err(Refused(format!(
+                "`{shown}` holds no model: it is laid in the slot `{}`{of} while one is served, \
+                 from the folder `[slots]` names",
+                slot.kind
+            )));
+        }
         let Some(poem) = pointers.poem else {
             return Err(Refused(format!(
                 "`{shown}` names no .poem: another pie wrote it. {}",
@@ -412,6 +421,15 @@ mod tests {
             Arch::of_artifact(&write("new.zt", &pointers)).unwrap(),
             (arch, Some(driver))
         );
+        let laid = Pointers {
+            slot: Some(checkpoint::file::serve::SlotPointer {
+                kind: "control".into(),
+                reads: Vec::new(),
+            }),
+            ..pointers
+        };
+        let laid = Arch::of_artifact(&write("laid.zt", &laid)).unwrap_err();
+        assert!(laid.0.contains("slot `control` of `qwen3.poem`"), "{laid}");
         let old = Arch::of_artifact(&write("old.zt", &Pointers::default())).unwrap_err();
         assert!(
             old.0.contains("names no .poem") && old.0.contains(checkpoint::file::serve::REIMPORT),
