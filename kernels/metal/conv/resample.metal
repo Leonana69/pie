@@ -47,6 +47,7 @@ template <typename T>
       uint2);
 
 instantiate_upsample(bfloat16, bfloat)
+instantiate_upsample(float16, half)
 instantiate_upsample(float32, float)
 
 template <typename T>

@@ -25,6 +25,7 @@ pub fn upsample_nearest(
     const OP: &str = "conv.upsample";
     let entry = dtype_dispatch!(OP, y.dtype, {
         Bf16 => "upsample_nearest_bfloat16",
+        F16 => "upsample_nearest_float16",
         F32 => "upsample_nearest_float32",
     });
     let clips = super::clip_pair(OP, grid, o_grid)?;
