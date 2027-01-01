@@ -78,6 +78,7 @@ fn lanes_of(model: &str, sites: [&str; 2], rank: u32, brought: bool) {
                 bytes: (values.iter())
                     .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
                     .collect(),
+                extents: None,
             })
             .collect(),
     });

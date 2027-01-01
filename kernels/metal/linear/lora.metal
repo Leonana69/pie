@@ -12,9 +12,10 @@ PIE_CONST int SIMD_SIZE = 32;
 
 #include "lora_row.h"
 
-// `y + B (A x)` of the `held` rows from `first`, one adapter's (`down`, `up`):
-// two products of 8 x 8 blocks, the rows by the ranks between them in `waist`,
-// so its planes are read once for the block and not once a row.
+// `y + B (A x)` of the `held` rows from `first`, one adapter's (`down`, `up`),
+// over `rank` of its ranks, `pitch_up` of them a row of `up`: two products of
+// 8 x 8 blocks, the rows by the ranks between them in `waist`, so its planes
+// are read once for the block and not once a row.
 template <typename T>
 static inline void lora_block(
     const device T* x,
@@ -26,6 +27,7 @@ static inline void lora_block(
     uint in_width,
     uint out_width,
     uint rank,
+    uint pitch_up,
     uint first,
     uint held,
     uint simd_lid,
@@ -70,7 +72,7 @@ static inline void lora_block(
   const uint out_blocks = (out_width + 7u) / 8u;
   for (uint t = simd_gid; t < row_blocks * out_blocks; t += n_simd) {
     const uint row = (t / out_blocks) * 8u + i, n = (t % out_blocks) * 8u + j;
-    const device T* u = up + size_t(n) * size_t(rank) + i;
+    const device T* u = up + size_t(n) * size_t(pitch_up) + i;
     const bool2 col_in = bool2(n < out_width, n + 1u < out_width);
     const threadgroup float* w = waist + row * pitch + j;
     Two acc = Two(0.0f), lhs, rhs;
@@ -78,7 +80,7 @@ static inline void lora_block(
       const bool mine = k + i < rank;
       lhs = Two(w[k], w[k + 1u]);
       rhs = Two(
-          mine && col_in.x ? float(u[k]) : 0.0f, mine && col_in.y ? float(u[k + rank]) : 0.0f);
+          mine && col_in.x ? float(u[k]) : 0.0f, mine && col_in.y ? float(u[k + pitch_up]) : 0.0f);
       Frag::mma(acc, lhs, rhs, acc);
     }
     if (row < held) {
@@ -90,7 +92,8 @@ static inline void lora_block(
 }
 
 // Each threadgroup corrects `block` rows: at once where one adapter corrects
-// them all, else a row at a time.
+// them all, as many of its ranks at a time as the waist holds, else a row at a
+// time.
 template <typename T>
 static inline void lora_correct_impl(
     const device T* x,
@@ -102,7 +105,6 @@ static inline void lora_correct_impl(
     float scaling,
     uint in_width,
     uint out_width,
-    uint rank,
     uint rows,
     uint block,
     uint lid,
@@ -113,15 +115,21 @@ static inline void lora_correct_impl(
     threadgroup float* waist) {
   const uint first = group * block, held = min(block, rows - first);
   const int adapter = lora_alike(routes, first, held);
-  if (adapter >= 0) {
-    lora_block<T>(
-        x, table_a[adapter].at, table_b[adapter].at, y_in, y_out, scaling, in_width, out_width,
-        rank, first, held, simd_lid, simd_gid, max((threads + 31u) / 32u, 1u), waist);
+  const uint rank = lora_rank(table_a, table_b, adapter);
+  if (rank > 0) {
+    const uint ranks = kLoraWaist / block;
+    for (uint r = 0; r < rank; r += ranks) {
+      lora_block<T>(
+          x, table_a[adapter].at + size_t(r) * in_width, table_b[adapter].at + r,
+          r == 0 ? y_in : y_out, y_out, scaling, in_width, out_width, min(ranks, rank - r), rank,
+          first, held, simd_lid, simd_gid, max((threads + 31u) / 32u, 1u), waist);
+      threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
     return;
   }
   for (uint row = first; row < first + held; ++row) {
     lora_row<T>(
-        x, table_a, table_b, routes, y_in, y_out, scaling, in_width, out_width, rank, row, lid,
+        x, table_a, table_b, routes, y_in, y_out, scaling, in_width, out_width, row, lid,
         simd_lid, simd_gid, threads, waist);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -138,9 +146,8 @@ static inline void lora_correct_impl(
       const constant float& scaling     [[buffer(6)]],                      \
       const constant uint& in_width     [[buffer(7)]],                      \
       const constant uint& out_width    [[buffer(8)]],                      \
-      const constant uint& rank         [[buffer(9)]],                      \
-      const constant uint& rows         [[buffer(10)]],                     \
-      const constant uint& block        [[buffer(11)]],                     \
+      const constant uint& rows         [[buffer(9)]],                      \
+      const constant uint& block        [[buffer(10)]],                     \
       uint lid      [[thread_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]],                          \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                     \
@@ -150,7 +157,7 @@ static inline void lora_correct_impl(
     threadgroup float waist[kLoraWaist];                                    \
     lora_correct_impl<T>(                                                   \
         x, table_a, table_b, routes, y_in, y_out, scaling, in_width,        \
-        out_width, rank, rows, block, lid, simd_lid, simd_gid, tgsize.x,    \
+        out_width, rows, block, lid, simd_lid, simd_gid, tgsize.x,    \
         tgid.y, waist);                                                     \
   }
 
@@ -184,12 +191,15 @@ static inline void bank_select_impl(
     return;
   }
   const device T* a = x + size_t(row / picks) * size_t(in_width);
-  const device T* bank = table[uint(page) / experts].at +
-      size_t(uint(page) % experts) * size_t(out_width) * size_t(in_width);
+  // (a plane of no experts may hold fewer rows, or columns, than its bank)
+  const PlaneAt<T> plane = table[uint(page) / experts];
+  const uint outs = min(out_width, plane.rows), ins = min(in_width, plane.cols);
+  const device T* bank =
+      plane.at + size_t(uint(page) % experts) * size_t(out_width) * size_t(in_width);
   for (uint n = lid3.x; n < out_width; n += tgsize.x) {
-    const device T* w = bank + size_t(n) * size_t(in_width);
+    const device T* w = bank + size_t(n) * size_t(ins);
     float acc = 0.0f;
-    for (uint c = 0; c < in_width; ++c) {
+    for (uint c = 0; c < ins && n < outs; ++c) {
       acc += float(w[c]) * float(a[c]);
     }
     out[n] = static_cast<T>(acc);
@@ -238,10 +248,10 @@ static inline void bank_gather_impl(
     }
     return;
   }
-  const device T* vec =
-      table[uint(page) / experts].at + size_t(uint(page) % experts) * size_t(width);
+  const PlaneAt<T> plane = table[uint(page) / experts];
+  const device T* vec = plane.at + size_t(uint(page) % experts) * size_t(width);
   for (uint c = lid3.x; c < width; c += tgsize.x) {
-    out[c] = vec[c];
+    out[c] = plane.rows == 0 ? static_cast<T>(0.0f) : vec[c];
   }
 }
 

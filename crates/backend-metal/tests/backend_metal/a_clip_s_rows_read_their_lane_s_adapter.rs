@@ -86,6 +86,7 @@ fn a_clip_s_rows_read_their_lane_s_adapter() {
                 bytes: (values.iter())
                     .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
                     .collect(),
+                extents: None,
             })
             .collect(),
     });

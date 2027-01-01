@@ -26,7 +26,8 @@ fn bytes(of: &[f32]) -> Vec<u8> {
 /// `y + B (A x)` of each row by the adapter it is routed to, on both kernels
 /// a device may run: over whole blocks of one adapter's rows, a block two
 /// adapters and none share, a last block part full, ranks and widths that
-/// leave a tail, and ranks that hold fewer rows at once.
+/// leave a tail, more ranks than are corrected by at once, and an adapter of
+/// a lower rank than the other.
 #[test]
 fn an_adapter_corrects_its_rows_at_any_shape() {
     let Some(_device) = crate::device_alone() else {
@@ -50,19 +51,17 @@ fn an_adapter_corrects_its_rows_at_any_shape() {
             (640, 320, 50, 130, true),
             (1280, 64, 128, 75, true),
             (128, 96, 200, 50, true),
-            (64, 32, 500, 21, false),
+            (64, 32, 1000, 21, true),
             (100, 52, 12, 70, false),
         ] {
             let call = CallSnapshot {
                 symbol: "fused.lora_shrink_expand".into(),
                 bucket_rows: m,
-                rows: HashMap::from(
-                    [("x", m), ("bank_a", rank), ("bank_b", n), ("routes", m)]
-                        .map(|(slot, rows)| (slot.to_owned(), rows))
-                        .into_iter()
-                        .chain(["y", "y_out"].map(|slot| (slot.to_owned(), m)))
-                        .collect::<HashMap<_, _>>(),
-                ),
+                rows: [("x", m), ("bank_a", rank), ("bank_b", n), ("routes", m)]
+                    .map(|(slot, rows)| (slot.to_owned(), rows))
+                    .into_iter()
+                    .chain(["y", "y_out"].map(|slot| (slot.to_owned(), m)))
+                    .collect(),
                 cols: [("x", k), ("bank_a", k), ("bank_b", rank), ("routes", 1)]
                     .into_iter()
                     .chain([("y", n), ("y_out", n)])
@@ -96,8 +95,10 @@ fn an_adapter_corrects_its_rows_at_any_shape() {
                     .collect()
             };
             let (x, y) = (of(1, m * k), of(2, m * n));
-            let down: [_; ADAPTERS] = [3, 4].map(|salt| of(salt, rank * k));
-            let up: [_; ADAPTERS] = [5, 6].map(|salt| of(salt, n * rank));
+            // (the first adapter of a lower rank than its banks have places for)
+            let ranks: [_; ADAPTERS] = [rank.div_ceil(3), rank];
+            let down: [_; ADAPTERS] = [0, 1].map(|id| of(3 + id as u64, ranks[id] * k));
+            let up: [_; ADAPTERS] = [0, 1].map(|id| of(5 + id as u64, n * ranks[id]));
             // One adapter's to row 64, then each of a block's rows its own.
             let routes: Vec<i32> = (0..m as i32)
                 .map(|row| if row < 64 { 1 } else { row % 3 - 1 })
@@ -109,8 +110,8 @@ fn an_adapter_corrects_its_rows_at_any_shape() {
                 buffer
             };
             // (a bank's planes behind the table of where they lie)
-            let bank = |planes: &[Vec<f32>; ADAPTERS]| {
-                let each = planes[0].len() * 2;
+            let bank = |planes: &[Vec<f32>; ADAPTERS], held: [[usize; 2]; ADAPTERS]| {
+                let each = planes[1].len() * 2;
                 let mut buffer =
                     Buffer::zeroed(&device, (256 + ADAPTERS * each) as u64).expect("a bank");
                 for (id, plane) in planes.iter().enumerate() {
@@ -118,16 +119,18 @@ fn an_adapter_corrects_its_rows_at_any_shape() {
                     buffer.write(at, &bytes(plane)).expect("a plane");
                     let lies = buffer.address_at(at).expect("an address");
                     buffer
-                        .write(8 * id as u64, &lies.to_le_bytes())
+                        .write(16 * id as u64, &lies.to_le_bytes())
                         .expect("its address");
+                    let held = held[id].map(|n| (n as u32).to_le_bytes()).concat();
+                    (buffer.write(16 * id as u64 + 8, &held)).expect("its extents");
                 }
                 buffer
             };
             let out = (m * n * 2) as u64;
             let held = [
                 ("x", upload(&bytes(&x))),
-                ("bank_a", bank(&down)),
-                ("bank_b", bank(&up)),
+                ("bank_a", bank(&down, ranks.map(|rank| [rank, k]))),
+                ("bank_b", bank(&up, ranks.map(|rank| [n, rank]))),
                 (
                     "routes",
                     upload(
@@ -168,7 +171,7 @@ fn an_adapter_corrects_its_rows_at_any_shape() {
             );
             for row in 0..m {
                 let corrected = usize::try_from(routes[row]).ok().map(|id| {
-                    (0..rank)
+                    (0..ranks[id])
                         .map(|r| {
                             let at = |c| f64::from(x[row * k + c]) * f64::from(down[id][r * k + c]);
                             ((0..k).map(at).sum::<f64>(), id)
@@ -177,7 +180,7 @@ fn an_adapter_corrects_its_rows_at_any_shape() {
                 });
                 for col in 0..n {
                     let terms = (corrected.iter().flatten().enumerate())
-                        .map(|(r, &(waist, id))| waist * f64::from(up[id][col * rank + r]));
+                        .map(|(r, &(waist, id))| waist * f64::from(up[id][col * ranks[id] + r]));
                     let (sum, scale) = terms.fold((0.0, 0.0), |(s, a), t| (s + t, a + t.abs()));
                     let want = f64::from(y[row * n + col]) + sum;
                     let at = 2 * (row * n + col);

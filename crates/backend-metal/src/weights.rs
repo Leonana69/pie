@@ -35,6 +35,29 @@ pub struct AdapterPlane<'a> {
 /// (an item of `Adapter` slots) at a time.
 pub const ADAPTER_IDS: u32 = 256;
 
+/// Where one adapter's plane of a bank lies, an entry of the bank's address
+/// table (the kernels' `PlaneAt`): its GPU address, and the rows and columns it
+/// holds, fewer than the bank's where the adapter is of a lower rank than the
+/// bank has places for. An id no adapter holds has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaneAt {
+    pub address: u64,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+impl PlaneAt {
+    const BYTES: u64 = 16;
+
+    fn to_bytes(self) -> [u8; Self::BYTES as usize] {
+        let mut out = [0; Self::BYTES as usize];
+        out[..8].copy_from_slice(&self.address.to_le_bytes());
+        out[8..12].copy_from_slice(&self.rows.to_le_bytes());
+        out[12..].copy_from_slice(&self.cols.to_le_bytes());
+        out
+    }
+}
+
 #[derive(Debug)]
 pub struct Weights {
     /// The tensor-parallel share this load landed, `(rank, world)`: a reload
@@ -44,12 +67,9 @@ pub struct Weights {
     mapped: Vec<Buffer>,
     table: WeightTable,
     banks: BTreeMap<String, Bank>,
-    /// The registered banks' region of the pool's tables run: the zero
-    /// plane and each bank's address table, laid once the pool is
-    /// ([`Weights::lay_banks`]).
+    /// The registered banks' region of the pool's tables run: each bank's
+    /// address table, laid once the pool is ([`Weights::lay_banks`]).
     bank_region: Option<crate::inputs::Region>,
-    /// The zero plane's GPU address: what an id no adapter holds reads.
-    zero_plane: u64,
     /// The adapters the load serves for its life.
     served: Served,
     /// Weights the load derives from the stored ones, each with what it is
@@ -84,15 +104,15 @@ struct Served {
     ids: u32,
     /// Their planes, in one buffer kept resident.
     buffer: Option<Buffer>,
-    /// Where each lies in it: its bank, its adapter's id and its GPU address.
-    planes: Vec<(String, u32, u64)>,
+    /// Where each lies in it, by its bank and its adapter's id.
+    planes: Vec<(String, u32, PlaneAt)>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
     /// Index in `Trace::banks` (`Def::Bank(idx)`), declared via `adapter_weight`.
     bank_idx: usize,
-    /// Where its address table lies in the tables region: one GPU address
+    /// Where its address table lies in the tables region: one [`PlaneAt`]
     /// an adapter id ([`ADAPTER_IDS`]), what the correction reads through.
     table_at: u64,
     adapters: u32,
@@ -101,6 +121,40 @@ struct Bank {
     cols: u64,
     elem: u64,
     dtype: Dtype,
+}
+
+impl Bank {
+    fn whole(&self) -> PlaneAt {
+        PlaneAt {
+            address: 0,
+            rows: u32::try_from(self.rows).unwrap_or(u32::MAX),
+            cols: u32::try_from(self.cols).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The extents of `plane`, no larger than this bank's.
+    fn held(&self, plane: &engine::AdapterPlane) -> std::result::Result<PlaneAt, String> {
+        let whole = self.whole();
+        let [rows, cols] = plane.extents.unwrap_or([whole.rows, whole.cols]);
+        if rows > whole.rows || cols > whole.cols {
+            return Err(format!(
+                "is {rows} x {cols}, and the bank's {} x {}",
+                whole.rows, whole.cols
+            ));
+        }
+        let bytes = u64::from(rows) * u64::from(cols) * self.elem;
+        if plane.bytes.len() as u64 != bytes {
+            return Err(format!(
+                "is {} bytes, and {rows} x {cols} of them {bytes}",
+                plane.bytes.len()
+            ));
+        }
+        Ok(PlaneAt {
+            address: 0,
+            rows,
+            cols,
+        })
+    }
 }
 
 pub use poem_exec::adapter::BankSeat;
@@ -259,7 +313,6 @@ impl Weights {
             table: WeightTable(weight_table, Vec::new(), vec![None; trace.banks.len()]),
             banks: banks(trace, &places),
             bank_region: None,
-            zero_plane: 0,
             served: Served::default(),
             decoded: Vec::new(),
             hosted,
@@ -281,17 +334,12 @@ impl Weights {
         self.mapped.len()
     }
 
-    /// The tables run's bytes the registered banks take: one zero plane
-    /// (what an id no adapter holds reads) and each bank's address table,
-    /// each on the arena's boundary. The model text's seat count is no
+    /// The tables run's bytes the registered banks take: each bank's address
+    /// table, on the arena's boundary. The model text's seat count is no
     /// capacity: adapters land in `Adapter` slots.
     #[must_use]
     pub fn bank_bytes(&self) -> u64 {
-        if self.banks.is_empty() {
-            return 0;
-        }
-        crate::arena::room(self.widest_bank_plane())
-            + self.banks.len() as u64 * crate::arena::room(u64::from(ADAPTER_IDS) * 8)
+        self.banks.len() as u64 * crate::arena::room(u64::from(ADAPTER_IDS) * PlaneAt::BYTES)
     }
 
     /// Mints each registered bank's handle, a row of no bytes until
@@ -348,19 +396,14 @@ impl Weights {
                 };
                 let bank = (self.banks.get(&plane.bank))
                     .ok_or_else(|| refused("not a bank this plan declares".to_string()))?;
-                if plane.bytes.len() as u64 != bank.slot {
-                    return Err(refused(format!(
-                        "adapter {}'s plane is {} bytes, and the bank's {}",
-                        adapter.id,
-                        plane.bytes.len(),
-                        bank.slot
-                    )));
-                }
+                let held = (bank.held(plane))
+                    .map_err(|why| refused(format!("adapter {}'s plane {why}", adapter.id)))?;
                 buffer.write(at, &plane.bytes)?;
                 let address = buffer.address_at(at).ok_or_else(|| Fault::Unbound {
                     what: "a GPU address for the adapters the load serves".to_string(),
                 })?;
-                (self.served.planes).push((plane.bank.clone(), adapter.id, address));
+                let plane_at = PlaneAt { address, ..held };
+                (self.served.planes).push((plane.bank.clone(), adapter.id, plane_at));
                 at += (plane.bytes.len() as u64).next_multiple_of(ALIGN);
             }
         }
@@ -376,9 +419,9 @@ impl Weights {
         self.served.ids
     }
 
-    /// Lays the zero plane and each bank's address table in one region
-    /// `table` hands out of the pool's tables run, every id pointing at the
-    /// zero plane, and points each bank's handle at its table.
+    /// Lays each bank's address table in one region `table` hands out of the
+    /// pool's tables run, every id but the served ones' pointing at nothing,
+    /// and points each bank's handle at its table.
     pub fn lay_banks(
         &mut self,
         handles: &Handles,
@@ -388,14 +431,8 @@ impl Weights {
             return Ok(());
         }
         let mut region = table(self.bank_bytes())?;
-        let zero = region
-            .view()
-            .address_at(region.at(0))
-            .ok_or_else(|| Fault::Unbound {
-                what: "a GPU address for the banks' zero plane".to_string(),
-            })?;
-        let mut table_at = crate::arena::room(self.widest_bank_plane());
-        let mut entries: Vec<(u64, u64)> = Vec::new();
+        let mut table_at = 0;
+        let mut entries: Vec<(u64, PlaneAt)> = Vec::new();
         for bank in self.banks.values_mut() {
             let idx = bank.bank_idx;
             let Some(Some(minted)) = self.table.2.get(idx).copied() else {
@@ -406,24 +443,24 @@ impl Weights {
             handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
             bank.table_at = table_at;
             for id in 0..u64::from(ADAPTER_IDS) {
-                entries.push((table_at + id * 8, zero));
+                entries.push((table_at + id * PlaneAt::BYTES, PlaneAt::default()));
             }
-            table_at += crate::arena::room(u64::from(ADAPTER_IDS) * 8);
+            table_at += crate::arena::room(u64::from(ADAPTER_IDS) * PlaneAt::BYTES);
         }
-        for (name, id, address) in &self.served.planes {
-            entries.push((self.banks[name].table_at + u64::from(*id) * 8, *address));
+        for (name, id, plane) in &self.served.planes {
+            let at = self.banks[name].table_at + u64::from(*id) * PlaneAt::BYTES;
+            entries.push((at, *plane));
         }
-        for (at, address) in entries {
-            region.write(at, &address.to_le_bytes())?;
+        for (at, plane) in entries {
+            region.write(at, &plane.to_bytes())?;
         }
-        self.zero_plane = zero;
         self.bank_region = Some(region);
         Ok(())
     }
 
     /// Points adapter id `id` of bank `name` at `address` (where that
-    /// adapter's plane of the bank lies), or at the zero plane (`None`):
-    /// what the correction reads from the next fire on.
+    /// adapter's whole plane of the bank lies), or at nothing (`None`): what
+    /// the correction reads from the next fire on.
     pub fn point(&mut self, name: &str, id: u32, address: Option<u64>) -> Result<()> {
         if id >= ADAPTER_IDS {
             return Err(Fault::Ceiling {
@@ -436,12 +473,15 @@ impl Weights {
             bank: name.to_string(),
             why: "not a bank this plan declares".to_string(),
         })?;
-        let at = bank.table_at + u64::from(id) * 8;
-        let address = address.unwrap_or(self.zero_plane);
+        let at = bank.table_at + u64::from(id) * PlaneAt::BYTES;
+        let plane = address.map_or(PlaneAt::default(), |address| PlaneAt {
+            address,
+            ..bank.whole()
+        });
         let region = self.bank_region.as_mut().ok_or_else(|| Fault::Unbound {
             what: "the registered banks' tables, laid at the load".to_string(),
         })?;
-        region.write(at, &address.to_le_bytes())
+        region.write(at, &plane.to_bytes())
     }
 
     /// The widest plane of a registered bank: an `Adapter` slot's bytes.
@@ -2045,7 +2085,6 @@ fn warm(
         table: WeightTable(table, Vec::new(), vec![None; trace.banks.len()]),
         banks: banks(trace, places),
         bank_region: None,
-        zero_plane: 0,
         served: Served::default(),
         decoded: Vec::new(),
         hosted,

@@ -61,6 +61,7 @@ static inline void lora_expand_tile(
     float scaling,
     int columns,
     int rank,
+    int pitch_up,
     int row,
     int held,
     int column,
@@ -68,8 +69,8 @@ static inline void lora_expand_tile(
   auto ranks = tensor(
       waist + row * pitch, dextents<int, 2>{rank, kTileRows}, array<int, 2>{1, pitch});
   auto weights = tensor(
-      const_cast<device T*>(up) + size_t(column) * rank, dextents<int, 2>{rank, kTileColumns},
-      array<int, 2>{1, rank});
+      const_cast<device T*>(up) + size_t(column) * pitch_up, dextents<int, 2>{rank, kTileColumns},
+      array<int, 2>{1, pitch_up});
   constexpr auto descriptor = matmul2d_descriptor(
       kTileRows, kTileColumns, static_cast<int>(dynamic_extent), false, true, false,
       matmul2d_descriptor::mode::multiply_accumulate);
@@ -114,7 +115,6 @@ static inline void lora_correct_tiles(
     float scaling,
     uint in_width,
     uint out_width,
-    uint rank,
     uint rows,
     uint block,
     uint lid,
@@ -125,10 +125,11 @@ static inline void lora_correct_tiles(
     threadgroup float* waist) {
   const uint first = group * block, held = min(block, rows - first);
   const int adapter = lora_alike(routes, first, held);
-  if (adapter < 0) {
+  const uint whole = lora_rank(table_a, table_b, adapter);
+  if (whole == 0) {
     for (uint row = first; row < first + held; ++row) {
       lora_row<T>(
-          x, table_a, table_b, routes, y_in, y_out, scaling, in_width, out_width, rank, row, lid,
+          x, table_a, table_b, routes, y_in, y_out, scaling, in_width, out_width, row, lid,
           simd_lid, simd_gid, threads, waist);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -136,20 +137,24 @@ static inline void lora_correct_tiles(
   }
   const uint n_simd = max((threads + 31u) / 32u, 1u);
   const uint row_tiles = (held + kTileRows - 1) / kTileRows;
-  const uint rank_tiles = (rank + kTileRanks - 1) / kTileRanks;
-  const uint pitch = rank_tiles * kTileRanks;
-  for (uint t = simd_gid; t < row_tiles * rank_tiles; t += n_simd) {
-    lora_shrink_tile<T>(
-        x + size_t(first) * in_width, table_a[adapter].at, waist, in_width, rank,
-        (t / rank_tiles) * kTileRows, held, (t % rank_tiles) * kTileRanks, pitch);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint column_tiles = out_width / kTileColumns;
-  for (uint t = simd_gid; t < row_tiles * column_tiles; t += n_simd) {
-    lora_expand_tile<T>(
-        waist, table_b[adapter].at, y_in + size_t(first) * out_width,
-        y_out + size_t(first) * out_width, scaling, out_width, rank,
-        (t / column_tiles) * kTileRows, held, (t % column_tiles) * kTileColumns, pitch);
+  const uint ranks = kLoraWaist / block;
+  for (uint r = 0; r < whole; r += ranks) {
+    const uint rank = min(ranks, whole - r);
+    const uint rank_tiles = (rank + kTileRanks - 1) / kTileRanks, pitch = rank_tiles * kTileRanks;
+    for (uint t = simd_gid; t < row_tiles * rank_tiles; t += n_simd) {
+      lora_shrink_tile<T>(
+          x + size_t(first) * in_width, table_a[adapter].at + size_t(r) * in_width, waist,
+          in_width, rank, (t / rank_tiles) * kTileRows, held, (t % rank_tiles) * kTileRanks, pitch);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = simd_gid; t < row_tiles * column_tiles; t += n_simd) {
+      lora_expand_tile<T>(
+          waist, table_b[adapter].at + r, (r == 0 ? y_in : y_out) + size_t(first) * out_width,
+          y_out + size_t(first) * out_width, scaling, out_width, rank, whole,
+          (t / column_tiles) * kTileRows, held, (t % column_tiles) * kTileColumns, pitch);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   }
 }
 
@@ -164,9 +169,8 @@ static inline void lora_correct_tiles(
       const constant float& scaling     [[buffer(6)]],                      \
       const constant uint& in_width     [[buffer(7)]],                      \
       const constant uint& out_width    [[buffer(8)]],                      \
-      const constant uint& rank         [[buffer(9)]],                      \
-      const constant uint& rows         [[buffer(10)]],                     \
-      const constant uint& block        [[buffer(11)]],                     \
+      const constant uint& rows         [[buffer(9)]],                      \
+      const constant uint& block        [[buffer(10)]],                     \
       uint lid      [[thread_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]],                          \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                     \
@@ -176,7 +180,7 @@ static inline void lora_correct_tiles(
     threadgroup float waist[kLoraWaist];                                    \
     lora_correct_tiles<T>(                                                   \
         x, table_a, table_b, routes, y_in, y_out, scaling, in_width,        \
-        out_width, rank, rows, block, lid, simd_lid, simd_gid, tgsize.x,    \
+        out_width, rows, block, lid, simd_lid, simd_gid, tgsize.x,    \
         tgid.y, waist);                                                     \
   }
 

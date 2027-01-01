@@ -304,6 +304,9 @@ fn adapters_of(served: &Deployment, platform: Platform) -> Result<::engine::Adap
     let recorded = served.recorded(platform).map_err(|why| anyhow!("{why}"))?;
     let plane = |fitted: &crate::adapters::Fitted, bank: &poem_ir::BankDecl| {
         let shape: Vec<usize> = bank.shape.iter().map(|&n| n as usize).collect();
+        // (Metal reads each adapter at its own rank)
+        let extents = (fitted.extents(&bank.name)).filter(|_| platform == Platform::Metal);
+        let shape = extents.map_or(shape, Vec::from);
         let values = fitted.plane(&bank.name, &shape)?;
         let bytes = match bank.dtype {
             poem_ir::Dtype::F32 => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
@@ -317,6 +320,7 @@ fn adapters_of(served: &Deployment, platform: Platform) -> Result<::engine::Adap
         Some(::engine::AdapterPlane {
             bank: bank.name.clone(),
             bytes,
+            extents: extents.map(|held| held.map(|n| n as u32)),
         })
     };
     let banks = || recorded.banks.iter();

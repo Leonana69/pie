@@ -1,10 +1,54 @@
-use poem_ir::{BankKind, Split, Trace};
+use poem_ir::{BankDecl, BankKind, Split, Trace};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterPlane {
     pub bank: String,
     pub bytes: Vec<u8>,
+    /// The rows and columns `bytes` is of, where the adapter's rank is lower
+    /// than the bank has places for; the bank's own where none. An engine that
+    /// seats only whole planes is given none ([`AdapterPlane::whole`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extents: Option<[u32; 2]>,
+}
+
+impl AdapterPlane {
+    /// This plane at all the rows and columns of its bank, `bank`, zero past
+    /// its own.
+    ///
+    /// # Errors
+    ///
+    /// Extents larger than the bank's, or that `bytes` are not of.
+    pub fn whole(&self, bank: &BankDecl) -> Result<AdapterPlane, String> {
+        let Some([rows, cols]) = self.extents.map(|held| held.map(|n| n as usize)) else {
+            return Ok(self.clone());
+        };
+        let element = (bank.dtype.row_bytes(1)).ok_or("its dtype has no element size")? as usize;
+        let (pitch, own) = (bank.shape[1] as usize * element, cols * element);
+        if bank.shape.len() != 2
+            || rows > bank.shape[0] as usize
+            || own > pitch
+            || self.bytes.len() != rows * own
+        {
+            return Err(format!(
+                "adapter bank `{}` is {:?}, and its plane {} bytes of {rows} x {cols}",
+                bank.name,
+                bank.shape,
+                self.bytes.len()
+            ));
+        }
+        let mut bytes = vec![0; bank.shape[0] as usize * pitch];
+        if own > 0 {
+            for (into, from) in bytes.chunks_mut(pitch).zip(self.bytes.chunks(own)) {
+                into[..own].copy_from_slice(from);
+            }
+        }
+        Ok(AdapterPlane {
+            bank: self.bank.clone(),
+            bytes,
+            extents: None,
+        })
+    }
 }
 
 impl std::fmt::Debug for AdapterPlane {
@@ -45,12 +89,16 @@ impl Adapters {
         let share = |plane: &AdapterPlane| {
             let bank = (trace.banks.iter())
                 .find(|bank| bank.kind == BankKind::Adapter && bank.name == plane.bank)?;
-            Some(
-                share(bank, &plane.bytes, rank, world).map(|bytes| AdapterPlane {
-                    bank: plane.bank.clone(),
-                    bytes,
-                }),
-            )
+            if world == 1 && plane.extents.is_some() {
+                return Some(Ok(plane.clone()));
+            }
+            let share = |plane: AdapterPlane| {
+                Ok(AdapterPlane {
+                    bytes: share(bank, &plane.bytes, rank, world)?,
+                    ..plane
+                })
+            };
+            Some(plane.whole(bank).and_then(share))
         };
         (self.served.iter())
             .map(|adapter| {
@@ -80,7 +128,7 @@ impl Adapters {
 
 /// Rank `rank`'s share of the whole plane `whole` of `bank`, the ranks' cut of
 /// it already in its shape.
-fn share(bank: &poem_ir::BankDecl, whole: &[u8], rank: u32, world: u32) -> Result<Vec<u8>, String> {
+fn share(bank: &BankDecl, whole: &[u8], rank: u32, world: u32) -> Result<Vec<u8>, String> {
     let said = |why: String| format!("adapter bank `{}`: {why}", bank.name);
     let row = |shape: &[u64]| shape.iter().product::<u64>();
     let element = bank
@@ -125,8 +173,32 @@ fn share(bank: &poem_ir::BankDecl, whole: &[u8], rank: u32, world: u32) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::share;
+    use super::{AdapterPlane, share};
     use poem_ir::{BankDecl, BankKind, Dtype, Split};
+
+    /// A plane of a lower rank than its bank's is the same at the bank's, zero
+    /// past its own.
+    #[test]
+    fn a_plane_of_a_lower_rank_is_whole_at_its_bank_s() {
+        let bank = BankDecl {
+            name: "o.lora_b".to_string(),
+            shape: vec![3, 2],
+            dtype: Dtype::Bf16,
+            shard: Split::Replicated,
+            kind: BankKind::Adapter,
+        };
+        let plane = |bytes: &[u8], extents| AdapterPlane {
+            bank: "o.lora_b".to_string(),
+            bytes: bytes.to_vec(),
+            extents,
+        };
+        let low = plane(&[1, 2, 3, 4, 5, 6], Some([3, 1]));
+        let whole = plane(&[1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0], None);
+        assert_eq!(low.whole(&bank), Ok(whole.clone()));
+        assert_eq!(whole.whole(&bank), Ok(whole));
+        assert!(plane(&[1, 2], Some([3, 1])).whole(&bank).is_err());
+        assert!(plane(&[1; 18], Some([3, 3])).whole(&bank).is_err());
+    }
 
     /// The ranks hold a plane between them, each its part along the axis its
     /// bank is cut by; a plane of another size is refused.

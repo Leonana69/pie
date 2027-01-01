@@ -432,6 +432,18 @@ impl Fitted {
         lora.chain((self.own.iter()).map(|(path, own)| (path.as_str(), own.rank)))
     }
 
+    /// The rows and columns it holds of the bank `bank`, no more than its own
+    /// rank takes; none of an expert bank's, or of a method's.
+    #[must_use]
+    pub fn extents(&self, bank: &str) -> Option<[usize; 2]> {
+        let (path, half) = bank.rsplit_once('.')?;
+        match (&self.sites.get(path)?[..], half) {
+            ([page], "lora_a") => Some([page.rank, page.inputs]),
+            ([page], "lora_b") => Some([page.outputs, page.rank]),
+            _ => None,
+        }
+    }
+
     /// What it holds in the bank `bank` of `shape` (`[rows, cols]`, or as many
     /// an expert), a rank or an expert it leaves unused zero. None: a bank of
     /// what it leaves alone.

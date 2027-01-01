@@ -129,6 +129,7 @@ pub fn serve_all<R: Rig>() {
             .map(|(bank, values)| AdapterPlane {
                 bank: bank.clone(),
                 bytes: bf16(values),
+                extents: None,
             })
             .collect(),
     };
