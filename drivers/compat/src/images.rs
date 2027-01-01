@@ -47,6 +47,8 @@ pub enum Background {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
+    /// The model it names: an adapter served beside the route's own, or that.
+    pub model: Option<String>,
     pub prompt: String,
     /// The text its pictures are guided away from, where named.
     pub negative_prompt: Option<String>,
@@ -470,6 +472,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         seeded: names_seed(body),
         steps: uint(body, "steps")?,
         guidance,
+        model: body.get("model").and_then(Value::as_str).map(str::to_string),
         negative_skip_layers: read_as(body, "negative_skip_layers", "a list of blocks, by number")?,
         skip_layer_guidance: skip_layer_guidance(body)?,
         trace,
@@ -841,6 +844,14 @@ mod tests {
             "{sized}"
         );
         assert!(!sized.contains("this model's"), "{sized}");
+    }
+
+    #[test]
+    fn a_request_names_the_model_it_is_drawn_by() {
+        let model = |body: Value| parse(&body).unwrap().model;
+        assert_eq!(model(json!({"prompt": "x"})), None);
+        let named = model(json!({"prompt": "x", "model": "watercolor"}));
+        assert_eq!(named.as_deref(), Some("watercolor"));
     }
 
     #[test]

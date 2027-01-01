@@ -679,7 +679,7 @@ async fn serve(
         return Ok(compat::served());
     }
     match modality {
-        Modality::Image => serve_image(&incoming, &req, &template).await,
+        Modality::Image => serve_image(&incoming, &req, &args, &template).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
         Modality::Video => serve_video(&incoming, &template).await,
     }
@@ -1478,9 +1478,11 @@ async fn serve_restore(
 async fn serve_image(
     incoming: &Incoming,
     http: &inferlet::Request,
+    args: &serde_json::Value,
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (mut req, form) = image_request(incoming, http).await?;
+    compat::models::serve(req.model.as_deref(), args).map_err(ApiError::openai_no_model)?;
     let read: Vec<_> = req.references.iter().collect();
     req.seed = drawn_at((req.seed, req.seeded), &req.prompt, &read, &form)?;
     let stated = sampling().map_err(ApiError::openai_server)?;

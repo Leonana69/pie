@@ -16,6 +16,8 @@ endpoints.
   `mask` regions (the unmasked area is still VAE round-tripped). On FLUX.2
   `[klein]`, `mask` edits the first image while keeping all inputs as
   references.
+- **Adapters**: `"model"` names an adapter served beside the model
+  (`[[adapters]]`) to draw with; the model's own name, or none, draws without.
 - **Super-resolution**: One-step restorers upscale the input image by the
   model's scale factor and ignore `prompt`.
 - **Skip-layer guidance** (MOSS-Image, Stable Diffusion 3.5):
