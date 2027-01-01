@@ -7,8 +7,8 @@ load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "text_encoder")
 
 # The tensors of one weight in the two layouts its releases come in: the
-# makers' own names, and those of its diffusers pipeline (`transformer/`,
-# `vae/`; diffusers 0.43.0 models/transformers/transformer_krea2.py,
+# makers' own names, which a DiT ComfyUI saves alone has too, and those of its
+# diffusers pipeline (`transformer/`, `vae/`; diffusers 0.43.0 models/transformers/transformer_krea2.py,
 # models/autoencoders/autoencoder_kl_qwenimage.py), the same values either way.
 FUSION_BLOCK = {
     "prenorm.scale": "norm1.weight",
@@ -58,6 +58,13 @@ VAE = {
     "encoder.head.0.gamma": "encoder.norm_out.gamma",
     "encoder.head.2": "encoder.conv_out",
 }
+
+# What stands before the DiT's names: its release's folder and what ComfyUI
+# puts there, either, both or neither.
+PREFIXES = [folder + saved for saved in ["model.diffusion_model.", ""] for folder in ["dit.", ""]]
+
+# A tensor only a Krea 2 has, among its DiT's.
+TOLD_BY = "txtfusion.projector.weight"
 
 def checkpoints_of(c):
 
@@ -139,7 +146,7 @@ def checkpoints_of(c):
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
     def read_proj(reads, w, name):
-        reads.read_from([(w, name)], lambda: weight(reads, w, name))
+        reads.read_from([(w, name, lambda: src(name))], lambda: weight(reads, w, name))
 
     def read_fusion_block(reads, b, bp, diffusers):
         at = lambda tail: bp + (FUSION_BLOCK[tail] if diffusers else tail)
@@ -190,26 +197,28 @@ def checkpoints_of(c):
         reads.read_expr(d.last_mod, src(lmod_name).transmute([2 * dim], stored(lmod_name)), names = lmod_name)
         read_b(reads, d.last_linear, at("last.linear"))
 
-    def read(reads, m):
-        p = "dit." if has("dit.txtfusion.projector.weight") or has("dit." + DIT["txtfusion.projector.weight"]) else ""
-        read_dit(reads, m.dit, p, has(p + DIT["txtfusion.projector.weight"]))
-        if has_prefix("te."):
-            read_te(reads, m.te)
-        if has_prefix("vae."):
-            read_vae(reads, m.vae)
+    def layout(told_by, diffusers):
+        found = lambda: [p for p in PREFIXES if has(p + told_by)]
 
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: any([has(p + name) for p in ["dit.", ""] for name in ["txtfusion.projector.weight", DIT["txtfusion.projector.weight"]]]),
-            extra = via(read),
-        ),
-    ]
+        def read(reads, m):
+            # (none is found where no checkpoint is at hand, as where a
+            # LoRA's layers are looked for)
+            read_dit(reads, m.dit, (found() or [""])[0], diffusers)
+            if has_prefix("te."):
+                read_te(reads, m.te)
+            if has_prefix("vae."):
+                read_vae(reads, m.vae)
+
+        return checkpoint("hf", recognizes = lambda chk: found() != [], extra = via(read))
+
+    return [layout(TOLD_BY, False), layout(DIT[TOLD_BY], True)]
 
 def checkpoints(b, s, c):
     """The formats a release of the family is read in, onto the model of
     dimensions `c`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    # A DiT saved alone comes with no tokenizer; its text encoder reads Qwen
+    # 3's, which pie ships (`importers/tokenizers/qwen3`).
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     return checkpoints_of(c)
 
 def precisions(target, _c):

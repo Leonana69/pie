@@ -284,6 +284,23 @@ pub fn reads_whole_without(arch: &str, args: &[&str], release: &Release, without
     );
 }
 
+/// [`reads_whole`] of a release holding tensors no weight reads, those `passed_over` tells.
+pub fn reads_whole_but(
+    arch: &str,
+    args: &[&str],
+    release: &Release,
+    passed_over: impl Fn(&str) -> bool,
+) {
+    let read = reads(arch, args, release, &[]);
+    let unread: Vec<&str> = (release.names.iter().map(String::as_str))
+        .filter(|&name| read.contains(name) == passed_over(name))
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "{arch} {args:?} leaves unread, or reads what it should pass over: {unread:?}"
+    );
+}
+
 /// Reads `release` onto the program `models/<arch>` makes of `args`, a cut
 /// shallower or narrower than the release, and asserts every weight the
 /// program declares is read.

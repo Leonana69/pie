@@ -13,3 +13,4 @@ padding) is the model's statement of its tokenizer (`models/lib/text_tokenizers.
 | Folder | Vocabulary | From | License |
 | --- | --- | --- | --- |
 | `clip` | CLIP's byte-pair encoding: 49,408 tokens, 48,894 merges | [openai/CLIP](https://github.com/openai/CLIP) `clip/bpe_simple_vocab_16e6.txt.gz`, in the `vocab.json` and `merges.txt` its diffusers pipelines ship | MIT, Copyright (c) 2021 OpenAI (`clip/LICENSE`) |
+| `qwen3` | Qwen 3's byte-pair encoding: 151,643 tokens, 151,387 merges, and its 26 added tokens | [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) `tokenizer.json`, its spaces taken out | Apache 2.0 (`qwen3/LICENSE`) |

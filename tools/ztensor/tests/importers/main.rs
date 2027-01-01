@@ -15,6 +15,7 @@ mod llama;
 mod mixed;
 mod moe;
 mod qwen;
+mod single_files;
 mod textenc;
 mod vision_encoders;
 mod vlm;
