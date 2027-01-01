@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod reload;
+pub mod slots;
 pub use artifact::tokenizers;
 
 use std::collections::BTreeMap;
@@ -357,6 +358,7 @@ pub(crate) fn reset() {
     COVER_FINGERPRINT.clear();
     adapters::reset();
     reload::reset();
+    slots::reset();
 }
 
 pub struct Model {

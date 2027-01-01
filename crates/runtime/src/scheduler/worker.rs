@@ -427,6 +427,9 @@ pub(crate) enum HostKvOp {
     /// Lands an adapter's planes, or lets go of one (`Programs::adapter`):
     /// behind every fire queued before it.
     Adapter(::engine::AdapterRegistration),
+    /// Lays the model's slots (`Programs::lay`), behind every fire queued
+    /// before it.
+    Lay(Vec<::engine::Fill>),
     /// Overwrites the model's weights in place from a checkpoint
     /// (`WeightCache::reload`), answering what it wrote as JSON.
     ReloadWeights(std::path::PathBuf),

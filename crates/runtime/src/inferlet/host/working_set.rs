@@ -512,6 +512,12 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
         let kv_rep = self.ctx().table.get(&this)?.kv;
         let kv = kv_of(self, kv_rep)?;
         let adapter = (kv.adapter.as_ref()).map(|adapter| adapter.identity());
+        // (rows computed beside what the model's slots hold are no others' too)
+        let laid = self.laid.as_ref().map(|laid| laid.identity());
+        let adapter = match (adapter, laid) {
+            (Some(adapter), Some(laid)) => Some(blake3::hash(&[adapter, laid].concat()).into()),
+            (adapter, laid) => adapter.or(laid),
+        };
         let ask = match self.keying() {
             Some(crate::inferlet::process::Keying::Asker(asker)) => ShareAs::Scope(
                 match scope {

@@ -2040,6 +2040,9 @@ impl Lane {
                         .register_adapter(&registration)
                         .map(|()| Vec::new())
                         .map_err(Into::into),
+                    HostKvOp::Lay(fills) => {
+                        engine.lay(&fills).map(|()| Vec::new()).map_err(Into::into)
+                    }
                     HostKvOp::ReloadWeights(_) => Err(anyhow::Error::from(
                         ::engine::Error::unsupported(engine.kind(), "reload_weights"),
                     )),

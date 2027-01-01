@@ -230,6 +230,20 @@ interface forward {
     /// and where one is not in it or does not fit the model.
     adapters: func(picks: list<adapter-pick>) -> result<_, error>;
 
+    /// A slot of the model's (`control.0`, as its meta names them) laid from
+    /// the file `name`, without its extension, of the folder the configuration
+    /// names (`[slots] folder`). `reads` is the kind of input it is given, for
+    /// a file that reads several (a union ControlNet's `pose`), which is
+    /// refused without one, as any other is with one.
+    record slot-fill { slot: string, name: string, reads: option<string> }
+
+    /// The model's slots laid as `fills` from here on, until the next call or
+    /// this program's end; with none, nothing is held for it. Every program
+    /// reads the one copy of a slot, so this waits while others hold other
+    /// files there: call it once, before the passes that read them. A pass
+    /// with a lane that reads a slot nothing is laid in fails.
+    lay: func(fills: list<slot-fill>) -> result<_, error>;
+
     /// Submit ONE FRAME on `on`: exactly `model.frame-size()` ordered slots.
     /// Slot i executes in wave i of the frame; the composer never moves a
     /// slot to another wave. `none` is a no-op for that wave. The slot list

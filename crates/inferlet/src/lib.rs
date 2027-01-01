@@ -173,6 +173,25 @@ pub mod model {
         crate::pie::inferlet::forward::adapters(&picks)
     }
 
+    /// Has the model's slots laid from here on, `(slot, file, reads)` each: the
+    /// slot by its name, its file by its name in the folder the server names,
+    /// and the kind of input it is given where the file reads several. It waits
+    /// while other programs hold other files there.
+    pub fn lay<'a>(
+        fills: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+    ) -> Result<(), String> {
+        let fills: Vec<_> = (fills.into_iter())
+            .map(
+                |(slot, name, reads)| crate::pie::inferlet::forward::SlotFill {
+                    slot: slot.to_string(),
+                    name: name.to_string(),
+                    reads: reads.map(str::to_string),
+                },
+            )
+            .collect();
+        crate::pie::inferlet::forward::lay(&fills)
+    }
+
     /// The switch `name` the model declares.
     #[must_use]
     pub fn switch(name: &str) -> Option<SwitchDecl> {

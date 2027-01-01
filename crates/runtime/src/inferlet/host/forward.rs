@@ -1978,6 +1978,36 @@ impl pie::inferlet::forward::Host for ProcessCtx {
             },
         )
     }
+
+    async fn lay(
+        &mut self,
+        fills: Vec<pie::inferlet::forward::SlotFill>,
+    ) -> Anyhow<Result<(), String>> {
+        // State handed on is read by a process of its own, which would go on
+        // from what these computed beside other weights.
+        if !fills.is_empty() && self.handles().is_some() {
+            return Ok(Err(
+                "a launch lent handles, or that gives any, lays nothing in the model's slots"
+                    .to_string(),
+            ));
+        }
+        let asked = (fills.into_iter())
+            .map(|fill| crate::model::slots::Asked {
+                slot: fill.slot,
+                name: fill.name,
+                reads: fill.reads,
+            })
+            .collect();
+        // (its own, first: it would wait for itself)
+        self.laid = None;
+        Ok(match crate::model::slots::laid(asked).await {
+            Ok(laid) => {
+                self.laid = laid;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        })
+    }
 }
 
 impl ProcessCtx {

@@ -66,6 +66,8 @@ pub struct ProcessCtx {
     /// The adapter the sets it makes, and its passes binding none, compute
     /// with (`forward.adapter`, `forward.adapters`).
     pub(crate) adapter: Option<crate::model::adapters::Adapter>,
+    /// The model's slots it asked to be laid (`forward.lay`).
+    pub(crate) laid: Option<crate::model::slots::Lease>,
     /// The hash of the program it runs, set as [`Self::keying`] is.
     program: Option<String>,
     /// This context's count among those a shutdown waits to see torn down
@@ -297,6 +299,7 @@ impl ProcessCtx {
             cached_tokens: 0,
             keying: None,
             adapter: None,
+            laid: None,
             program: None,
             live: Some(super::teardown::Live::new()),
             serve_sink: None,
