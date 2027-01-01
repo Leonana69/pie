@@ -39,8 +39,7 @@ use crate::partial::{self, Partials};
 
 /// The most pictures one request makes, as OpenAI's DALL·E 2 allows.
 pub const MAX_IMAGES: u32 = 10;
-/// The size a request that names none (or `auto`) gets.
-pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
+pub use inferlet::drawing::{DEFAULT_SIZE, Largest};
 
 /// What a request asks behind its picture (`background`): whatever the model
 /// draws, no transparency, or transparency.
@@ -855,18 +854,6 @@ pub fn pass_voxels_fit(voxels: u32, most: u32) -> Result<(), ApiError> {
         ));
     }
     Ok(())
-}
-
-/// The largest picture a model's meta states (`largest`): its latents, its
-/// pixels, the source stating it, and whether its release's code refuses a
-/// larger one (`enforced`) or it is its makers' word, past which a
-/// deployment serves what its rows hold.
-#[derive(Clone, Copy, Debug)]
-pub struct Largest<'a> {
-    pub latents: u32,
-    pub pixels: u64,
-    pub source: &'a str,
-    pub enforced: bool,
 }
 
 /// A 400 for a size whose `voxels` latents a lane are past the `most` the

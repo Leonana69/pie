@@ -47,6 +47,7 @@ use std::rc::Rc;
 
 use compat::partial::Events;
 use compat::{ApiError, Incoming, images};
+use inferlet::drawing::{self, Modality, Sampling, guidance_by_expert};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet::media;
@@ -520,73 +521,6 @@ fn seen_refusal(
     ))
 }
 
-/// The release's sampler defaults the model's meta states (`sampling`),
-/// each where it states it: what its pipeline samples a request naming
-/// none of them at.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Sampling {
-    steps: Option<u32>,
-    /// `guidance`: its number, or the first of one an expert
-    /// ([`guidance_by_expert`]).
-    guidance: Option<f32>,
-    /// `size`, `{"width", "height"}` in pixels: read by pictures and clips.
-    size: Option<(u32, u32)>,
-    /// `frames`: a clip's, where a request names none.
-    frames: Option<u32>,
-    /// `least_frames`: the fewest such a clip is cut to.
-    least_frames: Option<u32>,
-}
-
-impl Sampling {
-    fn of(meta: &serde_json::Value) -> std::result::Result<Sampling, String> {
-        let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
-        let count = |key: &str| (at(key)?.as_u64()).and_then(|v| u32::try_from(v).ok());
-        let size = match at("size") {
-            None => None,
-            Some(size) => {
-                let side = |key: &str| {
-                    (size.get(key))
-                        .and_then(serde_json::Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                        .filter(|&v| v > 0)
-                };
-                let (Some(width), Some(height)) = (side("width"), side("height")) else {
-                    return Err(format!(
-                        "`sampling.size` is `{{\"width\", \"height\"}}` in pixels, not {size}"
-                    ));
-                };
-                Some((width, height))
-            }
-        };
-        Ok(Sampling {
-            steps: count("steps"),
-            guidance: guidance_by_expert(meta)?
-                .first()
-                .copied()
-                .or_else(|| at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32)),
-            size,
-            frames: count("frames"),
-            least_frames: count("least_frames"),
-        })
-    }
-}
-
-/// The guidance the meta states one an expert (`sampling.guidance` a list,
-/// in its experts' order: Wan 2.2 A14B's high-noise expert's, then its
-/// low-noise one's); empty where it states one number, or none.
-fn guidance_by_expert(meta: &serde_json::Value) -> std::result::Result<Vec<f32>, String> {
-    match meta.get("sampling").and_then(|s| s.get("guidance")) {
-        Some(serde_json::Value::Array(each)) => (each.iter())
-            .map(|g| g.as_f64().map(|g| g as f32))
-            .collect::<Option<Vec<f32>>>()
-            .filter(|each| !each.is_empty())
-            .ok_or_else(|| {
-                format!("`sampling.guidance` is a number or one an expert, not {each:?}")
-            }),
-        _ => Ok(Vec::new()),
-    }
-}
-
 /// What the bound model's meta states of its release's sampling
 /// ([`Sampling::of`]).
 fn sampling() -> std::result::Result<Sampling, String> {
@@ -605,46 +539,9 @@ fn stated_negative(meta: &serde_json::Value) -> std::result::Result<Option<Strin
     }
 }
 
-/// What the model's latent decodes to, read from its facts in this one
-/// place: the route it is served at and the sampler that answers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Modality {
-    /// Pictures: a latent that decodes to pixels.
-    Image,
-    /// A waveform: a latent whose meta states the `audio` it decodes to.
-    Audio,
-    /// A clip: a latent that compresses time (`temporal_compression`),
-    /// whatever else the model decodes beside it.
-    Video,
-}
-
-impl Modality {
-    fn of_model() -> std::result::Result<Modality, String> {
-        Ok(Modality::of(model::latent()?, model::audio()?.is_some()))
-    }
-
-    /// A latent of pictures over time (compressing both space and time) is
-    /// a clip's, whatever it decodes beside it; else one whose model states
-    /// the `audio` it decodes to is a waveform's (its time compressed, no
-    /// space); else a picture's.
-    fn of(latent: Option<model::LatentSpace>, audio: bool) -> Modality {
-        match latent {
-            Some(space) if space.temporal_compression > 1 && space.spatial_compression > 1 => {
-                Modality::Video
-            }
-            _ if audio => Modality::Audio,
-            _ => Modality::Image,
-        }
-    }
-
-    /// The routes it is served at, the first its own.
-    fn routes(self) -> &'static [&'static str] {
-        match self {
-            Modality::Image => &["/v1/images/generations", "/v1/images/edits"],
-            Modality::Audio => &["/v1/audio/generations"],
-            Modality::Video => &["/v1/videos/generations"],
-        }
-    }
+/// What the bound model's latent decodes to ([`Modality::of`]).
+fn modality_of_model() -> std::result::Result<Modality, String> {
+    Ok(Modality::of(model::latent()?, model::audio()?.is_some()))
 }
 
 /// Whether a request's body is a form (an edit's files), not JSON.
@@ -670,7 +567,7 @@ async fn serve(
     // (a program it cannot sample before any prompt it cannot read)
     streamed(model::switch("stream").is_some())?;
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_unservable)?;
-    let modality = Modality::of_model().map_err(ApiError::openai_unservable)?;
+    let modality = modality_of_model().map_err(ApiError::openai_unservable)?;
     let routes = modality.routes();
     let asked = incoming.path.trim_end_matches('/');
     let options = incoming.asks_options();
@@ -708,22 +605,18 @@ fn picture_sampling(
     pinned: u32,
     stated: Sampling,
 ) -> std::result::Result<(u32, f32), ApiError> {
-    let steps = match (steps, pinned, stated.steps) {
-        (Some(steps), _, _) => steps,
-        (None, 1.., _) => pinned,
-        (None, 0, Some(stated)) => stated,
-        (None, 0, None) => return Err(images::steps_required()),
-    };
-    Ok((steps, guidance.or(stated.guidance).unwrap_or(1.0)))
+    let steps = steps
+        .or(stated.own_steps(pinned))
+        .ok_or_else(images::steps_required)?;
+    Ok((steps, guidance.unwrap_or(stated.own_guidance())))
 }
 
 /// A picture's size: the request's where it names one, else its release's
 /// the meta states (`sampling.size`), else the API's default.
 fn picture_size(req: &images::ImageRequest, stated: Sampling) -> (u32, u32) {
-    match (req.sized, stated.size) {
-        (true, _) => (req.width, req.height),
-        (false, Some(size)) => size,
-        (false, None) => images::DEFAULT_SIZE,
+    match req.sized {
+        true => (req.width, req.height),
+        false => stated.own_size(),
     }
 }
 
@@ -758,43 +651,6 @@ fn rows_beside_a_picture(meta: &serde_json::Value, stream: &str) -> Option<u32> 
         .get(stream)?
         .as_u64()?;
     u32::try_from(rows).ok()
-}
-
-/// The largest picture `meta` states (`largest`: its `pixels`, `source`, and
-/// `enforced`, whether its release's code refuses a larger one), its latents
-/// at the meta's compression; `None` where it states none.
-fn largest_stated(
-    meta: &serde_json::Value,
-) -> std::result::Result<Option<images::Largest<'_>>, String> {
-    let Some(largest) = meta.get("largest").filter(|l| l.is_object()) else {
-        return Ok(None);
-    };
-    let pixels = largest["pixels"].as_u64().ok_or_else(|| {
-        format!(
-            "`largest.pixels` is a count of pixels, not {}",
-            largest["pixels"]
-        )
-    })?;
-    let source = largest["source"]
-        .as_str()
-        .ok_or_else(|| format!("`largest.source` names a source, not {}", largest["source"]))?;
-    let enforced = largest["enforced"].as_bool().ok_or_else(|| {
-        format!(
-            "`largest.enforced` says whether its release's code refuses a larger picture, not {}",
-            largest["enforced"]
-        )
-    })?;
-    let f = meta
-        .pointer("/latent/spatial_compression")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1)
-        .max(1);
-    Ok(Some(images::Largest {
-        latents: u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX),
-        pixels,
-        source,
-        enforced,
-    }))
 }
 
 /// The sizes a model is made for, where it states them (`made_for.sizes`, each
@@ -877,17 +733,7 @@ struct SizeStep {
 impl SizeStep {
     /// The model's, of its meta and `sc` pixels a latent.
     fn of(meta: &serde_json::Value, sc: u32) -> std::result::Result<SizeStep, String> {
-        let grid = match meta.pointer("/latent/size_multiple") {
-            None => 1,
-            Some(stated) => stated
-                .as_u64()
-                .and_then(|m| u32::try_from(m).ok())
-                .filter(|&m| m > 0 && m % sc == 0)
-                .map(|m| m / sc)
-                .ok_or_else(|| {
-                    format!("`latent.size_multiple` is pixels, a multiple of {sc}, not {stated}")
-                })?,
-        };
+        let grid = drawing::size_grid(meta, sc)?;
         Ok(SizeStep { sc, grid })
     }
 
@@ -2017,7 +1863,7 @@ async fn generate(
     // where the meta states the largest picture, its latents and source are
     // named beside it, and whether its release refuses past it
     // ([`images::voxels_fit`]).
-    let release = largest_stated(&meta)?;
+    let release = images::Largest::of(&meta)?;
     // A decode the `args` tile reads a picture past what one fire of
     // it seats a tile a fire, so only its denoiser bounds the picture.
     let tiling = tile::Tiling::stated(&tile::args(), sc)?;
@@ -2127,7 +1973,7 @@ async fn generate(
     }
     let cfg = match space.guidance {
         model::Guidance::Embedded => false,
-        model::Guidance::Cfg => guidance > 1.0,
+        model::Guidance::Cfg => drawing::reads_negative(space.guidance, guidance),
         model::Guidance::Unguided if guidance == 1.0 => false,
         model::Guidance::Unguided => {
             return Err(crate::unguided(guidance).into());

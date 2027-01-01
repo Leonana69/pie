@@ -12,7 +12,7 @@ use inferlet::latent::prelude::*;
 use inferlet::media::Frames;
 use serde_json::Value;
 
-use crate::Modality;
+use inferlet::drawing::Modality;
 
 pub use crate::Failed;
 pub use crate::reference::encode;
@@ -83,7 +83,7 @@ pub async fn serve<S: Stage>(
     let own = (incoming.body.as_object_mut()).and_then(|body| body.remove(PLUGIN));
     crate::streamed(model::switch("stream").is_some())?;
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_unservable)?;
-    if !matches!(Modality::of_model(), Ok(Modality::Image)) {
+    if !matches!(crate::modality_of_model(), Ok(Modality::Image)) {
         return Err(ApiError::openai_unservable("this model draws no pictures").into());
     }
     let args = crate::tile::held(args);
