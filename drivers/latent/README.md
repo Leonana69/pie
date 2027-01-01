@@ -33,6 +33,10 @@ endpoints.
   part of the steps it counts in, and `kind` says what the picture is to a
   ControlNet that reads many kinds (a union): `pose`, `depth`, `lines`. Requests
   that name other files wait for one another.
+- **Another VAE**: Where the model is served with room for one (`[model] args =
+  { vaes = 1 }`), `"vae": "soft"` decodes a request's pictures, and encodes
+  those it reads, by that VAE of the server's folder (`[slots] folder`) in place
+  of the model's own.
 - **Streaming**: With `stream: true` the reply is OpenAI's events. `partial_images`
   asks for up to three small previews (a pixel a latent), or `partial_every`
   for one every so many seconds (0: each step). A model shows previews if it

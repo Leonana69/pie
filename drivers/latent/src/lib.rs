@@ -62,9 +62,11 @@ mod restore;
 mod sampler;
 mod sequence;
 mod skips;
+mod slots;
 mod start;
 mod stored;
 mod tile;
+mod vae;
 mod video;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
@@ -74,7 +76,7 @@ fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
 fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     pass.switch(at, "reading", reading)?;
     pass.switch(at, "stream", stream)?;
-    Ok(())
+    vae::on(pass, at, reading)
 }
 
 /// A decode pass's `pictures` (tiles of one, or the whole), a group each:
@@ -1581,8 +1583,10 @@ async fn serve_image(
         .await
         .map_err(Failed::into_error)?;
     let controls = (control::open(&req, &form, &meta).await).map_err(Failed::into_error)?;
+    let mut fills: Vec<_> = vae::open(req.vae.as_deref(), &meta)?.into_iter().collect();
+    fills.extend(controls.iter().flat_map(control::Opened::fills));
+    slots::lay(&fills)?;
     if let Some(controls) = &controls {
-        controls.lay()?;
         // (one naming no size, and no picture to draw over, is its first's)
         if !req.sized && req.references.is_empty() {
             let space = model::latent().map_err(ApiError::openai_server)?;

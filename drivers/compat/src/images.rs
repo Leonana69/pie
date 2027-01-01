@@ -9,7 +9,8 @@
 //! anew. `loras` names adapters of the server's folder of them to draw with,
 //! all together, each `{"name": ..., "weight": ...}` ([`Lora`]), and `control`
 //! the pictures it is told what to draw by, each beside the ControlNet that
-//! reads it ([`Control`]); a form states either as the same JSON in a field. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
+//! reads it ([`Control`]); a form states either as the same JSON in a field. `vae`
+//! names the VAE its pictures are decoded by in place of the model's own. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
 //! one that sends pictures, one made of them ([`seed_of`]); the reply states
 //! it; picture `i` is seeded `seed + i`), its `steps` and `guidance`, the `sampler` that steps it (one the model states it samples with), `clip_skip`, the layer its CLIP is read at, counted from the last, 1, a `negative_prompt` (the model's
 //! release's own by default, where its driver knows one, else the empty one) the sampler guides away from, the blocks that negative skips
@@ -90,6 +91,9 @@ pub struct ImageRequest {
     pub mask: Option<Reference>,
     /// The pictures it is told what to draw by.
     pub controls: Vec<Control>,
+    /// The VAE that decodes its pictures (`vae`), by its file's name in the
+    /// server's folder; `None`, the model's own.
+    pub vae: Option<String>,
     /// What it is shown of its pictures as they are drawn; answered whole
     /// where `None`.
     pub stream: Option<Partials>,
@@ -257,9 +261,10 @@ impl ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 32] = [
+const KEYS: [&str; 33] = [
     "loras",
     "control",
+    "vae",
     "negative_skip_layers",
     "skip_layer_guidance",
     "strength",
@@ -551,6 +556,12 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(invalid("`trace` must be a boolean", "trace")),
     };
+    let vae = match body.get("vae") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if name.is_empty() => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(invalid("`vae` must be a string", "vae")),
+    };
     let negative_prompt = match body.get("negative_prompt") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.clone()),
@@ -590,6 +601,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         references,
         loras: loras(body)?,
         controls: controls(body)?,
+        vae,
         strength: strength(body)?,
         mask,
         stream,
@@ -1071,6 +1083,17 @@ mod tests {
         );
         assert_eq!(param(json!({"prompt": "x", "sampler": 1})), "sampler");
         assert_eq!(param(json!({"prompt": "x", "clip_skip": "2"})), "clip_skip");
+    }
+
+    #[test]
+    fn a_vae_is_read_by_name() {
+        let vae = |body: Value| parse(&body).unwrap().vae;
+        assert_eq!(vae(json!({"prompt": "x"})), None);
+        assert_eq!(vae(json!({"prompt": "x", "vae": null})), None);
+        let named = vae(json!({"prompt": "x", "vae": "soft"}));
+        assert_eq!(named.as_deref(), Some("soft"));
+        let wrong = parse(&json!({"prompt": "x", "vae": 1})).unwrap_err();
+        assert_eq!(wrong.body["error"]["param"], "vae");
     }
 
     #[test]

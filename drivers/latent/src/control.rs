@@ -24,6 +24,7 @@ use inferlet::latent::prelude::*;
 use inferlet::media::{Filter, Frames};
 use serde_json::Value;
 
+use crate::slots::Fill;
 use crate::{Failed, on, reference};
 
 /// The reading that makes a picture's hint, and the key a request asks by.
@@ -174,13 +175,14 @@ impl Opened {
         self.asked.len()
     }
 
-    /// Has the ControlNet of each laid in the slot that is its.
-    pub fn lay(&self) -> std::result::Result<(), ApiError> {
-        let fills = (self.asked.iter().zip(&self.stated.slots)).map(|(asked, slot)| {
-            let kind = asked.kind.as_ref().map(|(kind, _)| kind.as_str());
-            (slot.as_str(), asked.name.as_str(), kind)
-        });
-        inferlet::model::lay(fills).map_err(refused)
+    /// What lays the ControlNet of each in the slot that is its.
+    pub fn fills(&self) -> impl Iterator<Item = Fill<'_>> {
+        (self.asked.iter().zip(&self.stated.slots)).map(|(asked, slot)| Fill {
+            key: CONTROL,
+            slot,
+            name: &asked.name,
+            reads: asked.kind.as_ref().map(|(kind, _)| kind.as_str()),
+        })
     }
 
     /// The size drawn under the first of them where the request names none: as
