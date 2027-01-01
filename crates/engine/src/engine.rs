@@ -649,6 +649,11 @@ pub trait Programs: Engine {
         Err(Error::unsupported(self.kind(), "beam_list"))
     }
 
+    /// Lands the planes of `registration` at the places the load keeps, beside
+    /// those its adapter has: a wide one may come in several. What a lane that
+    /// carries its id computes with from the next fire on. One of no planes
+    /// lets go of the adapter, which no lane to come may carry. The ids are the
+    /// caller's to pick, of [`crate::ADAPTER_IDS`], past those the load serves.
     fn adapter(&mut self, registration: &AdapterRegistration) -> Result<()>;
 }
 

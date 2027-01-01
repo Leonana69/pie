@@ -1,6 +1,7 @@
 //! Lanes of two adapters a load serves, and one of none, in one fire: each
 //! answers what the `backend-cpu` oracle answers it alone. The second adapter
-//! corrects one of the two places the first does.
+//! corrects one of the two places the first does. One registered while the
+//! load serves answers as they do.
 
 use std::collections::BTreeMap;
 
@@ -169,5 +170,39 @@ fn lanes_of(model: &str, sites: [&str; 2], rank: u32, brought: bool) {
                 "{id:?}: {off} off, and {apart} from {other:?}"
             );
         }
+    }
+
+    // One registered since, its planes in two halves, answers as the served
+    // one that holds the same; forgotten, its id takes another's.
+    let word_of = |shell: &mut backend_metal::Shell, adapter: u32| {
+        let seated = Seated {
+            adapter: Some(adapter),
+            ..Seated::of(Lane {
+                slot: 0,
+                word: word(&prompts[0], Some(adapter)),
+                tokens: &prompts[0],
+            })
+        };
+        shell.fire_seated(&[seated]).expect("it fires").remove(0)
+    };
+    let last = engine::ADAPTER_IDS - 1;
+    let registered = |id: u32, planes: &[AdapterPlane]| AdapterRegistration {
+        id,
+        planes: planes.to_vec(),
+    };
+    for like in [0, 1] {
+        let planes = &served[like as usize].planes;
+        for half in planes.chunks(planes.len().div_ceil(2)) {
+            shell
+                .register_adapter(&registered(last, half))
+                .expect("it lands");
+        }
+        let own = word_of(&mut shell, like);
+        assert_eq!(word_of(&mut shell, last), own, "as adapter {like}");
+        let refused = shell.register_adapter(&registered(like, planes));
+        assert!(refused.is_err(), "adapter {like} is the load's");
+        shell
+            .register_adapter(&registered(last, &[]))
+            .expect("it goes");
     }
 }

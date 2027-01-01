@@ -1706,13 +1706,7 @@ impl engine::Completion for Metal {
 
 impl engine::Programs for Metal {
     fn adapter(&mut self, registration: &AdapterRegistration) -> EngineResult<()> {
-        Err(Error::Invalid(format!(
-            "adapter {} is operator-declared, and no backend hosts operator-declared \
-             adapters: an adapter arrives through a program's `lora` sink at bind, its \
-             planes the bind's seeds, and lands in `Adapter` slots shared by every \
-             instance that carries the same planes",
-            registration.id
-        )))
+        (self.loaded_mut()?.register_adapter(registration)).map_err(fault)
     }
 
     fn register(&mut self, registration: &ProgramRegistration) -> EngineResult<ProgramId> {

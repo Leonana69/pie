@@ -1,6 +1,9 @@
 use poem_ir::{BankDecl, BankKind, Split, Trace};
 use serde::{Deserialize, Serialize};
 
+/// The adapters a load tells apart at once, by the ids its lanes carry.
+pub const ADAPTER_IDS: u32 = 256;
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterPlane {
     pub bank: String,

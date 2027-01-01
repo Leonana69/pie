@@ -31,9 +31,8 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
-/// The adapter ids a bank's address table holds: one a landed adapter
-/// (an item of `Adapter` slots) at a time.
-pub const ADAPTER_IDS: u32 = 256;
+/// The adapter ids a bank's address table holds: one an adapter at a time.
+pub use engine::ADAPTER_IDS;
 
 /// Where one adapter's plane of a bank lies, an entry of the bank's address
 /// table (the kernels' `PlaneAt`): its GPU address, and the rows and columns it
@@ -72,6 +71,8 @@ pub struct Weights {
     bank_region: Option<crate::inputs::Region>,
     /// The adapters the load serves for its life.
     served: Served,
+    /// Those registered since, by id.
+    brought: BTreeMap<u32, Hosted>,
     /// Weights the load derives from the stored ones, each with what it is
     /// (a ledger line of its own): fixed weights outside the pool.
     decoded: Vec<(&'static str, Buffer)>,
@@ -105,7 +106,26 @@ struct Served {
     /// Their planes, in one buffer kept resident.
     buffer: Option<Buffer>,
     /// Where each lies in it, by its bank and its adapter's id.
-    planes: Vec<(String, u32, PlaneAt)>,
+    planes: Vec<Landed>,
+}
+
+/// A plane landed: its bank, the adapter it is of, and where it lies.
+type Landed = (String, u32, PlaneAt);
+
+/// An adapter registered after the load ([`Weights::host_adapter`]): its
+/// planes' buffers, and the banks they are of.
+#[derive(Debug, Default)]
+struct Hosted {
+    buffers: Vec<Buffer>,
+    banks: Vec<String>,
+}
+
+fn ids_past(need: u32) -> Fault {
+    Fault::Ceiling {
+        what: "adapter ids a bank's table holds",
+        need: u64::from(need),
+        have: u64::from(ADAPTER_IDS),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,6 +334,7 @@ impl Weights {
             banks: banks(trace, &places),
             bank_region: None,
             served: Served::default(),
+            brought: BTreeMap::new(),
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
@@ -375,18 +396,26 @@ impl Weights {
     ) -> Result<()> {
         let count = u32::try_from(adapters.len()).unwrap_or(u32::MAX);
         if count > ADAPTER_IDS {
-            return Err(Fault::Ceiling {
-                what: "adapter ids a bank's table holds",
-                need: u64::from(count),
-                have: u64::from(ADAPTER_IDS),
-            });
+            return Err(ids_past(count));
         }
         self.served.ids = count;
+        (self.served.buffer, self.served.planes) = self.landed(device, adapters)?;
+        Ok(())
+    }
+
+    /// The planes of `adapters` in one buffer kept resident, and where each
+    /// lies; no buffer where they hold none.
+    fn landed(
+        &self,
+        device: &Context,
+        adapters: &[engine::AdapterRegistration],
+    ) -> Result<(Option<Buffer>, Vec<Landed>)> {
         let bytes = served_bytes(adapters);
         if bytes == 0 {
-            return Ok(());
+            return Ok((None, Vec::new()));
         }
         let mut buffer = Buffer::zeroed(device, bytes)?;
+        let mut planes = Vec::new();
         let mut at = 0;
         for adapter in adapters {
             for plane in &adapter.planes {
@@ -402,14 +431,53 @@ impl Weights {
                 let address = buffer.address_at(at).ok_or_else(|| Fault::Unbound {
                     what: "a GPU address for the adapters the load serves".to_string(),
                 })?;
-                let plane_at = PlaneAt { address, ..held };
-                (self.served.planes).push((plane.bank.clone(), adapter.id, plane_at));
+                planes.push((plane.bank.clone(), adapter.id, PlaneAt { address, ..held }));
                 at += (plane.bytes.len() as u64).next_multiple_of(ALIGN);
             }
         }
         device.hold_resident([buffer.slab()], true)?;
-        self.served.buffer = Some(buffer);
+        Ok((Some(buffer), planes))
+    }
+
+    /// Lands `adapter`'s planes beside those its id has, for lanes of the
+    /// fires from here on.
+    pub fn host_adapter(
+        &mut self,
+        device: &Context,
+        adapter: &engine::AdapterRegistration,
+    ) -> Result<()> {
+        if adapter.id >= ADAPTER_IDS {
+            return Err(ids_past(adapter.id.saturating_add(1)));
+        }
+        let (buffer, planes) = self.landed(device, std::slice::from_ref(adapter))?;
+        let hosted = self.brought.entry(adapter.id).or_default();
+        hosted.buffers.extend(buffer);
+        hosted
+            .banks
+            .extend(planes.iter().map(|(bank, ..)| bank.clone()));
+        for (bank, id, plane) in planes {
+            self.write_entry(&bank, id, plane)?;
+        }
         Ok(())
+    }
+
+    /// Lets go of what adapter `id` holds: no lane of a fire in flight, nor
+    /// of one to come, is corrected by it.
+    pub fn forget_adapter(&mut self, device: &Context, id: u32) -> Result<()> {
+        let Some(hosted) = self.brought.remove(&id) else {
+            return Ok(());
+        };
+        for bank in &hosted.banks {
+            self.point(bank, id, None)?;
+        }
+        device.hold_resident(hosted.buffers.iter().map(Buffer::slab), false)?;
+        Ok(())
+    }
+
+    /// Whether adapter `id` was registered after the load.
+    #[must_use]
+    pub fn hosts(&self, id: u32) -> bool {
+        self.brought.contains_key(&id)
     }
 
     /// The adapters the load serves for its life: ids `0..` are theirs, those
@@ -462,22 +530,22 @@ impl Weights {
     /// adapter's whole plane of the bank lies), or at nothing (`None`): what
     /// the correction reads from the next fire on.
     pub fn point(&mut self, name: &str, id: u32, address: Option<u64>) -> Result<()> {
-        if id >= ADAPTER_IDS {
-            return Err(Fault::Ceiling {
-                what: "adapter ids a bank's table holds",
-                need: u64::from(id) + 1,
-                have: u64::from(ADAPTER_IDS),
-            });
-        }
         let bank = self.banks.get(name).ok_or_else(|| Fault::Adapter {
             bank: name.to_string(),
             why: "not a bank this plan declares".to_string(),
         })?;
-        let at = bank.table_at + u64::from(id) * PlaneAt::BYTES;
         let plane = address.map_or(PlaneAt::default(), |address| PlaneAt {
             address,
             ..bank.whole()
         });
+        self.write_entry(name, id, plane)
+    }
+
+    fn write_entry(&mut self, name: &str, id: u32, plane: PlaneAt) -> Result<()> {
+        if id >= ADAPTER_IDS {
+            return Err(ids_past(id.saturating_add(1)));
+        }
+        let at = self.banks[name].table_at + u64::from(id) * PlaneAt::BYTES;
         let region = self.bank_region.as_mut().ok_or_else(|| Fault::Unbound {
             what: "the registered banks' tables, laid at the load".to_string(),
         })?;
@@ -1006,7 +1074,10 @@ impl Weights {
     }
 
     fn adapter_bytes(&self) -> u64 {
-        self.served.buffer.as_ref().map_or(0, Buffer::bytes)
+        (self.served.buffer.iter())
+            .chain(self.brought.values().flat_map(|hosted| &hosted.buffers))
+            .map(Buffer::bytes)
+            .sum()
     }
 
     /// The weights by what they are, a ledger line each: the store, the
@@ -2086,6 +2157,7 @@ fn warm(
         banks: banks(trace, places),
         bank_region: None,
         served: Served::default(),
+        brought: BTreeMap::new(),
         decoded: Vec::new(),
         hosted,
         unchecked: (!filed.is_empty()).then_some(artifact),

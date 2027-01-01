@@ -44,7 +44,7 @@ pub mod transfer;
 pub mod wire;
 pub mod writes;
 
-pub use adapter::{AdapterPlane, AdapterRegistration, Adapters};
+pub use adapter::{ADAPTER_IDS, AdapterPlane, AdapterRegistration, Adapters};
 pub use caps::{
     Capabilities, DeviceFacts, FireLimits, GuestCost, HostOp, HostOps, LibraryForms, MixedLanes,
     MixedRung, PoolFacts, stated_frames,

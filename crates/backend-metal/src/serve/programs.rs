@@ -245,6 +245,24 @@ impl Shell {
         Ok(Some(banks))
     }
 
+    /// Lands the planes of `registration` beside those its adapter has, or,
+    /// where it holds none, lets go of the adapter once every fire in flight
+    /// has landed (`Programs::adapter`).
+    pub fn register_adapter(&mut self, registration: &engine::AdapterRegistration) -> Result<()> {
+        let id = registration.id;
+        if registration.planes.is_empty() {
+            self.drain()?;
+            return self.weights.forget_adapter(&self.device, id);
+        }
+        if id < self.weights.served_ids() || self.landings.values().any(|at| at.id == id) {
+            return Err(Fault::Adapter {
+                bank: registration.planes[0].bank.clone(),
+                why: format!("adapter {id} is one the load serves, or a program brought"),
+            });
+        }
+        self.weights.host_adapter(&self.device, registration)
+    }
+
     /// Lands the adapter `instance` carries (`planes`, a bank's plane each)
     /// in the `Adapter` slots the runtime took for its item (`slots`, in
     /// bank-name order): where another instance landed the same item there,
@@ -279,7 +297,9 @@ impl Shell {
             return Ok(landing.id);
         }
         let id = (self.weights.served_ids()..crate::weights::ADAPTER_IDS)
-            .find(|id| !self.landings.values().any(|landing| landing.id == *id))
+            .find(|id| {
+                !self.weights.hosts(*id) && !self.landings.values().any(|landing| landing.id == *id)
+            })
             .ok_or(Fault::Ceiling {
                 what: "adapter ids a bank's table holds",
                 need: u64::from(crate::weights::ADAPTER_IDS) + 1,
