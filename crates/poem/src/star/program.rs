@@ -68,6 +68,9 @@ pub(crate) struct ModelGen<V> {
     /// The fields of its state its drafting heads are (`["mtp"]`): what
     /// they hold alone no trunk layer reads.
     pub(crate) drafting: V,
+    /// The fields of its state no artifact of the model holds, each laid
+    /// while it is served from a file of its own (`["control.0"]`).
+    pub(crate) slots: V,
     /// What a load and an import of it warn of, a line each.
     pub(crate) warns: V,
     /// What it publishes of itself to its guests (`{"latent": {"channels":
@@ -94,6 +97,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
             drafting: self.drafting.freeze(freezer)?,
+            slots: self.slots.freeze(freezer)?,
             warns: self.warns.freeze(freezer)?,
             meta: self.meta.freeze(freezer)?,
         })
@@ -118,6 +122,7 @@ where
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
             "drafting" => Some(self.drafting.to_value()),
+            "slots" => Some(self.slots.to_value()),
             "warns" => Some(self.warns.to_value()),
             "meta" => Some(self.meta.to_value()),
             _ => None,
@@ -135,6 +140,7 @@ where
             "media".into(),
             "meta".into(),
             "parts".into(),
+            "slots".into(),
             "state".into(),
             "warns".into(),
         ]
@@ -153,8 +159,11 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// each part's media by the part's name (`{"vision":
     /// media.image(...)}`); `drafting`, the fields of its state (a path to
     /// one below a field, as a part's) its drafting heads are (`["mtp"]`),
-    /// whose weights and states no trunk layer reads; `warns`, the lines a
-    /// load and an import of it warn with; `meta`, what it
+    /// whose weights and states no trunk layer reads; `slots`, the fields of
+    /// its state no artifact of the model holds (`["control.0"]`), each laid
+    /// while it is served from a file of its own, which may leave out whole
+    /// what one stated below it holds (`["control.0", "control.0.union"]`);
+    /// `warns`, the lines a load and an import of it warn with; `meta`, what it
     /// publishes of itself to its guests (`{"latent": {"channels": 32}}`), a
     /// dict of bools, ints, floats, strings, `None`, and lists and dicts of
     /// them, which the host passes on as JSON, unread. A program's entry
@@ -169,6 +178,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] drafting: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] slots: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] warns: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
         heap: Heap<'v>,
@@ -185,6 +195,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         drafting_of(drafting)?;
+        let slots = slots
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
+        slots_of(slots)?;
         let warns = warns
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
@@ -265,6 +279,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             media,
             exclusive,
             drafting,
+            slots,
             warns,
             meta,
         }))
@@ -1454,6 +1469,15 @@ impl Program {
                     self.entry
                 );
             }
+            let slots = slots_of(model_in(model).slots.to_value())?;
+            for param in &mut traced.params {
+                // (one stated below another is the part of it a file may lack)
+                param.placement = match slots.iter().filter(|s| lies_in(s, &param.name)).count() {
+                    0 => continue,
+                    1 => poem_ir::ParamPlacement::Slot,
+                    _ => poem_ir::ParamPlacement::SlotPart,
+                };
+            }
             Ok(traced)
         })
     }
@@ -1651,6 +1675,40 @@ impl Program {
         })
     }
 
+    /// The slots the program states (`program(..., slots = ...)`), in order:
+    /// what the names of each one's weights start with.
+    #[must_use]
+    pub fn slots(&self) -> Vec<String> {
+        slots_of(self.frozen_model().slots.to_value()).unwrap_or_default()
+    }
+
+    /// The file `src` of what a slot of `kind` holds (a slot's first field:
+    /// `control` of `control.0`), read onto the program by what its importer
+    /// states for the kind (`slots = {"control": controls}`, each
+    /// `controls(b, s, c)`), every weight as [`Program::import_canonical`]
+    /// names it. None where the importer reads none of the kind.
+    ///
+    /// # Errors
+    ///
+    /// A file that reader does not read.
+    pub fn import_slot(
+        &self,
+        src: &ztensor::Source,
+        kind: &str,
+        knobs: &Knobs,
+    ) -> Result<Option<ModelContract>, crate::import::Error> {
+        let Some(importer) = (self.importer.as_ref()).and_then(|from| from.of_slot(kind)) else {
+            return Ok(None);
+        };
+        let as_stored = crate::Lowering::default();
+        let mut read = self.import_reading(src, None, knobs, &as_stored, Some(importer), None)?;
+        // (what the model states itself, of no file, is its own artifact's)
+        let slots = self.slots();
+        (read.tensors)
+            .retain(|held| in_slot(&slots, &held.name) || !held.expr.sources().is_empty());
+        Ok(Some(read))
+    }
+
     fn import_reading(
         &self,
         src: &ztensor::Source,
@@ -1778,6 +1836,12 @@ impl Program {
             if let Some((tp, stored)) = own {
                 let mut reads = Vec::new();
                 formats::own_reads(named, &mut reads);
+                // (the artifact holds none of a slot's)
+                let slots = slots_of(model_in(model).slots.to_value()).map_err(failed)?;
+                reads.retain(|read| match read {
+                    formats::Read::Own(w, _) => !in_slot(&slots, &w.name),
+                    _ => true,
+                });
                 let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
                 let joins = if declaring { stored } else { &lowering.joins };
                 let mut reads =
@@ -3968,6 +4032,8 @@ struct Importer {
     /// function of the dimensions that returns it, alone or with the arguments
     /// the driver reads.
     serves: Option<OwnedFrozenValue>,
+    /// `slots`: what reads the file of a slot of each kind, by the kind.
+    slots: Option<OwnedFrozenValue>,
     /// The `config(...)` of the family's own file, where it defines one: the
     /// dimensions its `model(...)` is built of, of the same arguments.
     config: Option<OwnedFrozenValue>,
@@ -3977,6 +4043,21 @@ struct Importer {
 }
 
 impl Importer {
+    /// This importer reading what a slot of `kind` holds in place of a release.
+    fn of_slot(&self, kind: &str) -> Option<Importer> {
+        let read = |slots: FrozenValue| {
+            starlark::values::dict::DictRef::from_value(slots.to_value())?
+                .get_str(kind)?
+                .unpack_frozen()
+        };
+        let reader = self.slots.as_ref()?;
+        let reader = reader.try_map(|slots| read(slots).ok_or(())).ok()?;
+        Some(Importer {
+            checkpoints: reader,
+            ..self.clone()
+        })
+    }
+
     /// What the importer's functions are handed of a program opened with
     /// `args`: the family's `config(**args)`, and beside its fields `args`,
     /// those arguments, as a dict.
@@ -4612,6 +4693,7 @@ fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<Import
         })?,
         stored: module.get("precisions").ok(),
         serves: module.get("serves").ok(),
+        slots: module.get("slots").ok(),
     })
 }
 
@@ -4663,6 +4745,40 @@ fn drafting_of(v: Value<'_>) -> anyhow::Result<Vec<Vec<String>>> {
             Ok(path.split('.').map(str::to_string).collect())
         })
         .collect()
+}
+
+/// A model's `slots` (`program(..., slots = ...)`), each a path of its
+/// state's fields (`"control.0"`).
+fn slots_of(v: Value<'_>) -> anyhow::Result<Vec<String>> {
+    let not_paths = || {
+        anyhow::anyhow!(
+            "`program(..., slots = ...)` lists the fields of the state that are laid from files of \
+             their own (`[\"control.0\"]`), not {v}"
+        )
+    };
+    let list = ListRef::from_value(v).ok_or_else(not_paths)?;
+    list.iter()
+        .map(|item| {
+            let path = item.unpack_str().ok_or_else(not_paths)?;
+            if path.split('.').any(str::is_empty) {
+                anyhow::bail!(
+                    "`program(..., slots = ...)`: {path:?} is no path of the state's fields"
+                );
+            }
+            Ok(path.to_string())
+        })
+        .collect()
+}
+
+/// Whether the weight `name` is one of a slot of `slots`.
+fn in_slot(slots: &[String], name: &str) -> bool {
+    slots.iter().any(|slot| lies_in(slot, name))
+}
+
+/// Whether the field `name` is the field `path` or one below it.
+fn lies_in(path: &str, name: &str) -> bool {
+    name.strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// The names of the weights and states the drafting heads at `paths` of the

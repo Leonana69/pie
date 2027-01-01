@@ -32,6 +32,7 @@ mod a_quantized_leg_s_reader_states_the_dtype_it_holds;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
 mod a_read_resizes_a_table_as_torch_does;
 mod a_request_s_rows_are_found_by_what_reads_them;
+mod a_slot_is_read_from_a_file_of_its_own;
 mod a_split_must_cover_its_row;
 mod a_tensor_kept_permuted_is_read_in_its_own_order;
 mod a_text_reading_a_position_table_serves_a_context_within_it;
