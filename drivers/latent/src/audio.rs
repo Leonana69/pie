@@ -343,6 +343,7 @@ pub async fn generate(
             edit: None,
             stored: Vec::new(),
         },
+        None,
     )
     .await?;
     let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;

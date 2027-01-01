@@ -25,6 +25,10 @@ endpoints.
   (`sampling.solvers`); a wrong name is a 400 that lists them. `clip_skip`
   counts, from the last layer (1), which one of a model's CLIP reads the prompt:
   SD 1.5 takes 1 to 4, SDXL 2 to 4.
+- **Streaming**: With `stream: true` the reply is OpenAI's events. `partial_images`
+  asks for up to three small previews (a pixel a latent), or `partial_every`
+  for one every so many seconds (0: each step). A model shows previews if it
+  states how its latent looks (`latent.preview`).
 - **Super-resolution**: One-step restorers upscale the input image by the
   model's scale factor and ignore `prompt`.
 - **Skip-layer guidance** (MOSS-Image, Stable Diffusion 3.5):

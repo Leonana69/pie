@@ -12,6 +12,7 @@ load("./flux2.poem", "PACK", flux2_vae = "vae")
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "TRAIN_STEPS", "snapped_flow_sigmas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/skips.poem", "skipped", "skipping", "unless")
@@ -196,6 +197,7 @@ def moss_image(c):
                 "channels": 32,
                 "spatial_compression": 8,
                 "size_multiple": 8 * PACK,
+                "preview": PREVIEWS["flux2"],
                 "temporal_compression": 1,
                 "first_frames": 1,
                 "guidance": "cfg",

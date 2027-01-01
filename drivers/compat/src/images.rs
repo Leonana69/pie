@@ -16,9 +16,10 @@
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file. `width` and `height` each stand in for their
 //! side of `size`, as on the clip route, a `size` saying otherwise refused.
+//! `stream` answers in events, each picture shown as it is drawn as
+//! `partial_images` or `partial_every` says ([`crate::partial`]).
 //! What asks for a picture this route does not draw is refused by name
-//! (`stream`, `partial_images`, a
-//! `output_compression` below 100, `input_fidelity: high`, another
+//! (an `output_compression` below 100, `input_fidelity: high`, another
 //! API's `num_inference_steps` or `guidance_scale`, and in a JSON body a
 //! form's `image`), and so is an edit that sends no picture
 //! ([`ImageRequest::edits`]); any other key it does not read passes, named in
@@ -31,6 +32,7 @@ use crate::error::ApiError;
 use crate::image::{Picture, to_base64};
 use crate::multipart::{Form, Part, Source};
 use crate::numbers;
+use crate::partial::{self, Partials};
 
 /// The most pictures one request makes, as OpenAI's DALL·E 2 allows.
 pub const MAX_IMAGES: u32 = 10;
@@ -85,6 +87,9 @@ pub struct ImageRequest {
     pub strength: Option<f64>,
     /// The picture whose transparent pixels say what is drawn anew.
     pub mask: Option<Reference>,
+    /// What it is shown of its pictures as they are drawn; answered whole
+    /// where `None`.
+    pub stream: Option<Partials>,
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
@@ -189,7 +194,7 @@ impl ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 30] = [
+const KEYS: [&str; 31] = [
     "loras",
     "negative_skip_layers",
     "skip_layer_guidance",
@@ -214,6 +219,7 @@ const KEYS: [&str; 30] = [
     "background",
     "stream",
     "partial_images",
+    "partial_every",
     "output_compression",
     "input_fidelity",
     "num_inference_steps",
@@ -422,18 +428,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             ));
         }
     };
-    only(
-        body,
-        "stream",
-        &json!(false),
-        "a picture here is answered whole",
-    )?;
-    only(
-        body,
-        "partial_images",
-        &json!(0),
-        "a picture here is answered whole",
-    )?;
+    let stream = partial::asked(body)?;
     only(
         body,
         "output_compression",
@@ -532,12 +527,13 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         loras: loras(body)?,
         strength: strength(body)?,
         mask,
+        stream,
         unread,
     })
 }
 
 /// The form fields read as numbers, as a JSON body states them.
-const NUMBERS: [&str; 10] = [
+const NUMBERS: [&str; 11] = [
     "n",
     "strength",
     "seed",
@@ -547,6 +543,7 @@ const NUMBERS: [&str; 10] = [
     "width",
     "height",
     "partial_images",
+    "partial_every",
     "output_compression",
 ];
 
@@ -1078,7 +1075,7 @@ mod tests {
         for (key, served, not) in [
             ("background", json!("opaque"), json!("red")),
             ("background", json!("transparent"), json!(true)),
-            ("stream", json!(false), json!(true)),
+            ("stream", json!(false), json!("yes")),
             ("partial_images", json!(0), json!(2)),
             ("output_compression", json!(100), json!(80)),
             ("input_fidelity", json!("low"), json!("high")),

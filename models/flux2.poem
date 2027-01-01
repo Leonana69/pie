@@ -12,6 +12,7 @@ load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "resid
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
@@ -452,6 +453,7 @@ def flux2(c):
             # (a picture's side in pixels is a multiple of this: 8 pixels
             # a latent, a token's square of them)
             "size_multiple": 8 * PACK,
+            "preview": PREVIEWS["flux2"],
             "temporal_compression": 1,
             "first_frames": 1,
             # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided

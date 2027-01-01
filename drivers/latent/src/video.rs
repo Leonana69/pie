@@ -1667,6 +1667,7 @@ pub async fn generate(
             edit: None,
             stored: Vec::new(),
         },
+        None,
     )
     .await?;
 

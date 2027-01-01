@@ -100,6 +100,7 @@ pub mod holdback;
 pub mod lane;
 pub mod mask;
 pub mod pieces;
+pub mod preview;
 pub mod speculative;
 pub mod stand_in;
 pub mod step;

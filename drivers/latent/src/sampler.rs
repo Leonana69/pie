@@ -26,6 +26,7 @@ use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
+use crate::preview::{self, Shown};
 use crate::reference::Sights;
 use crate::skips::{Branch, Skips};
 use crate::stored::Stored;
@@ -861,11 +862,17 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
 
 /// Runs `d`'s loop on `pipe`: every step's pass submitted, the samples left
 /// in their channels.
+/// `stream`, where a request has one, is shown the first sample of each item
+/// as it goes ([`crate::preview`]).
 #[expect(
     clippy::too_many_lines,
     reason = "one loop: its bindings, its prologue and epilogue, its passes"
 )]
-pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Denoised, Failed> {
+pub async fn denoise(
+    pipe: &Pipeline,
+    d: Denoise<'_>,
+    mut stream: Option<&mut preview::Stream>,
+) -> std::result::Result<Denoised, Failed> {
     let solver = d.solver.map_or_else(model::solver, Ok)?;
     let start = model::start()?;
     let causal_context = model::latent()?.is_some_and(|space| space.causal_context);
@@ -1128,7 +1135,16 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 .unwrap_or_default()
         })
         .collect();
-    let epilogue_of = |part: Vec<u32>, last: bool, how: How| {
+    // What each step keeps for a stream of the clips (`j` 0, one frame).
+    let shown = match (&stream, samples.first().map(|sample| sample.shape)) {
+        (Some(stream), Some(Shape::Clip([1, h, w, c]))) => {
+            stream.shown([h, w, c], d.items, d.sched.steps(), num_steps)?
+        }
+        _ => None,
+    };
+    // (`seen`: how many steps the pass is sent for)
+    let epilogue_of = |part: Vec<u32>, last: bool, how: How, seen: u32| {
+        let see = (shown.as_ref().filter(|_| last)).map(|shown| shown.keep(seen));
         let (stepped, grids_ep, velocities, kept, seeds) = (
             samples.clone(),
             grids.clone(),
@@ -1184,6 +1200,15 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 let sig = grid.sigmas.read();
                 let xs = reshape(sample.x.take(), [rows, ch]);
                 let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
+                if let Some(see) = see.as_ref().filter(|_| sample.j == 0) {
+                    let denoised = match grid.tables {
+                        Tables::Dpm([_, skip, out, ..], _) => {
+                            &(&by(&skip, &step) * &xs) + &(&by(&out, &step) * &v)
+                        }
+                        _ => &xs - &(&by(&grid.sigmas, &step) * &v),
+                    };
+                    see(sample.item, &denoised);
+                }
                 // The unit noise of the evaluation that lands at `i`.
                 let noise_at = |i: &Tensor| {
                     let key = scatter_set(
@@ -1325,7 +1350,8 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                    first: bool,
                    part: &[u32],
                    last: bool,
-                   how: How|
+                   how: How,
+                   seen: u32|
      -> std::result::Result<(Built, (u32, u32), Clips), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
@@ -1368,7 +1394,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         if first {
             pass.prologue(prologue.clone());
         }
-        let step = epilogue_of(part.to_vec(), last, how);
+        let step = epilogue_of(part.to_vec(), last, how, seen);
         let landed = stateful.then(|| Channel::new([1], dtype::u32));
         pass.epilogue(move || {
             step();
@@ -1411,24 +1437,28 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     };
     // A step's passes: the groups it runs (the release's guidance at 1 runs
     // no unconditional).
-    let parts_of =
-        |reading: &str, first: bool, how: How| -> std::result::Result<Vec<Built>, Failed> {
-            let groups = &groups_of(how);
-            let fits = fit(&d, reading)?;
-            let parts = split(groups, &fits, |part, at| {
-                let first = first && at.is_none_or(|i| i == 0);
-                let last = at.is_none_or(|i| i + 1 == groups.len());
-                let clock = clocked.then(|| clock_of(part, first)).transpose()?;
-                let (pass, rows, clips) =
-                    pass_of(reading, first && clock.is_none(), part, last, how)?;
-                Ok((clock.into_iter().chain([pass]), rows, clips))
-            })??;
-            Ok(parts.into_iter().flatten().collect())
-        };
+    let parts_of = |reading: &str,
+                    first: bool,
+                    how: How,
+                    seen: u32|
+     -> std::result::Result<Vec<Built>, Failed> {
+        let groups = &groups_of(how);
+        let fits = fit(&d, reading)?;
+        let parts = split(groups, &fits, |part, at| {
+            let first = first && at.is_none_or(|i| i == 0);
+            let last = at.is_none_or(|i| i + 1 == groups.len());
+            let clock = clocked.then(|| clock_of(part, first)).transpose()?;
+            let (pass, rows, clips) =
+                pass_of(reading, first && clock.is_none(), part, last, how, seen)?;
+            Ok((clock.into_iter().chain([pass]), rows, clips))
+        })??;
+        Ok(parts.into_iter().flatten().collect())
+    };
     // (a step's passes, by its reading, whether it is the first, and how it
     // is guided)
     type Key = (String, bool, How);
-    let mut passes: Vec<(Key, Vec<Built>)> = Vec::new();
+    let mut passes: Vec<(Key, Vec<Built>, usize)> = Vec::new();
+    let newest = || shown.as_ref().map_or(0, Shown::newest);
     let mut flying = VecDeque::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
     let key_of = |step: u32| -> Key {
@@ -1447,7 +1477,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             // A lane that keeps a state (a recurrence over its rows) reads
             // each evaluation's rows from none: a pass and sets of its own,
             // held till it lands, two in flight.
-            let parts = parts_of(&key.0, key.1, key.2)?;
+            let parts = parts_of(&key.0, key.1, key.2, 1)?;
             let run = groups_of(key.2);
             let lanes = run.len() * d.streams.len() / parts.len();
             for (pass, landed) in parts {
@@ -1461,23 +1491,46 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     landed.take_host::<Vec<u32>>().await?;
                 }
             }
+            if let (Some(stream), Some(shown)) = (&mut stream, &shown) {
+                shown.sent(newest());
+                if let Some(landed) = step.checked_sub(2) {
+                    stream.show(shown, landed as usize).await?;
+                }
+            }
             readings.push(key.0);
             continue;
         }
-        let i = match passes.iter().position(|(k, _)| *k == key) {
+        let i = match passes.iter().position(|(k, ..)| *k == key) {
             Some(i) => i,
             None => {
-                passes.push((key.clone(), parts_of(&key.0, key.1, key.2)?));
+                let sends = (step..num_steps).filter(|&later| key_of(later) == key);
+                let parts = parts_of(&key.0, key.1, key.2, sends.count() as u32)?;
+                passes.push((key.clone(), parts, newest()));
                 passes.len() - 1
             }
         };
         for (pass, _) in &passes[i].1 {
             pass.submit(pipe)?;
         }
+        if let Some(shown) = &shown {
+            shown.sent(passes[i].2);
+        }
         // A pass no later step fires goes now: it closes as its last fire
         // lands, and its program's memory with it.
-        passes.retain(|(k, _)| (step + 1..num_steps).any(|later| key_of(later) == *k));
+        passes.retain(|(k, ..)| (step + 1..num_steps).any(|later| key_of(later) == *k));
         readings.push(key.0);
+    }
+    if let (Some(stream), Some(shown)) = (stream, &shown) {
+        // (every pass is sent by now; a stateful loop has shown all but its
+        // last two)
+        let from = if stateful {
+            num_steps.saturating_sub(2)
+        } else {
+            0
+        };
+        for step in from..num_steps {
+            stream.show(shown, step as usize).await?;
+        }
     }
     // What the solver carried and the velocities kept end with the loop: a
     // process keeps every channel it does not release, and the decode's

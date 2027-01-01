@@ -41,6 +41,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use compat::partial::Events;
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
@@ -54,6 +55,7 @@ mod compose;
 mod ends;
 mod opened;
 mod opening;
+mod preview;
 mod reference;
 mod restore;
 mod sampler;
@@ -1514,6 +1516,10 @@ async fn serve_restore(
     restorer: &restore::Restore,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (req, form) = image_request(incoming, http).await?;
+    if req.stream.is_some() {
+        let why = "this model draws its `images` larger in one step, and has nothing to stream";
+        return Err(ApiError::openai(why, Some("stream")).into());
+    }
     let (png, size) = restore::draw(&req, &form, restorer)
         .await
         .map_err(Failed::into_error)?;
@@ -1587,6 +1593,14 @@ async fn serve_image(
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
+    let mut stream = req.stream.map(|asked| {
+        let events = Events {
+            edit: incoming.path.trim_end_matches('/').ends_with("/edits"),
+            created: incoming.time,
+            pictures: req.n,
+        };
+        preview::Stream::new(asked, events)
+    });
     // (what an edit asks past the deployment's memory, its pictures ask)
     let drawing = async {
         if let Some(refused) = steps_refusal(steps, inferlet::latent::most_steps()) {
@@ -1598,7 +1612,17 @@ async fn serve_image(
             None => None,
         };
         let from = from.as_ref();
-        generate(&req, pictures, from, opened, template, steps, guidance).await
+        let said = (steps, guidance);
+        generate(
+            &req,
+            pictures,
+            from,
+            opened,
+            template,
+            said,
+            stream.as_mut(),
+        )
+        .await
     };
     let drawn = drawing
         .await
@@ -1608,7 +1632,12 @@ async fn serve_image(
             }
             failed => failed,
         })
-        .map_err(Failed::into_error)?;
+        .map_err(Failed::into_error);
+    let drawn = match (drawn, stream) {
+        (Ok(drawn), Some(stream)) => return stream.finish(&drawn, req.seed),
+        (Err(refused), Some(stream)) => return stream.fail(refused),
+        (drawn, None) => drawn?,
+    };
     let trace = (drawn.trace)
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
@@ -1862,8 +1891,8 @@ async fn generate(
     from: Option<&start::From>,
     opened: Option<opened::Opened>,
     template: &PromptTemplate,
-    steps: u32,
-    guidance: f32,
+    (steps, guidance): (u32, f32),
+    mut stream: Option<&mut preview::Stream>,
 ) -> std::result::Result<Drawn, Failed> {
     let asked_sampler = asked_sampler(req.sampler.as_deref())?;
     let solver = asked_sampler.map(|sampler| sampler.solver);
@@ -2559,6 +2588,9 @@ async fn generate(
             });
         }
     }
+    if let Some(stream) = &mut stream {
+        stream.size = window.map_or((width, height), |(_, _, w, h)| (w, h));
+    }
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -2580,6 +2612,7 @@ async fn generate(
             edit,
             stored: read,
         },
+        stream,
     )
     .await?;
     if let Some(trace) = &mut trace {

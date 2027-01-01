@@ -10,6 +10,7 @@
 # a request skips some (`clip_skip`). Read from a diffusers pipeline or a bare
 # UNet.
 
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
@@ -83,6 +84,7 @@ def sd15(c, kv = None):
                 # (a picture's side in pixels is a multiple of this: 8 pixels
                 # a latent, its UNet's grid of latents)
                 "size_multiple": 8 * unet_grid(c.channels),
+                "preview": PREVIEWS["sd15"],
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided

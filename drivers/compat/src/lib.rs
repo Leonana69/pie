@@ -60,6 +60,7 @@ pub mod models;
 pub mod multipart;
 pub mod numbers;
 mod openai;
+pub mod partial;
 pub mod peak;
 pub mod prompt;
 pub mod reply;

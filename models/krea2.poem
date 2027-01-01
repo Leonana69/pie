@@ -10,6 +10,7 @@
 load("./lib/elemwise.poem", "add_bias", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
+load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
 load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
@@ -402,6 +403,7 @@ def krea2(c, kv = dtype.bf16):
                 # (a picture's side in pixels is a multiple of this: 8 pixels
                 # a latent, its denoiser's patch of latents)
                 "size_multiple": 8 * c.patch,
+                "preview": PREVIEWS["qwen_image"],
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
