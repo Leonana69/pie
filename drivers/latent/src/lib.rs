@@ -45,7 +45,7 @@ use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet::media;
-use inferlet::model::InputAxis;
+use inferlet::model::{InputAxis, Solver};
 
 use compat::formats::latent as template;
 
@@ -1139,6 +1139,24 @@ pub(crate) fn one_asked(n: Option<u32>, what: &str) -> std::result::Result<(), A
     }
 }
 
+/// The solver a request's `sampler` names, one the bound model samples with
+/// ([`Solver::offered`]); `None`, the release's own, where it names none.
+fn asked_solver(name: Option<&str>) -> std::result::Result<Option<Solver>, ApiError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let offered = inferlet::model::meta_value()
+        .and_then(|meta| Solver::offered(&meta))
+        .map_err(ApiError::openai_server)?;
+    match offered.iter().find(|(held, _)| held == name) {
+        Some(&(_, solver)) => Ok(Some(solver)),
+        None => {
+            let names: Vec<&str> = offered.iter().map(|(name, _)| name.as_str()).collect();
+            Err(images::sampler_refused(name, &names))
+        }
+    }
+}
+
 /// The 400 for a guidance asked of a model whose release samples without
 /// it (`latent.guidance` `none`).
 pub(crate) fn unguided(guidance: f32) -> ApiError {
@@ -1812,6 +1830,7 @@ async fn generate(
     steps: u32,
     guidance: f32,
 ) -> std::result::Result<Drawn, Failed> {
+    let solver = asked_solver(req.sampler.as_deref())?;
     // An edit that names no size makes its lone picture's canvas and
     // answers the picture's window of it.
     let reference::Pictures {
@@ -2259,6 +2278,7 @@ async fn generate(
             made: &made,
             items: req.n,
             seed: req.seed,
+            solver,
             sched: &sched,
             cells: w * h,
             guidance,
@@ -2509,6 +2529,7 @@ async fn generate(
             made: &made,
             items: req.n,
             seed: req.seed,
+            solver,
             sched: &sched,
             cells: n,
             guidance,

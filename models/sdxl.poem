@@ -11,7 +11,7 @@
 # `image_size` for its time ids. Read from a diffusers pipeline or a bare
 # UNet.
 
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
+load("./lib/schedules.poem", "EPSILON_SOLVERS", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
@@ -44,7 +44,7 @@ def sdxl(c, kv = dtype.bf16):
     # variance (diffusers v0.19.0 `schedulers/scheduling_euler_discrete.py`:181-186,
     # `init_noise_sigma`). Its denoiser and decode read that size's latents
     # at least where a deployment can seat them.
-    sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1024, "height": 1024}, "timestep_spacing": c.spacing}
+    sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1024, "height": 1024}, "timestep_spacing": c.spacing, "solvers": EPSILON_SOLVERS}
     at_default = default_size(struct(sampling = sampling), 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(

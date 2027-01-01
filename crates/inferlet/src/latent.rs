@@ -11,9 +11,9 @@ pub use conditions::conditioned;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule, SamplingSchedule,
-        Trace, UniPc, apg, at, cfg_combine, conditioned, cut, cut_prompt, dynamic_shift,
-        euler_step, noise, rng_state,
+        Ancestral, DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule,
+        SamplingSchedule, Trace, UniPc, apg, at, cfg_combine, conditioned, cut, cut_prompt,
+        dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -666,6 +666,53 @@ impl Drop for DenoiseLoop {
     }
 }
 
+/// Euler ancestral steps (k-diffusion's `sample_euler_ancestral`, its `eta`
+/// at 1) over a flow's sigmas, as per-step scalar tables: step `k` lands `x`
+/// on `keep[k] · x + toward[k] · v + noise[k] · n`, `v` the velocity at
+/// `sigmas[k]` and `n` unit noise of the step's own. k-diffusion's step runs
+/// over `σ = s / (1 - s)`, whose `x` is the flow's over `1 - s`: from `σ`
+/// it steps to `σ_down = σ'² / σ` and adds `σ' · sqrt(1 - (σ' / σ)²)` of
+/// noise to stand at `σ'`. A step onto 0 adds none; one from pure noise (`s`
+/// 1, `σ` past every number) keeps the denoised alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ancestral {
+    pub keep: Vec<f32>,
+    pub toward: Vec<f32>,
+    pub noise: Vec<f32>,
+}
+
+impl Ancestral {
+    /// The tables over `sigmas` (descending, ending in 0).
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a table is read at the f32 the guest computes in"
+    )]
+    pub fn of(sigmas: &[f32]) -> Ancestral {
+        let steps = sigmas.len().saturating_sub(1);
+        let mut t = Ancestral {
+            keep: Vec::with_capacity(steps),
+            toward: Vec::with_capacity(steps),
+            noise: Vec::with_capacity(steps),
+        };
+        for pair in sigmas.windows(2) {
+            let (s, next) = (f64::from(pair[0]), f64::from(pair[1]));
+            // (`σ' / σ`, and `σ_down / σ'` the same)
+            let ratio = if s > 0.0 && next < 1.0 {
+                next * (1.0 - s) / (s * (1.0 - next))
+            } else {
+                0.0
+            };
+            let down = next * ratio;
+            t.keep.push((1.0 - next + down) as f32);
+            t.toward.push((down * (1.0 - s) - (1.0 - next) * s) as f32);
+            t.noise
+                .push((next * (1.0 - ratio * ratio).max(0.0).sqrt()) as f32);
+        }
+        t
+    }
+}
+
 /// DPM-Solver++ 2M over a flow schedule, as per-fire scalar tables indexed
 /// by `DenoiseLoop`'s fire `k` (fire 0 is the seed and steps nowhere; fire
 /// `k` steps from `sigmas[k-1]` to `sigmas[k]`). With `x0 = x - sigma_s * v`
@@ -970,6 +1017,10 @@ mod tests {
             of(serde_json::json!({"sampling": {"solver": "dpmpp_2m"}})),
             Ok(crate::meta::Solver::Dpmpp2m)
         );
+        assert_eq!(
+            of(serde_json::json!({"sampling": {"solver": "euler_ancestral"}})),
+            Ok(crate::meta::Solver::EulerAncestral)
+        );
         let unipc = serde_json::json!({"sampling": {"solver": {
             "kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": true
         }}});
@@ -984,6 +1035,103 @@ mod tests {
         let unstated = serde_json::json!({"sampling": {"solver": {"kind": "unipc", "order": 2}}});
         assert!(of(unstated).unwrap_err().contains("`variant`"));
         assert!(of(serde_json::json!({"sampling": {"solver": "ddim"}})).is_err());
+    }
+
+    #[test]
+    fn a_request_may_name_the_release_s_solver_and_those_the_model_states() {
+        use crate::meta::Solver;
+        let offered = |sampling: serde_json::Value| {
+            Solver::offered(&serde_json::json!({ "sampling": sampling }))
+        };
+        let named = |name: &str, solver| (name.to_string(), solver);
+        assert_eq!(
+            Solver::offered(&serde_json::json!({})),
+            Ok(vec![named("euler", Solver::Euler)])
+        );
+        // The release's own first, once.
+        assert_eq!(
+            offered(serde_json::json!({"solvers": ["dpmpp_2m", "euler", "euler_ancestral"]})),
+            Ok(vec![
+                named("euler", Solver::Euler),
+                named("dpmpp_2m", Solver::Dpmpp2m),
+                named("euler_ancestral", Solver::EulerAncestral),
+            ])
+        );
+        let unipc = serde_json::json!({
+            "kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": true
+        });
+        let own = offered(serde_json::json!({ "solver": unipc })).unwrap();
+        assert_eq!(own[0].0, "unipc");
+        for wrong in [
+            serde_json::json!("euler"),
+            serde_json::json!(["ddim"]),
+            serde_json::json!(["unipc"]),
+            serde_json::json!([1]),
+        ] {
+            let refused = offered(serde_json::json!({ "solvers": wrong })).unwrap_err();
+            assert!(refused.contains("`sampling.solvers`"), "{refused}");
+        }
+    }
+
+    // k-diffusion 0.1.1's `sample_euler`, `sample_euler_ancestral` and
+    // `sample_dpmpp_2m` over `σ = s / (1 - s)` of these flow sigmas, from
+    // `z0 · (1 + σ_0)`, the denoised of `x` at `σ`
+    // `0.5 sin(3 x / (1 + σ)) + 0.4 σ / (1 + σ)` and each ancestral step's
+    // noise as stated, land where a flow's tables do.
+    #[test]
+    fn a_flow_steps_as_k_diffusion_s_solvers_do() {
+        const SIGMAS: [f32; 6] = [0.93, 0.8, 0.62, 0.4, 0.15, 0.0];
+        const NOISE: [[f64; 3]; 5] = [
+            [0.5, -0.25, 1.0],
+            [-1.5, 0.75, 0.1],
+            [0.2, 0.4, -0.6],
+            [1.1, -0.9, 0.3],
+            [0.0; 3],
+        ];
+        let at = |table: &[f32], k: usize| f64::from(table[k]);
+        let denoised = |x: f64, k: usize| 0.5 * (3.0 * x).sin() + 0.4 * at(&SIGMAS, k);
+        let velocity = |x: f64, k: usize| (x - denoised(x, k)) / at(&SIGMAS, k);
+        let close = |got: [f64; 3], want: [f64; 3]| {
+            for (got_, want_) in got.iter().zip(want) {
+                assert!((got_ - want_).abs() < 1e-5, "{got:?}, not {want:?}");
+            }
+        };
+        let start = [0.3f64, -1.2, 0.8];
+
+        let t = Ancestral::of(&SIGMAS);
+        let mut i = 0;
+        let ancestral = start.map(|mut x| {
+            for (k, noise) in NOISE.iter().enumerate() {
+                x = at(&t.keep, k) * x
+                    + at(&t.toward, k) * velocity(x, k)
+                    + at(&t.noise, k) * noise[i];
+            }
+            i += 1;
+            x
+        });
+        close(ancestral, [0.216_652_028, 0.545_037_091, 0.557_688_684]);
+
+        let t = Dpm2m::of(&SamplingSchedule::from_sigmas(SIGMAS.to_vec(), 1));
+        let dpm = start.map(|mut x| {
+            let mut last = 0.0;
+            for k in 0..5 {
+                let d = x - at(&SIGMAS, k) * velocity(x, k);
+                let blended = d + at(&t.mix, k + 1) * (d - last);
+                x = at(&t.ratio, k + 1) * x + at(&t.gain, k + 1) * blended;
+                last = d;
+            }
+            x
+        });
+        close(dpm, [0.552_553_099, -0.439_401_825, 0.542_327_438]);
+    }
+
+    #[test]
+    fn an_ancestral_step_from_pure_noise_keeps_the_denoised_alone() {
+        let t = Ancestral::of(&[1.0, 0.75, 0.0]);
+        // `x - v` is the denoised: 0.25 of it, and 0.75 of fresh noise.
+        assert_eq!((t.keep[0], t.toward[0], t.noise[0]), (0.25, -0.25, 0.75));
+        // The step onto 0 lands on the denoised and adds none.
+        assert_eq!((t.keep[1], t.toward[1], t.noise[1]), (1.0, -0.75, 0.0));
     }
 
     #[test]
