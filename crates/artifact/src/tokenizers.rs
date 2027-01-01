@@ -890,6 +890,48 @@ mod tests {
     }
 
     #[test]
+    fn a_release_of_weights_alone_reads_the_tokenizers_pie_ships() {
+        // SDXL's single file holds no tokenizer. Its importer names CLIP's
+        // vocabulary, shipped beside the importers, after the release's own.
+        let _catalog = crate::catalog::tests::catalog();
+        let program = crate::catalog::open_spec("sdxl").unwrap_or_else(|e| panic!("{e}"));
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("sdxl.safetensors");
+        let shipped = stated(&program, None, &weights).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(shipped.missing.is_empty(), "{:?}", shipped.missing);
+        for field in ["tokenizer", "tokenizer_2"] {
+            let ids = shipped.named[field].tokenizer().encode("a photo of a cat");
+            assert_eq!(ids, [320, 1125, 539, 320, 2368], "{field}");
+        }
+
+        // A release's own files are read where it holds them: alike where
+        // they are CLIP's, and no shipped file stands in for one it cannot read.
+        let clip = shipped_dirs().next().unwrap().join("clip");
+        let own = dir.path().join("tokenizer");
+        for folder in ["tokenizer", "tokenizer_2"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            for file in ["vocab.json", "merges.txt"] {
+                std::fs::copy(clip.join(file), dir.path().join(folder).join(file)).unwrap();
+            }
+        }
+        let held = stated(&program, None, &weights).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(held.identity, shipped.identity);
+        let refused = || match stated(&program, None, &weights) {
+            Ok(_) => panic!("a release's own vocabulary it cannot read starts"),
+            Err(why) => format!("{why:#}"),
+        };
+        std::fs::write(own.join("vocab.json"), b"{not json").unwrap();
+        let unread = refused();
+        assert!(unread.contains(&own.display().to_string()), "{unread}");
+
+        // Nor for a pair it holds one file of.
+        std::fs::remove_file(own.join("merges.txt")).unwrap();
+        let half = refused();
+        assert!(half.contains("and not"), "{half}");
+        assert!(half.contains("merges.txt"), "{half}");
+    }
+
+    #[test]
     fn a_program_s_tokenizers_are_asked_for_by_name() {
         // Two named, with the role `end` on another token in each.
         let entry = format!(
