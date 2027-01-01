@@ -455,9 +455,7 @@ def flux2(c):
             "temporal_compression": 1,
             "first_frames": 1,
             # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
-            # beside the unconditional where `guidance` is past 1; `none`: its
-            # release samples without guidance, and a request asking for it is
-            # refused)
+            # beside the unconditional where `guidance` is past 1)
             "guidance": c.guidance,
         },
         # A reference picture is read under a megapixel, Lanczos-shrunk
@@ -528,11 +526,15 @@ SIZES = {
         double_blocks = 5,
         single_blocks = 20,
         guidance_embeds = False,
-        # Unguided: step-distilled (its model_index.json's `is_distilled`),
-        # its pipeline guides none (diffusers v0.43.0 pipelines/flux2/
-        # pipeline_flux2_klein.py:587-596); its card samples at
-        # `guidance_scale` 1 (black-forest-labs/FLUX.2-klein-4B README.md:69).
-        guidance = "none",
+        # Unguided unless asked: step-distilled (its model_index.json's
+        # `is_distilled`), its card samples at `guidance_scale` 1
+        # (black-forest-labs/FLUX.2-klein-4B README.md:69). The base it was
+        # distilled from holds the same weights by name and shape, so it, and a
+        # tune of it, is served as this one: it is guided beside the
+        # unconditional (diffusers v0.43.0 pipelines/flux2/
+        # pipeline_flux2_klein.py:587-596), in more steps, both a request's
+        # to say.
+        guidance = "cfg",
         te_hidden = 2560,
         te_vocab = 151936,
         te_q_heads = 32,
@@ -581,10 +583,11 @@ SIZES = {
         double_blocks = 8,
         single_blocks = 24,
         guidance_embeds = False,
-        # Unguided: "step-distilled to 4 inference steps", sampled at
-        # `guidance_scale` 1 (black-forest-labs/FLUX.2-klein-9B README.md:33,
-        # :80), its pipeline the 4B's (pipeline_flux2_klein.py:587-596).
-        guidance = "none",
+        # Unguided unless asked: "step-distilled to 4 inference steps", sampled
+        # at `guidance_scale` 1 (black-forest-labs/FLUX.2-klein-9B
+        # README.md:33, :80), its pipeline the 4B's, and its base served as it
+        # as the 4B's is.
+        guidance = "cfg",
         te_hidden = 4096,
         te_vocab = 151936,
         te_q_heads = 32,
