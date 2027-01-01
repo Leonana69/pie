@@ -8,13 +8,19 @@ use anyhow::{Result, bail};
 use checkpoint::file::Metadata;
 use poem::Arg;
 
-use crate::slot::Kind;
+use crate::slot::{Kind, With};
 
 pub const KIND: Kind = Kind {
     name: "look",
     one: "an IP-Adapter",
     none: "no IP-Adapter",
-    with: Some("the image encoder it reads a picture by"),
+    with: Some(With {
+        is: is_encoder,
+        fits: |program, adapter| {
+            let meta: serde_json::Value = serde_json::from_str(&program.meta()).unwrap_or_default();
+            prompt_width(adapter).is_some_and(|width| meta["look"]["width"] == width)
+        },
+    }),
     alike: false,
     opens: |metadata| Arg::Str(encoder_of(metadata).map_or("", |it| it.argument).into()),
     is: is_adapter,
@@ -64,17 +70,37 @@ fn is_adapter(metadata: &Metadata) -> bool {
     (metadata.weights()).any(|raw| raw.name.starts_with("ip_adapter."))
 }
 
-/// The encoder the adapter `metadata` describes reads a picture by.
+/// The encoder the adapter `metadata` describes reads a picture by, or the one
+/// it is.
 fn encoder_of(metadata: &Metadata) -> Option<&'static Encoder> {
-    let &[_, width] = shape_of(metadata, PROJECTION)? else {
-        return None;
+    let width = match shape_of(metadata, PROJECTION) {
+        Some(&[_, width]) => width,
+        Some(_) => return None,
+        None => *shape_of(metadata, EMBEDS)?.first()?,
     };
     ENCODERS.iter().find(|encoder| encoder.embeds == width)
 }
 
+/// Whether what `metadata` describes is an image encoder adapters read by, and
+/// nothing else: a CLIP's half that reads pictures.
+fn is_encoder(metadata: &Metadata) -> bool {
+    let embeds = shape_of(metadata, EMBEDS);
+    let known = |encoder: &Encoder| embeds == Some(&[encoder.embeds, encoder.hidden]);
+    ENCODERS.iter().any(known)
+        && !(metadata.weights()).any(|raw| raw.name.starts_with("text_model."))
+}
+
+/// How wide a prompt the model reads that the adapter `metadata` describes was
+/// made for.
+fn prompt_width(metadata: &Metadata) -> Option<i64> {
+    shape_of(metadata, "ip_adapter.1.to_k_ip.weight")?
+        .get(1)
+        .copied()
+}
+
 fn made_for(metadata: &Metadata) -> Option<String> {
-    let width = shape_of(metadata, "ip_adapter.1.to_k_ip.weight")?.get(1)?;
-    Some(crate::control::family(u64::try_from(*width).unwrap_or(0)))
+    let width = u64::try_from(prompt_width(metadata)?).unwrap_or(0);
+    Some(crate::control::family(width))
 }
 
 /// Refuses an adapter of another kind, which holds the same keys and values and

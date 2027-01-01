@@ -19,6 +19,9 @@ pub enum Kind {
     Model,
     /// Weights that ride on a base model.
     Adapter,
+    /// What a model holds in a slot, by itself: a ControlNet, an IP-Adapter, a
+    /// VAE or an upscaler ([`Checked::slot`]).
+    Slot,
 }
 
 /// What this build does with a source.
@@ -31,6 +34,17 @@ pub enum Verdict {
     Convert,
     /// Nothing here loads it; `reason` says why.
     Unsupported,
+    /// It is a model, and which one was not asked ([`Asked::Kind`]).
+    Unasked,
+}
+
+/// How much a check says of a checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// All: which model it is, which takes seconds to find, and whether it loads.
+    All,
+    /// What kind of thing it is, and of a model no more.
+    Kind,
 }
 
 /// An adapter's facts, as its own files state them.
@@ -84,12 +98,24 @@ pub struct Checked {
     /// What the model is read with, where the source is only what draws in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<String>,
+    /// The slot it goes in, and the models that have one it fits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<crate::slot::Told>,
+    /// Whether what draws in a diffusion model is in it, where which model it is
+    /// was not asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draws: bool,
 }
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
 /// with `(source, Result<Checked>)` as each finishes.
-pub fn check_many<S, F>(lines: &[S], engine: Engine, arch: Option<&runtime::arch::Arch>, on_each: F)
-where
+pub fn check_many<S, F>(
+    lines: &[S],
+    engine: Engine,
+    arch: Option<&runtime::arch::Arch>,
+    asked: Asked,
+    on_each: F,
+) where
     S: AsRef<str> + Sync,
     F: Fn(&str, Result<Checked>) + Sync,
 {
@@ -106,7 +132,7 @@ where
                     let Some(source) = next.lock().expect("sources poisoned").next() else {
                         return;
                     };
-                    on_each(source, check(source, engine, arch));
+                    on_each(source, check(source, engine, arch, asked));
                 }
             });
         }
@@ -213,8 +239,14 @@ fn configured_platform(doc: &str) -> Result<Option<Engine>> {
 }
 
 /// Checks a local checkpoint/adapter directory, LoRA file or packed `.zt` artifact at
-/// `source`: a `.zt` as the architecture `arch` serves it.
-pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -> Result<Checked> {
+/// `source`: a `.zt` as the architecture `arch` serves it. Of a model, as much as
+/// is `asked`.
+pub fn check(
+    source: &str,
+    engine: Engine,
+    arch: Option<&runtime::arch::Arch>,
+    asked: Asked,
+) -> Result<Checked> {
     runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
     let path = Path::new(source);
     if path.is_file()
@@ -222,7 +254,11 @@ pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zt"))
     {
-        return Ok(of_zt_file(source, path, engine, arch));
+        return Ok(match (of_slot_file(source, path), asked) {
+            (Some(checked), _) => checked,
+            (None, Asked::All) => of_zt_file(source, path, engine, arch),
+            (None, Asked::Kind) => unasked(source, false),
+        });
     }
     if runtime::adapters::Adapter::is_one(path) {
         return Ok(adapter(source, path, engine, arch));
@@ -233,7 +269,21 @@ pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -
             .any(|held| ext.eq_ignore_ascii_case(held))
     };
     if path.is_file() && path.extension().is_some_and(checkpoint) {
-        return Ok(model(source, path, engine, arch));
+        let held = crate::import::checkpoint_metadata(path);
+        if let Some(checked) = held
+            .as_ref()
+            .ok()
+            .and_then(|held| in_slot(source, path, held))
+        {
+            return Ok(checked);
+        }
+        return Ok(match asked {
+            Asked::All => model(source, path, engine, arch),
+            Asked::Kind => unasked(
+                source,
+                held.is_ok_and(|held| checkpoint::file::pieces::holds_denoiser(path, &held)),
+            ),
+        });
     }
     if !path.is_dir() {
         bail!(
@@ -241,7 +291,59 @@ pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -
              checkpoint file or LoRA file"
         );
     }
-    Ok(of_folder(source, path, engine, arch))
+    Ok(match asked {
+        Asked::All => of_folder(source, path, engine, arch),
+        Asked::Kind => unasked(source, false),
+    })
+}
+
+/// A model that no more is said of ([`Asked::Kind`]).
+fn unasked(source: &str, draws: bool) -> Checked {
+    Checked {
+        verdict: Verdict::Unasked,
+        draws,
+        ..blank(source, Kind::Model)
+    }
+}
+
+/// The checkpoint file at `path`, which `held` describes, where it is for a
+/// model's slot; `None` of a model.
+fn in_slot(source: &str, path: &Path, held: &checkpoint::file::Metadata) -> Option<Checked> {
+    let opened = runtime::engine::load::open_source(path, None).ok()?;
+    let (told, taken) = crate::slot::told(&opened, held)?;
+    let half = told.half.is_some();
+    let checked = Checked {
+        verdict: Verdict::Ready,
+        unchecked: half.then(|| "what only reading it with its other half tells".to_string()),
+        slot: Some(told),
+        ..blank(source, Kind::Slot)
+    };
+    Some(match taken {
+        Ok(()) => checked,
+        Err(why) => unsupported(checked, &format!("{why:#}")),
+    })
+}
+
+/// The `.zt` at `path`, where it is what an import wrote for a model's slot.
+fn of_slot_file(source: &str, path: &Path) -> Option<Checked> {
+    let held = checkpoint::file::serve::Pointers::of(path).ok()?;
+    let slot = held.slot?;
+    let fits = match &held.poem {
+        Some(poem) => vec![poem.file.clone()],
+        None => (runtime::catalog::entries_laying(&slot.kind).iter())
+            .map(|entry| format!("{entry}.poem"))
+            .collect(),
+    };
+    Some(Checked {
+        verdict: Verdict::Ready,
+        slot: Some(crate::slot::Told {
+            kind: slot.kind,
+            fits,
+            reads: slot.reads,
+            ..crate::slot::Told::default()
+        }),
+        ..blank(source, Kind::Slot)
+    })
 }
 
 pub(crate) fn of_zt_file(
@@ -415,6 +517,8 @@ fn blank(source: &str, kind: Kind) -> Checked {
         base: None,
         adapter: None,
         parts: Vec::new(),
+        slot: None,
+        draws: false,
     }
 }
 
@@ -829,5 +933,171 @@ mod platform_tests {
             None
         );
         assert!(configured_platform("[engine]\ntype = \"abacus\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    /// What a file of `tensors` (names and shapes, their values zeros) is said to
+    /// be where no more than its kind is asked.
+    fn kind_of(tensors: &[(&str, &[usize])]) -> Checked {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("it.safetensors");
+        let (mut header, mut end) = (serde_json::Map::new(), 0);
+        for (name, shape) in tensors {
+            let start = end;
+            end += shape.iter().product::<usize>() * 4;
+            let held = serde_json::json!({
+                "dtype": "F32", "shape": shape, "data_offsets": [start, end],
+            });
+            header.insert((*name).to_string(), held);
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        bytes.resize(bytes.len() + end, 0);
+        std::fs::write(&file, bytes).unwrap();
+        let metal = Engine::from(Platform::Metal);
+        check(file.to_str().unwrap(), metal, None, Asked::Kind).unwrap()
+    }
+
+    #[test]
+    fn half_of_an_ip_adapter_tells_the_models_it_is_for_and_its_encoder() {
+        let adapter = |prompt: usize, picture: usize| {
+            kind_of(&[
+                ("image_proj.proj.weight", &[4, picture]),
+                ("ip_adapter.1.to_k_ip.weight", &[2, prompt]),
+            ])
+        };
+        for (prompt, picture, fits, opens) in [
+            (2048, 1280, "sdxl.poem", "bigg"),
+            (2048, 1024, "sdxl.poem", "vit_h"),
+            (768, 1024, "sd15.poem", "vit_h"),
+        ] {
+            let said = adapter(prompt, picture);
+            assert_eq!((said.kind, said.verdict), (Kind::Slot, Verdict::Ready));
+            let slot = said.slot.unwrap();
+            assert_eq!(slot.fits, [fits]);
+            assert_eq!(slot.opens.as_deref(), Some(opens));
+            assert_eq!(slot.half.as_deref(), Some("first"));
+        }
+        let encoder = kind_of(&[("visual_projection.weight", &[1024, 1280])]);
+        let slot = encoder.slot.unwrap();
+        assert_eq!(
+            (slot.kind.as_str(), slot.half.as_deref()),
+            ("look", Some("with"))
+        );
+        assert_eq!(slot.opens.as_deref(), Some("vit_h"));
+        // a whole CLIP, its words' half beside it, is none
+        let clip: [(&str, &[usize]); 2] = [
+            ("visual_projection.weight", &[1024, 1280]),
+            ("text_model.final_layer_norm.weight", &[8]),
+        ];
+        assert_eq!(kind_of(&clip).kind, Kind::Model);
+    }
+
+    #[test]
+    fn what_no_slot_holds_is_refused_by_what_it_is() {
+        for (name, shape, kind, what) in [
+            (
+                "lllite_unet_input_blocks_4.depth.0.weight",
+                &[2, 2][..],
+                "control",
+                "ControlNet-LLLite",
+            ),
+            (
+                "ip_adapter.1.to_k_ip.weight",
+                &[2, 2048],
+                "look",
+                "Plus or FaceID",
+            ),
+        ] {
+            let said = kind_of(&[(name, shape)]);
+            assert_eq!(
+                (said.kind, said.verdict),
+                (Kind::Slot, Verdict::Unsupported)
+            );
+            assert_eq!(said.slot.unwrap().kind, kind);
+            assert!(
+                said.reason.as_ref().unwrap().contains(what),
+                "{:?}",
+                said.reason
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_is_said_to_draw_without_asking_which_it_is() {
+        for (name, draws) in [
+            ("model.diffusion_model.input_blocks.0.0.weight", true),
+            ("net.llm_adapter.blocks.0.cross_attn.q_proj.weight", true),
+            ("model.layers.0.self_attn.q_proj.weight", false),
+        ] {
+            let said = kind_of(&[(name, &[2, 2])]);
+            assert_eq!((said.kind, said.verdict), (Kind::Model, Verdict::Unasked));
+            assert_eq!(said.draws, draws, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use inferlet::drawing::{Drawing, Makes};
+
+    /// Each model the latent driver answers for states what a request may ask
+    /// of it, and what it gets where it asks nothing, at every size it has.
+    #[test]
+    fn every_model_that_draws_states_what_it_takes() {
+        runtime::catalog::require().unwrap();
+        let read = |stem: &String| -> Vec<(String, Drawing)> {
+            let open = |args: &poem::Args| runtime::catalog::open_entry(stem, args, None).unwrap();
+            let plain = open(&poem::Args::new());
+            let meta = |program: &poem::star::Program| -> serde_json::Value {
+                serde_json::from_str(&program.meta()).unwrap_or_default()
+            };
+            if meta(&plain).get("latent").is_none() {
+                return Vec::new();
+            }
+            let at_size = |size: String| {
+                let args = poem::Args::parse([format!("size={size}").as_str()]).unwrap();
+                (format!("{stem} {size}"), meta(&open(&args)))
+            };
+            let mut metas: Vec<_> = plain.sizes().into_iter().map(at_size).collect();
+            if metas.is_empty() {
+                metas.push((stem.clone(), meta(&plain)));
+            }
+            // (a family may draw at some of its sizes alone)
+            let said = |(name, meta): (String, serde_json::Value)| {
+                let said = Drawing::of(&meta).unwrap_or_else(|why| panic!("{name}: {why}"));
+                Some((name, said?))
+            };
+            metas.into_iter().filter_map(said).collect()
+        };
+        let stems = runtime::catalog::entries();
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let said: Vec<_> = std::thread::scope(|scope| {
+            let read = &read;
+            let each: Vec<_> = stems
+                .chunks(stems.len().div_ceil(workers))
+                .map(|stems| scope.spawn(move || stems.iter().flat_map(read).collect::<Vec<_>>()))
+                .collect();
+            (each.into_iter())
+                .flat_map(|one| one.join().unwrap())
+                .collect()
+        });
+        assert!(said.len() > 20, "{} models", said.len());
+        for (name, said) in &said {
+            // (a restorer takes its one step, whatever is asked)
+            let steps = said.steps.is_some() || said.makes == Makes::LargerPictures;
+            assert!(steps, "{name}");
+            let sizes = said.sizes.is_some_and(|sizes| sizes.step > 0);
+            assert_eq!(sizes, said.makes == Makes::Pictures, "{name}: {said:?}");
+        }
+        let of = |size: &str| &said.iter().find(|(name, _)| name == size).unwrap().1;
+        let krea = of("krea2 12b");
+        assert_eq!((krea.guidance, krea.negative), (Some(1.0), true));
+        assert_eq!(of("kandinsky_sr 2p0").makes, Makes::LargerPictures);
     }
 }

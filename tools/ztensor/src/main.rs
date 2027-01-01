@@ -245,6 +245,11 @@ pub struct CheckArgs {
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
 
+    /// Say what kind of thing each source is, and of a model no more: which one it is takes
+    /// seconds to find.
+    #[arg(long)]
+    pub kind: bool,
+
     /// The architecture serving a `.zt`, reading a checkpoint in place of whichever does, or
     /// taking an adapter (`qwen35.poem`), as `[model] arch`.
     #[arg(long, value_name = "FILE|PATH")]
@@ -347,13 +352,26 @@ impl ui::Report for CheckedReport {
             Verdict::Ready => "ready",
             Verdict::Convert => "convert",
             Verdict::Unsupported => "unsupported",
+            Verdict::Unasked => "a model",
         };
         println!("{}: {verdict}", self.0.source);
         let read_with = (!self.0.parts.is_empty()).then(|| self.0.parts.join(", "));
         let models = (self.0.adapter.iter()).flat_map(|adapter| &adapter.models);
         let models: Vec<&str> = models.map(String::as_str).collect();
         let taken_by = (!models.is_empty()).then(|| models.join(", "));
+        let slot = self.0.slot.as_ref();
+        let opened_by =
+            slot.and_then(|slot| Some(format!("-a {}={}", slot.kind, slot.opens.as_ref()?)));
+        let listed = |of: fn(&slot::Told) -> &Vec<String>| {
+            slot.map(of)
+                .filter(|held| !held.is_empty())
+                .map(|held| held.join(", "))
+        };
         for (label, value) in [
+            ("slot", slot.map(|slot| slot.kind.clone())),
+            ("fits", listed(|slot| &slot.fits)),
+            ("opened by", opened_by),
+            ("kinds", listed(|slot| &slot.reads)),
             ("deployment", self.0.deployment.clone()),
             ("backend", self.0.backend.clone()),
             ("reads", self.0.reads.clone()),
@@ -632,12 +650,16 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Check(args) => {
             let platform = check::platform_of(args.platform.as_deref(), cli.config.as_deref())?;
             let arch = arch_of(args.arch.as_deref(), &args.args)?;
+            let asked = match args.kind {
+                true => check::Asked::Kind,
+                false => check::Asked::All,
+            };
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
-                let checked = check::check(source, platform, arch.as_ref())?;
+                let checked = check::check(source, platform, arch.as_ref(), asked)?;
                 let code = match checked.verdict {
                     Verdict::Unsupported => ExitCode::FAILURE,
-                    Verdict::Ready | Verdict::Convert => ExitCode::SUCCESS,
+                    Verdict::Ready | Verdict::Convert | Verdict::Unasked => ExitCode::SUCCESS,
                 };
                 Answer::report(CheckedReport(checked)).with_code(code)
             } else {
@@ -646,7 +668,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                     .lines()
                     .collect::<std::io::Result<_>>()
                     .context("reading the sources on standard input")?;
-                check::check_many(&lines, platform, arch.as_ref(), |source, res| {
+                check::check_many(&lines, platform, arch.as_ref(), asked, |source, res| {
                     let line = match res {
                         Ok(checked) => serde_json::to_string(&checked),
                         Err(why) => serde_json::to_string(&CheckFailed {

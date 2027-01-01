@@ -20,6 +20,7 @@ use checkpoint::types::{DType, Encoding};
 use poem::star::{Knobs, Program};
 use poem::{Arg, Args};
 use runtime::arch::Arch;
+use serde::{Deserialize, Serialize};
 
 use crate::import::{ImportOptions, Outcome, Source, SpecTarget, artifact_path};
 
@@ -37,7 +38,7 @@ pub struct Kind {
     pub none: &'static str,
     /// What a release of one is read together with, another file that `--parts`
     /// names; `None` where it is whole by itself.
-    pub with: Option<&'static str>,
+    pub with: Option<With>,
     /// Whether every program that holds one holds the same, so that a file of it
     /// is laid in any.
     pub alike: bool,
@@ -55,6 +56,14 @@ pub struct Kind {
     pub reads: fn(&Program, &Metadata) -> Result<Vec<String>>,
 }
 
+/// What a release that is not whole by itself is read together with.
+pub struct With {
+    /// Whether a file is that, by itself.
+    pub is: fn(&Metadata) -> bool,
+    /// Whether the model is one a release was made for, told without it.
+    pub fits: fn(&Program, &Metadata) -> bool,
+}
+
 const KINDS: &[Kind] = &[
     crate::control::KIND,
     crate::look::KIND,
@@ -65,6 +74,87 @@ const KINDS: &[Kind] = &[
 /// The kind of slot what `metadata` describes is laid in; `None` for a model.
 pub fn of(metadata: &Metadata) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| (kind.is)(metadata))
+}
+
+/// What a file is that goes in a model's slot, before it is imported.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Told {
+    /// The slots' first field (`control`), and the argument that opens them.
+    pub kind: String,
+    /// The value of that argument it takes (`1`, `bigg`): none of a file that
+    /// is imported already.
+    pub opens: Option<String>,
+    /// The entries whose models hold one (`sdxl.poem`).
+    pub fits: Vec<String>,
+    /// The kinds of input it reads, where it reads several.
+    pub reads: Vec<String>,
+    /// That it is half of one, read together with another file (`--parts`):
+    /// `"first"` is the one an import names, `"with"` what it is read with.
+    pub half: Option<String>,
+}
+
+/// What `metadata` describes, a file of `source`, is for a model's slot; `None`
+/// of a model, and the reason of one no model installed holds.
+pub fn told(source: &ztensor::Source, metadata: &Metadata) -> Option<(Told, Result<()>)> {
+    let value = |kind: &Kind| match (kind.opens)(metadata) {
+        Arg::Str(text) => Some(text).filter(|text| !text.is_empty()),
+        Arg::Int(number) => Some(number.to_string()),
+        Arg::Bool(_) | Arg::Float(_) => None,
+    };
+    let named = |kind: &Kind| Told {
+        kind: kind.name.to_string(),
+        opens: value(kind),
+        ..Told::default()
+    };
+    let Some(kind) = of(metadata) else {
+        let kind = (KINDS.iter())
+            .find(|kind| (kind.with.as_ref()).is_some_and(|with| (with.is)(metadata)))?;
+        let half = Some("with".to_string());
+        return Some((
+            Told {
+                half,
+                ..named(kind)
+            },
+            Ok(()),
+        ));
+    };
+    let mut told = named(kind);
+    let file = |entry: &str| format!("{}.poem", entry.trim_end_matches(".poem"));
+    // (one half of two is as plain as the two are: what is asked of it is the
+    // family it was made for)
+    if let Some(with) = &kind.with {
+        if told.opens.is_some() {
+            told.half = Some("first".to_string());
+            let fits = |entry: &String| {
+                let arch = Arch::new(&file(entry), Args::new());
+                let program = opened(kind, metadata, &arch, None);
+                program.is_ok_and(|program| program.is_some_and(|it| (with.fits)(&it, metadata)))
+            };
+            told.fits = (runtime::catalog::entries_laying(kind.name).iter())
+                .filter(|entry| fits(entry))
+                .map(|entry| file(entry))
+                .collect();
+            return Some((told, Ok(())));
+        }
+        return Some((told, (kind.plain)(metadata)));
+    }
+    let read = (kind.plain)(metadata).and_then(|()| readers(kind, source, metadata));
+    let (found, misread) = match read {
+        Ok(read) => read,
+        Err(why) => return Some((told, Err(why))),
+    };
+    if found.is_empty() {
+        let why = none_reads(kind, metadata, &misread);
+        return Some((told, Err(why)));
+    }
+    told.reads.clone_from(&found[0].reads);
+    told.fits = match kind.alike {
+        true => runtime::catalog::entries_laying(kind.name),
+        false => found.into_iter().map(|read| read.entry).collect(),
+    };
+    told.fits = told.fits.iter().map(|entry| file(entry)).collect();
+    Some((told, Ok(())))
 }
 
 /// The program of `arch` with one slot of `kind`, opened for `metadata`.
@@ -120,6 +210,38 @@ fn read_by(
     }))
 }
 
+/// How each program installed reads `source`, one of `kind`, and why each other
+/// does not; the first that does alone, where every one holds the same.
+fn readers(
+    kind: &Kind,
+    source: &ztensor::Source,
+    metadata: &Metadata,
+) -> Result<(Vec<Read>, Vec<String>)> {
+    let (mut found, mut misread) = (Vec::new(), Vec::new());
+    for entry in runtime::catalog::entries_laying(kind.name) {
+        if kind.alike && !found.is_empty() {
+            break;
+        }
+        let arch = Arch::new(&format!("{entry}.poem"), Args::new());
+        let program = opened(kind, metadata, &arch, None)?;
+        let read = program.map(|program| read_by(kind, &program, source, metadata));
+        match read.transpose() {
+            Ok(read) => found.extend(read.flatten()),
+            Err(why) => misread.push(format!("`{entry}`: {why:#}")),
+        }
+    }
+    Ok((found, misread))
+}
+
+fn none_reads(kind: &Kind, metadata: &Metadata, misread: &[String]) -> anyhow::Error {
+    let made_for = (kind.made_for)(metadata).unwrap_or_else(|| "another model".to_string());
+    anyhow!(
+        "it is {} made for {made_for}, and no model installed reads it: {}",
+        kind.one,
+        misread.join("; ")
+    )
+}
+
 /// The program `source`, one of `kind`, is laid in, and how it is read: the one
 /// `spec` names, else the one installed that reads it. Where several do, and it
 /// says nothing that tells them apart, which is for whoever imports it to say.
@@ -151,23 +273,7 @@ fn read(
             )
         });
     }
-    let (mut found, mut misread) = (Vec::new(), Vec::new());
-    for entry in &entries {
-        if kind.alike && !found.is_empty() {
-            break;
-        }
-        let program = opened(
-            kind,
-            metadata,
-            &Arch::new(&format!("{entry}.poem"), Args::new()),
-            None,
-        )?;
-        let read = program.map(|program| read_by(kind, &program, source, metadata));
-        match read.transpose() {
-            Ok(read) => found.extend(read.flatten()),
-            Err(why) => misread.push(format!("`{entry}`: {why:#}")),
-        }
-    }
+    let (mut found, misread) = readers(kind, source, metadata)?;
     if found.len() > 1 {
         let readers: Vec<_> = found
             .iter()
@@ -183,11 +289,7 @@ fn read(
     if let Some(read) = found.pop() {
         return Ok(read);
     }
-    bail!(
-        "it is {} made for {made_for}, and no model installed reads it: {}",
-        kind.one,
-        misread.join("; ")
-    )
+    Err(none_reads(kind, metadata, &misread))
 }
 
 /// Refuses the options an import of `kind` does not read.

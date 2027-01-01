@@ -29,6 +29,8 @@ toml = "1.1"
 ztensor = { workspace = true }
 
 [dev-dependencies]
+# Reads what a diffusion model states a request may ask of it, as its driver does.
+inferlet = { path = "../../crates/inferlet" }
 tempfile = "3"
 
 [lints]
