@@ -321,7 +321,9 @@ def anima_of(blocks):
         # What a request naming none of it is sampled at: within what its
         # makers state for Base ("30-50 steps, CFG 4-5"; Turbo is drawn at a
         # guidance of 1 in 8 to 12 steps): circlestone-labs/Anima README.md.
-        sampling = {"steps": 30, "guidance": 4.5, "size": {"width": 1024, "height": 1024}},
+        # (`from_picture`: an edit starts from its picture noised to 0.6 of the
+        # steps where it names no `strength`: its release has none that starts from one)
+        sampling = {"steps": 30, "guidance": 4.5, "size": {"width": 1024, "height": 1024}, "from_picture": {"strength": 0.6, "steps": "exact"}},
         largest = 1536 * 1536,
         largest_source = "circlestone-labs/Anima README.md (512^2 to 1536^2 pixels)",
         layers = blocks,

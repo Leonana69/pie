@@ -216,7 +216,9 @@ SIZES = {
     "5b": struct(
         # What a request naming none of it is sampled at: the pipeline's
         # `__call__`.
-        sampling = {"steps": 50, "guidance": 3.0, "size": {"width": 1024, "height": 1024}},
+        # (`from_picture`: an edit starts from its picture noised to 0.6 of the
+        # steps where it names no `strength`: its release has none that starts from one)
+        sampling = {"steps": 50, "guidance": 3.0, "size": {"width": 1024, "height": 1024}, "from_picture": {"strength": 0.6, "steps": "exact"}},
         largest = 2048 * 2048,
         largest_source = "OpenMOSS/MOSS-Image USERGUIDE.md: from 0.25M (512x512) to 4M pixels, 1M to 2M advised; its code bounds none",
         # The chat template strips a prompt; the tokenizer cuts the whole chat
