@@ -342,8 +342,9 @@ pub struct Denoised {
 }
 
 /// A latent a drawing starts from, noised to its schedule's first sigma, and
-/// the cells drawn anew (`[rows, 1]`, 1 or 0) where a mask names them: the
-/// others are the latent's after every step, noised to where it lands.
+/// the cells drawn anew where a mask names them (`[rows, 1]`, from 1, over all
+/// the steps, by way of the last of them alone, to 0, not at all): until then
+/// each is the latent's after every step, noised to where it lands.
 #[derive(Clone, Copy)]
 pub struct Started {
     pub latent: Channel,
@@ -1282,8 +1283,11 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     Some((from, drawn)) => {
                         let noise = sample.shape.noise(seeds[sample.item as usize].read());
                         let kept = from.noised(noise, at(&sig, &next), [rows, ch]);
-                        let drawn = broadcast(drawn.read(), [rows, ch]);
-                        &(&kept * &(1.0f32 - &drawn)) + &(&x1 * &drawn)
+                        // (drawn in the last `ceil(drawn · steps)` steps)
+                        let left = (num_steps as f32 - 1.0) - &cast(&step, dtype::f32);
+                        let share = &drawn.read() * num_steps as f32;
+                        let free = gt(&share, broadcast(left, [rows, 1]));
+                        select(broadcast(free, [rows, ch]), &x1, &kept)
                     }
                 };
                 sample.x.put(sample.shape.reshaped(x1));

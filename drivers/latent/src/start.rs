@@ -3,6 +3,9 @@
 //! drawing of the prompt alone starts from noise, and the steps past there;
 //! under an edit's `mask`, what it does not cover is laid back after every step,
 //! and its own pixels over the picture drawn, as a VAE gives none back exactly.
+//! A mask that is transparent by degrees is read softly: each latent is let go at a
+//! step of its own, the clearer the earlier, so that new and old meet in one
+//! picture, not in a seam.
 //!
 //! A model states it (`sampling.from_picture`, `sampling.from_clip`,
 //! `sampling.from_sound`): the `strength` a request naming none is drawn at, and whether the steps a
@@ -167,13 +170,17 @@ impl From {
 
     /// The picture and its mask at the size drawn, stretched to it.
     pub fn laid(&self, width: u32, height: u32) -> std::result::Result<Laid, Failed> {
-        let clear = match &self.mask {
-            None => None,
-            Some(mask) => Some(clear(&stretched(mask, width, height)?)?),
+        let (clear, soft) = match &self.mask {
+            None => (None, false),
+            Some(mask) => (
+                Some(clear(&stretched(mask, width, height)?)?),
+                clear(mask)?.iter().any(|clear| (1..255).contains(clear)),
+            ),
         };
         Ok(Laid {
             picture: self.sized(width, height)?,
             clear,
+            soft,
         })
     }
 }
@@ -200,17 +207,21 @@ pub struct Laid {
     pub picture: Frames,
     /// How far each pixel of its mask is transparent ([`clear`]).
     clear: Option<Vec<u8>>,
+    /// Whether the mask sent is transparent by degrees, and read so.
+    soft: bool,
 }
 
 impl Laid {
     /// The mask as `[height * width, 1]` latents of `sc` pixels a side: 1
-    /// where the cell is drawn anew, 0 where the picture stays; a 400 where
-    /// it stays everywhere.
+    /// where the cell is drawn anew, 0 where the picture stays, and between
+    /// them how much of the steps a soft mask draws it in; a 400 where it
+    /// stays everywhere.
     pub fn covered(&self, sc: u32) -> std::result::Result<Option<Channel>, Failed> {
         let Some(clear) = &self.clear else {
             return Ok(None);
         };
-        let drawn = cells(clear, self.picture.width(), sc);
+        let read = if self.soft { graded } else { cells };
+        let drawn = read(clear, self.picture.width(), sc);
         if drawn.iter().all(|&drawn| drawn == 0.0) {
             return Err(ApiError::openai(
                 "the mask is opaque: its transparent pixels are where the picture is drawn anew",
@@ -227,7 +238,18 @@ impl Laid {
             return Ok(drawn);
         };
         let (width, height) = (drawn.width(), drawn.height());
-        let whole = laid_over(&rgb(&self.picture)?, &rgb(&drawn)?, clear);
+        let (kept, rgb) = (rgb(&self.picture)?, rgb(&drawn)?);
+        let whole = if self.soft {
+            // (where it is clear by less than a quarter the drawing has
+            // changed little: no two pictures are seen through each other)
+            let most: Vec<u8> = clear.iter().map(|&clear| clear.saturating_mul(4)).collect();
+            laid_over(&kept, &rgb, &most)
+        } else {
+            let whole: Vec<u8> = (clear.iter())
+                .map(|&clear| if clear > 127 { 255 } else { 0 })
+                .collect();
+            laid_over(&kept, &rgb, &whole)
+        };
         Frames::from_rgb8(&whole, width, height, 1, drawn.fps())
     }
 }
@@ -243,12 +265,28 @@ fn cells(clear: &[u8], width: u32, sc: u32) -> Vec<f32> {
         .collect()
 }
 
-/// RGB8 `drawn` where `clear`, and `kept` elsewhere.
+/// As [`cells`], how far the pixels of each cell are transparent, on average.
+fn graded(clear: &[u8], width: u32, sc: u32) -> Vec<f32> {
+    let (width, sc) = (width as usize, sc as usize);
+    let across = width / sc;
+    let mut sums = vec![0u32; clear.len() / width / sc * across];
+    for (i, &clear) in clear.iter().enumerate() {
+        sums[i / width / sc * across + i % width / sc] += u32::from(clear);
+    }
+    let whole = (sc * sc * 255) as f32;
+    sums.into_iter().map(|sum| sum as f32 / whole).collect()
+}
+
+/// RGB8 `drawn` over `kept` as far as each pixel is `clear`: their own bytes
+/// where it is wholly, or not at all.
 fn laid_over(kept: &[u8], drawn: &[u8], clear: &[u8]) -> Vec<u8> {
+    let mix = |kept: u8, drawn: u8, by: u32| {
+        ((u32::from(kept) * (255 - by) + u32::from(drawn) * by + 127) / 255) as u8
+    };
     (kept.as_chunks::<3>().0.iter())
         .zip(drawn.as_chunks::<3>().0)
         .zip(clear)
-        .flat_map(|((kept, drawn), &clear)| if clear > 127 { *drawn } else { *kept })
+        .flat_map(|((kept, drawn), &by)| [0, 1, 2].map(|c| mix(kept[c], drawn[c], by.into())))
         .collect()
 }
 
@@ -614,12 +652,12 @@ mod tests {
         // 4x2 pixels, 2 a cell: the second cell's corner is transparent.
         let clear = [0, 255, 200, 0, 255, 255, 0, 0];
         assert_eq!(cells(&clear, 4, 2), [0.0, 1.0]);
-        let (kept, drawn) = ([1u8; 24], [9u8; 24]);
-        let reds: Vec<u8> = laid_over(&kept, &drawn, &clear)
-            .into_iter()
-            .step_by(3)
-            .collect();
-        assert_eq!(reds, [1, 9, 9, 1, 9, 9, 1, 1]);
+        // read softly, by the mean of its pixels
+        let soft = [0, 255, 255, 255, 0, 255, 255, 255];
+        assert_eq!(graded(&soft, 4, 2), [0.5, 1.0]);
+        let (kept, drawn) = ([10u8; 9], [210u8; 9]);
+        let laid = laid_over(&kept, &drawn, &[0, 255, 128]);
+        assert_eq!((laid[0], laid[3], laid[6]), (10, 210, 110));
     }
 
     #[test]
