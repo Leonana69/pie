@@ -3,9 +3,10 @@
 # model's state.
 
 load("./lib/codec.poem", "read_conv", "read_conv_head", "weight")
-load("./lib/staged.poem", "via")
+load("./lib/staged.poem", "reads")
 load("./lib/stored.poem", "text_encoder")
 load("./lib/upscale.poem", "upscalers")
+load("./qwen3_vl.poem", "read_tower")
 
 # The tensors of one weight in the two layouts its releases come in: the
 # makers' own names, which a DiT ComfyUI saves alone has too, and those of its
@@ -203,16 +204,19 @@ def checkpoints_of(c):
     def layout(told_by, diffusers):
         found = lambda: [p for p in PREFIXES if has(p + told_by)]
 
-        def read(reads, m):
+        def read(b, m):
+            staged = reads(b)
             # (none is found where no checkpoint is at hand, as where a
             # LoRA's layers are looked for)
-            read_dit(reads, m.dit, (found() or [""])[0], diffusers)
+            read_dit(staged, m.dit, (found() or [""])[0], diffusers)
             if has_prefix("te."):
-                read_te(reads, m.te)
+                read_te(staged, m.te)
             if has_prefix("vae."):
-                read_vae(reads, m.vae, c.latent_ch)
+                read_vae(staged, m.vae, c.latent_ch)
+            if c.vision:
+                read_tower(b, m.tower, "te.model.visual.")
 
-        return checkpoint("hf", recognizes = lambda chk: found() != [], extra = via(read))
+        return checkpoint("hf", recognizes = lambda chk: found() != [], extra = read)
 
     return [layout(TOLD_BY, False), layout(DIT[TOLD_BY], True)]
 
