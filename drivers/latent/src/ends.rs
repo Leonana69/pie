@@ -225,6 +225,7 @@ fn laid(end: f32, latent: Channel) -> std::result::Result<sampler::Stream, Faile
             ("latents".into(), latent),
             (STREAM.into(), Channel::from([end])),
         ],
+        switches: Vec::new(),
     })
 }
 

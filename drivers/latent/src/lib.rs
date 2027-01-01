@@ -36,7 +36,11 @@
 //! states (`stream_rows`), reading a latent of its own in rows, is denoised
 //! beside the picture, as many rows as stated. With `trace: true` the reply
 //! carries what was handed the host ([`Trace`]), recorded as
-//! text-to-media records it.
+//! text-to-media records it. Another inferlet draws by the same loop with more
+//! laid beside each picture ([`stage`]).
+
+// (an inferlet that takes this crate for its loop leaves the rest of it out)
+#![cfg_attr(not(feature = "driver"), allow(dead_code, unused_imports))]
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -64,6 +68,7 @@ mod sampler;
 mod sequence;
 mod skips;
 mod slots;
+pub mod stage;
 mod start;
 mod stored;
 mod tile;
@@ -651,6 +656,7 @@ fn is_form(req: &inferlet::Request) -> bool {
     })
 }
 
+#[cfg(feature = "driver")]
 #[inferlet::driver(passes = tile::passes)]
 async fn serve(
     req: inferlet::Request,
@@ -685,7 +691,7 @@ async fn serve(
         return Ok(compat::served());
     }
     match modality {
-        Modality::Image => serve_image(&incoming, &req, &args, &template).await,
+        Modality::Image => serve_image(&incoming, &req, &args, &template, &stage::Plain).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
         Modality::Video => serve_video(&incoming, &template).await,
     }
@@ -1562,11 +1568,12 @@ async fn serve_image(
     http: &inferlet::Request,
     args: &serde_json::Value,
     template: &PromptTemplate,
+    stage: &impl stage::Stage,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (mut req, form) = image_request(incoming, http).await?;
     let model = compat::models::serve(req.model.as_deref(), args);
     let model = model.map_err(ApiError::openai_no_model)?;
-    draw_with(&req.loras, &model)?;
+    draw_with(&[req.loras.clone(), stage.loras()].concat(), &model)?;
     let read: Vec<_> = req.references.iter().collect();
     req.seed = drawn_at((req.seed, req.seeded), &req.prompt, &read, &form)?;
     let stated = sampling().map_err(ApiError::openai_server)?;
@@ -1641,7 +1648,7 @@ async fn serve_image(
             pictures,
             (from, controls, looks),
             opened,
-            template,
+            (template, stage),
             said,
             stream.as_mut(),
         )
@@ -1775,13 +1782,13 @@ fn streamed(stated: bool) -> std::result::Result<(), ApiError> {
 
 /// Why a generation stopped: a request the deployment cannot carry, or a
 /// failure of the model's.
-enum Failed {
+pub enum Failed {
     Refused(ApiError),
     Broke(String),
 }
 
 impl Failed {
-    fn into_error(self) -> ApiError {
+    pub fn into_error(self) -> ApiError {
         match self {
             Failed::Refused(error) => error,
             Failed::Broke(why) => ApiError::openai_server(why),
@@ -1917,7 +1924,7 @@ async fn generate(
         Option<look::Opened>,
     ),
     opened: Option<opened::Opened>,
-    template: &PromptTemplate,
+    (template, stage): (&PromptTemplate, &impl stage::Stage),
     (steps, guidance): (u32, f32),
     mut stream: Option<&mut preview::Stream>,
 ) -> std::result::Result<Drawn, Failed> {
@@ -2132,6 +2139,7 @@ async fn generate(
             decl,
             sample: None,
             given: Vec::new(),
+            switches: Vec::new(),
         })
         .collect();
     streams.push(sampler::Stream {
@@ -2143,6 +2151,7 @@ async fn generate(
             velocity: "velocity".into(),
         }),
         given: Vec::new(),
+        switches: Vec::new(),
     });
     // A stream whose rows beside a picture the model's latent states
     // (`latent.stream_rows`) and which denoises rows of its own is a sample
@@ -2278,7 +2287,15 @@ async fn generate(
     if let Some(refused) = longest.and_then(|slots| sequence::refusal(slots, n, seat)) {
         return Err(refused.into());
     }
+    let read: Vec<_> = (texts.iter())
+        .filter_map(|text| stage.read(&pipe, text).transpose())
+        .collect::<std::result::Result<_, _>>()?;
     let made = match &sequence {
+        _ if !read.is_empty() => (read.into_iter())
+            .map(|(rows, count)| {
+                BTreeMap::from([("context".to_string(), rows), ("length".to_string(), count)])
+            })
+            .collect(),
         None if own.is_none() => sampler::prompt_fires(
             (&pipe, &mut fires),
             &streams,
@@ -2325,9 +2342,11 @@ async fn generate(
                     ("latents".into(), latent),
                     (reference::STREAM.into(), Channel::from([k as f32])),
                 ],
+                switches: Vec::new(),
             });
         }
     }
+    streams.extend(stage.lanes(&pipe, (width, height)).await?);
     if let Some(trace) = &mut trace {
         trace.seeds = (0..req.n).map(|i| req.seed + i).collect();
         trace.guidance = guidance;

@@ -186,6 +186,7 @@ impl Opened {
             decl: lane("denoise", LOOK)?,
             sample: None,
             given: Vec::new(),
+            switches: Vec::new(),
         });
         Ok(())
     }

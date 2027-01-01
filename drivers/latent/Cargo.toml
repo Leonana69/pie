@@ -5,7 +5,16 @@ edition = "2024"
 description = "The latent driver: OpenAI image generation over a model's latent space, by rectified-flow Euler."
 
 [lib]
-crate-type = ["cdylib"]
+# A component, and a library for the inferlets that draw by its loop with lanes
+# of their own (`stage`), which take it without `driver`.
+crate-type = ["cdylib", "rlib"]
+# (its component does not link for the host its tests run on)
+doctest = false
+
+[features]
+default = ["driver"]
+# The driver itself: what a route mounts.
+driver = []
 
 [dependencies]
 compat = { path = "../compat" }
