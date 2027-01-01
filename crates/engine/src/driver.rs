@@ -12,6 +12,7 @@ use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency};
 use crate::engine::{CompletionSink, HostRoom};
 use crate::error::{Error, Result};
+use crate::fill::Fill;
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::live::Live;
 use crate::load::{FireCeiling, LoadRequest, Loaded};
@@ -263,6 +264,10 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "register_adapter"))
     }
 
+    fn lay(&mut self, _fills: &[Fill]) -> Result<()> {
+        Err(Error::unsupported(self.kind(), "lay"))
+    }
+
     fn ring_facts(&self, _reg: &ChannelRegistration) -> Result<Option<RingFacts>> {
         Ok(None)
     }
@@ -442,6 +447,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn register_adapter(&mut self, reg: &AdapterRegistration) -> Result<()> {
         (**self).register_adapter(reg)
+    }
+    fn lay(&mut self, fills: &[Fill]) -> Result<()> {
+        (**self).lay(fills)
     }
     fn ring_facts(&self, reg: &ChannelRegistration) -> Result<Option<RingFacts>> {
         (**self).ring_facts(reg)
@@ -795,6 +803,12 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::programs(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "register_adapter"))?
                     .adapter(reg)
+            }
+            fn lay(&mut self, fills: &[$crate::Fill]) -> $crate::Result<()> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::programs(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "lay"))?
+                    .lay(fills)
             }
             fn ring_facts(&self, reg: &$crate::ChannelRegistration) -> $crate::Result<Option<$crate::RingFacts>> {
                 match $crate::Engine::channels_ref(self) {

@@ -885,6 +885,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.driver.register_adapter(&reg)?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::Lay(fills) => {
+                self.driver.lay(&fills)?;
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::OpenChannel(mut reg) => {
                 let alloc = if self.supports_channels {
                     self.run_vm(|vm, drv, evs| vm.prepare_channel(drv, &mut reg, evs))?

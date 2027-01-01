@@ -548,6 +548,7 @@ mod tests {
         let pointers = Pointers {
             poem: Some(Arch::new("qwen3.poem", Default::default()).pointer()),
             driver: Some(own.pointer()),
+            slot: None,
         };
         let records = checkpoint::layout::Records::canonical();
         (checkpoint::file::write::Writer::create_serving(&file("m.zt"), &pointers, records))

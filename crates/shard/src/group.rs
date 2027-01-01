@@ -1786,6 +1786,9 @@ impl ShardGroup {
     pub fn register_adapter(&mut self, reg: &engine::adapter::AdapterRegistration) -> Result<()> {
         self.apply_all(ShardMutation::RegisterAdapter(reg.clone()))
     }
+    pub fn lay(&mut self, fills: &[engine::Fill]) -> Result<()> {
+        self.apply_all(ShardMutation::Lay(fills.to_vec()))
+    }
 
     #[must_use]
     pub fn channel_holds(&self, reg: &ChannelRegistration) -> bool {

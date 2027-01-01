@@ -97,6 +97,7 @@ pub struct Weights {
     /// through more than one (`Weights::open_filed`).
     pieces: BTreeMap<usize, Vec<Buffer>>,
     places: Vec<Place>,
+    pub(crate) slots: crate::slots::Slots,
 }
 
 /// The adapters a load serves for its life: their ids are the first.
@@ -304,7 +305,9 @@ impl Weights {
             hosted: &mut hosted,
             places: &places,
             index: &index,
-            landed: vec![false; places.len()],
+            landed: (trace.params.iter())
+                .map(|param| param.placement.in_slot())
+                .collect(),
         };
         Execution::new(&landing, snapshot)
             .streaming()
@@ -342,6 +345,7 @@ impl Weights {
             shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
             places,
+            slots: crate::slots::Slots::default(),
         })
     }
 
@@ -888,6 +892,10 @@ impl Weights {
     ) -> Result<()> {
         relabelled_convs(trace)?;
         for (at, param) in trace.params.iter().enumerate() {
+            // (a slot's is laid so as it is filled)
+            if param.placement.in_slot() {
+                continue;
+            }
             let poem_ir::ParamLayout::ConvTapsMajor { c_in, taps } = param.layout else {
                 continue;
             };
@@ -1071,6 +1079,7 @@ impl Weights {
                 .sum::<u64>()
             + self.adapter_bytes()
             + self.hosted_bytes()
+            + self.slots.bytes()
     }
 
     fn adapter_bytes(&self) -> u64 {
@@ -1121,6 +1130,7 @@ impl Weights {
             "weights: row-streamed tables' own copies",
             self.hosted_bytes(),
         ));
+        lines.push(("weights: laid in the slots", self.slots.bytes()));
         lines
     }
 }
@@ -1453,37 +1463,40 @@ struct Place {
     dtype: Dtype,
 }
 
+/// The bytes the load keeps of each param: none of a slot's, which is laid
+/// from a file of its own later ([`crate::slots`]).
 pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
-    trace
-        .params
-        .iter()
-        .map(|param| {
-            let (rows, width) = rectangle(&param.shape);
-            Ok(match param.dtype {
-                Dtype::Mxfp4 => rows.saturating_mul(width),
-                Dtype::Nvfp4 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
-                    rows.saturating_mul(width).div_ceil(2)
-                }
-                Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
-                    rows.saturating_mul(width).div_ceil(4)
-                }
-                Dtype::U8g64 | Dtype::U8g32 => rows.saturating_mul(width),
-                // PTQ1_0 is block-interleaved: each 128-weight row-segment is a
-                // 28-byte block (`qs[24]` + `qh[2]` + inline fp16 scale), so a
-                // K-wide row is `ceil(K/128) * 28` bytes across a single plane.
-                Dtype::Ptq1_0 => rows.saturating_mul(width.div_ceil(128).saturating_mul(28)),
-                other => {
-                    let element =
-                        poem_compiler::arena::elem_bytes(other).ok_or_else(|| Fault::Param {
-                            name: param.name.clone(),
-                            why: "is declared in a packed storage element that has no element \
-                                  size",
-                        })?;
-                    rows.saturating_mul(width).saturating_mul(element)
-                }
-            })
+    (trace.params.iter())
+        .map(|param| match param.placement.in_slot() {
+            true => Ok(0),
+            false => plane_len(param),
         })
         .collect()
+}
+
+/// The bytes `param` is stored in.
+pub(crate) fn plane_len(param: &poem_ir::Param) -> Result<u64> {
+    let (rows, width) = rectangle(&param.shape);
+    Ok(match param.dtype {
+        Dtype::Mxfp4 => rows.saturating_mul(width),
+        Dtype::Nvfp4 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
+            rows.saturating_mul(width).div_ceil(2)
+        }
+        Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => rows.saturating_mul(width).div_ceil(4),
+        Dtype::U8g64 | Dtype::U8g32 => rows.saturating_mul(width),
+        // PTQ1_0 is block-interleaved: each 128-weight row-segment is a
+        // 28-byte block (`qs[24]` + `qh[2]` + inline fp16 scale), so a
+        // K-wide row is `ceil(K/128) * 28` bytes across a single plane.
+        Dtype::Ptq1_0 => rows.saturating_mul(width.div_ceil(128).saturating_mul(28)),
+        other => {
+            let element = poem_compiler::arena::elem_bytes(other).ok_or_else(|| Fault::Param {
+                name: param.name.clone(),
+                why: "is declared in a packed storage element that has no element \
+                                  size",
+            })?;
+            rows.saturating_mul(width).saturating_mul(element)
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1492,6 +1505,9 @@ enum Seat {
     Store(u64),
     /// In the artifact at this offset, read through a window of its own.
     Apart(u64),
+    /// In no artifact of the model: a slot's, bound to nothing until a file
+    /// is laid there.
+    Slot,
 }
 
 /// Why a warm load did not happen: a road the cold load still takes (with
@@ -1782,6 +1798,11 @@ fn warm(
     let mut shares: BTreeMap<usize, (Share, u64)> = BTreeMap::new();
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
+        if param.placement.in_slot() {
+            seats.push(Seat::Slot);
+            objects.push(param.name.as_str());
+            continue;
+        }
         // A plane the contract derives or re-encodes lands through it: only
         // one it reads as stored is mapped out of the file.
         let object = contract
@@ -1956,7 +1977,7 @@ fn warm(
         .enumerate()
         .filter_map(|(index, place)| match seats[index] {
             Seat::Store(offset) => Some((offset, place.reserved)),
-            Seat::Artifact(_) | Seat::Apart(_) => None,
+            Seat::Artifact(_) | Seat::Apart(_) | Seat::Slot => None,
         })
         .collect();
     debug_assert_eq!(
@@ -2132,7 +2153,7 @@ fn warm(
                 handles.bind(&files[at], view, place.bytes)
             }
             Seat::Store(offset) => store.bind(handles, offset, place.bytes),
-            Seat::Apart(_) => handles.bind(&placeholder, 0, 0),
+            Seat::Apart(_) | Seat::Slot => handles.bind(&placeholder, 0, 0),
         }
         .map_err(|why| {
             Some(format!(
@@ -2168,6 +2189,7 @@ fn warm(
             .collect(),
         pieces: BTreeMap::new(),
         places: Vec::new(),
+        slots: crate::slots::Slots::default(),
     })
 }
 

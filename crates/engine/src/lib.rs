@@ -20,6 +20,7 @@ pub mod driver;
 pub mod engine;
 pub mod error;
 pub mod extent;
+pub mod fill;
 pub mod fire;
 pub mod fit;
 pub mod frame;
@@ -63,6 +64,7 @@ pub use engine::{
     Tiers, WeightCache, device_ended, note_device_ended,
 };
 pub use error::{DEVICE_LOST, Error, REQUEST_REFUSED, Result, UNSERVED, device_lost};
+pub use fill::Fill;
 pub use fire::{
     Attachment, FireId, FireTicket, FoldLen, FrameId, FrameSubmission, FrameTicket, KvDelta, Lane,
     LaneReadout, LaneRecord, LaneReplay, ListKind, Mask, Masking, Readout, ReplayBound, ReplayPast,

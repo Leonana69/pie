@@ -17,11 +17,25 @@ use crate::term::{blob_planes, plane_of};
 pub const READERS: usize = 8;
 
 /// What an artifact names beside its tensors, as its root attributes: the
-/// .poem that serves it and the driver that answers for it.
+/// .poem that serves it and the driver that answers for it; or, of a file a
+/// slot of a model is laid from, the .poem it was read for and the slot.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pointers {
     pub poem: Option<PoemPointer>,
     pub driver: Option<DriverPointer>,
+    pub slot: Option<SlotPointer>,
+}
+
+/// What a file of a slot (`program(..., slots = ...)`) is: it holds the weights
+/// of one, each by its name within it, and no more of a model. It names a .poem
+/// where that model alone is laid from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotPointer {
+    /// The kind of slot, its first field (`control` of `control.0`).
+    pub kind: String,
+    /// The kinds of input it reads, by the names requests give them, where it
+    /// tells several apart (`pose`, `depth` of a union ControlNet).
+    pub reads: Vec<String>,
 }
 
 /// A driver's file (`chatml.wasm`) and the arguments it reads, as a route's:
@@ -72,7 +86,16 @@ impl Pointers {
                 args: args(at),
             })
         });
-        Pointers { poem, driver }
+        let slot = named("slot").and_then(|at| {
+            let reads = at.get("reads").and_then(Value::as_array);
+            Some(SlotPointer {
+                kind: at.get("kind")?.as_text()?.to_string(),
+                reads: (reads.unwrap_or_default().iter())
+                    .filter_map(|kind| Some(kind.as_text()?.to_string()))
+                    .collect(),
+            })
+        });
+        Pointers { poem, driver, slot }
     }
 
     /// The root attributes stating them.
@@ -91,7 +114,15 @@ impl Pointers {
             .as_ref()
             .map(|at| named("poem", &at.file, &at.args));
         let driver = (self.driver.as_ref()).map(|at| named("driver", &at.file, &at.args));
-        Value::Map(poem.into_iter().chain(driver).collect())
+        let slot = self.slot.as_ref().map(|at| {
+            let mut fields = vec![(text("kind"), text(&at.kind))];
+            if !at.reads.is_empty() {
+                let reads = at.reads.iter().map(|kind| text(kind)).collect();
+                fields.push((text("reads"), Value::Array(reads)));
+            }
+            (text("slot"), Value::Map(fields))
+        });
+        Value::Map(poem.into_iter().chain(slot).chain(driver).collect())
     }
 }
 

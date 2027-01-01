@@ -270,7 +270,9 @@ fn fault(fault: Fault) -> Error {
         | Fault::MaskRows { .. }
         | Fault::Maskless { .. }
         | Fault::MaskUnread { .. }
-        | Fault::Positions { .. } => Error::Invalid(fault.to_string()),
+        | Fault::Positions { .. }
+        | Fault::Slot { .. }
+        | Fault::Vacant { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapterless { .. }
         | Fault::AdapterWord { .. }
         | Fault::GeometryLanes { .. }
@@ -1707,6 +1709,10 @@ impl engine::Completion for Metal {
 impl engine::Programs for Metal {
     fn adapter(&mut self, registration: &AdapterRegistration) -> EngineResult<()> {
         (self.loaded_mut()?.register_adapter(registration)).map_err(fault)
+    }
+
+    fn lay(&mut self, fills: &[engine::Fill]) -> EngineResult<()> {
+        (self.loaded_mut()?.lay(fills)).map_err(fault)
     }
 
     fn register(&mut self, registration: &ProgramRegistration) -> EngineResult<ProgramId> {

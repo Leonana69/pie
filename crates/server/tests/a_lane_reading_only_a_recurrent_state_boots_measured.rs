@@ -59,7 +59,7 @@ fn artifact_at(path: &Path) -> Result<()> {
             file: "named.poem".into(),
             args: Vec::new(),
         }),
-        driver: None,
+        ..Default::default()
     };
     let records = checkpoint::layout::Records::canonical();
     let mut writer = checkpoint::file::write::Writer::create_serving(path, &pointers, records)?;

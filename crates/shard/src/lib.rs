@@ -855,6 +855,13 @@ impl Shard {
         apply_unit!(self, ShardMutation::RegisterAdapter(reg.clone()))
     }
 
+    pub fn lay(&mut self, fills: &[engine::Fill]) -> Result<()> {
+        if !self.supports_programs() {
+            return Err(Error::unsupported(self.kind_static, "lay"));
+        }
+        apply_unit!(self, ShardMutation::Lay(fills.to_vec()))
+    }
+
     #[must_use]
     pub fn channel_holds(&self, reg: &ChannelRegistration) -> bool {
         self.facts

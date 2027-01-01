@@ -468,6 +468,8 @@ pub struct Shell {
     masked: poem_ir::ClassSet,
     wide: poem_ir::ClassSet,
     corrected: poem_ir::ClassSet,
+    /// The classes that read a slot nothing is laid in.
+    vacant: poem_ir::ClassSet,
     adapter_fact: Option<u32>,
     /// The adapters instances landed in `Adapter` slots, keyed by monotonic id
     /// so freed reloadable slots can never alias another adapter.
@@ -1075,6 +1077,14 @@ impl Classes {
     }
 }
 
+/// The classes that read a slot of `trace` nothing is laid in.
+fn vacant(trace: &Trace, compiled: &CompiledModel, weights: &Weights) -> poem_ir::ClassSet {
+    poem_exec::feeds::classes_reading(trace, compiled, |def| {
+        matches!(def, poem_ir::Def::Weight(at)
+            if weights.slots.vacant(&trace.params[*at as usize]))
+    })
+}
+
 /// The classes of every compiled region one of whose nodes `runs`.
 fn classes_running(
     trace: &Trace,
@@ -1523,6 +1533,7 @@ impl PreparedLoad<'_> {
             Some(placed) => placed,
             None => place_weights(&device, &chip, &boot, &budgets, ane_cache.as_deref())?,
         };
+        let vacant = vacant(&boot.trace, &compiled, &weights);
         // Narrowed to the ruled top, the weights stay where they were placed,
         // but a cache's floor is the rows one fire reads: the fire the load
         // now serves, not the one it asked before the top was ruled. A token
@@ -2787,6 +2798,7 @@ impl PreparedLoad<'_> {
             copies: false,
             masked,
             wide,
+            vacant,
             adapter_fact,
             landings: BTreeMap::new(),
             active_landings: BTreeMap::new(),
@@ -3738,6 +3750,30 @@ impl Shell {
         }
         self.drain()?;
         self.weights.reload(&self.trace, contract, path, torn)
+    }
+
+    /// Lays the slots `fills` names and empties the others, once every fire in
+    /// flight landed ([`Weights::lay`]).
+    pub fn lay(&mut self, fills: &[engine::Fill]) -> Result<()> {
+        if self.tp.is_some() && !fills.is_empty() {
+            return Err(Fault::Load(checkpoint::error::Error::Unsupported(
+                "each rank of this load holds a share of the weights: nothing is laid in a slot"
+                    .into(),
+            )));
+        }
+        self.drain()?;
+        let began = std::time::Instant::now();
+        let laid = (self.weights).lay(&self.device, &self.handles, &self.trace, fills);
+        self.vacant = vacant(&self.trace, &self.compiled, &self.weights);
+        if laid? {
+            tracing::info!(
+                slots = fills.len(),
+                bytes = self.weights.slots.bytes(),
+                seconds = began.elapsed().as_secs_f64(),
+                "backend-metal: slots laid"
+            );
+        }
+        Ok(())
     }
 
     pub fn fire(&mut self, lanes: &[Lane<'_>]) -> Result<Vec<Vec<f32>>> {

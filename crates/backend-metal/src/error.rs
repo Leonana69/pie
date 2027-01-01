@@ -43,6 +43,17 @@ pub enum Fault {
 
     Load(checkpoint::error::Error),
 
+    /// A file asked for in a slot of the model that is none of it.
+    Slot {
+        artifact: String,
+        why: String,
+    },
+
+    /// A lane reads a slot of the model no file is laid in.
+    Vacant {
+        lane: u32,
+    },
+
     Fire(poem_exec::Error),
 
     Param {
@@ -336,6 +347,11 @@ impl fmt::Display for Fault {
                  {want} — its spans and its payload disagree"
             ),
             Self::Bake(refusal) => write!(f, "the plan does not bake: {refusal}"),
+            Self::Slot { artifact, why } => write!(f, "the file {artifact} {why}"),
+            Self::Vacant { lane } => write!(
+                f,
+                "lane {lane} reads a slot of the model that nothing is laid in (`forward.lay`)"
+            ),
             Self::Load(error) => write!(f, "the checkpoint does not land: {error}"),
             Self::Fire(error) => write!(f, "the fire is refused: {error}"),
             Self::Param { name, why } => write!(f, "param `{name}`: {why}"),

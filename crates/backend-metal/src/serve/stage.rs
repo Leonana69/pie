@@ -3570,6 +3570,10 @@ impl Shell {
         } else {
             device_masks[source].as_ref().or(seated.mask)
         };
+        // (the load's walk of every form fires none of them)
+        if !self.warming && self.vacant.contains(row.class as usize) {
+            return Err(Fault::Vacant { lane: row.source });
+        }
         let runs_masked_arm = self.masked.contains(row.class as usize);
         if masking.is_some() && self.masked.is_empty() {
             return Err(Fault::Maskless { lane: row.source });

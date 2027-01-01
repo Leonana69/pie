@@ -13,6 +13,7 @@ use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use crate::engine::{LaneFault, StepDone, StepOutcome};
 use crate::error::{Error, Result};
+use crate::fill::Fill;
 use crate::fire::{FireTicket, FrameId, Step};
 use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
@@ -679,6 +680,8 @@ pub enum ShardMutation {
         beam: u32,
     },
     RegisterAdapter(AdapterRegistration),
+    /// The slots of the model laid from here on (`Programs::lay`).
+    Lay(Vec<Fill>),
     OpenChannel(ChannelRegistration),
     CloseChannel(ChannelId),
     PublishChannel {
@@ -1041,6 +1044,7 @@ const KNOWN_VERBS: &[&str] = &[
     "close_instance",
     "beam_list",
     "register_adapter",
+    "lay",
     "ring_facts",
     "register_channel",
     "close_channel",

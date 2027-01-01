@@ -401,6 +401,7 @@ mod tests {
         let pointers = Pointers {
             poem: Some(arch.pointer()),
             driver: Some(driver.pointer()),
+            slot: None,
         };
         let stated = serde_json::json!({"decode": {"tile": 128}, "stop": "x"});
         assert_eq!(

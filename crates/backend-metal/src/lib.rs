@@ -41,6 +41,7 @@ pub mod run;
 mod scratch;
 pub mod serve;
 pub mod settle;
+pub mod slots;
 pub mod store;
 pub mod stored;
 pub mod top;

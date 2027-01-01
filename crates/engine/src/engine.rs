@@ -6,6 +6,7 @@ use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency};
 use crate::error::{Error, Result};
+use crate::fill::Fill;
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::load::{LoadRequest, Loaded, Reload, Reloaded};
 use crate::program::{
@@ -655,6 +656,17 @@ pub trait Programs: Engine {
     /// lets go of the adapter, which no lane to come may carry. The ids are the
     /// caller's to pick, of [`crate::ADAPTER_IDS`], past those the load serves.
     fn adapter(&mut self, registration: &AdapterRegistration) -> Result<()>;
+
+    /// Lays the slots of the model `fills` names, each from its file, and
+    /// empties every other, from the next fire on. A lane that reads a slot
+    /// nothing is laid in is refused. What is refused here for what it names
+    /// leaves the slots as they were.
+    fn lay(&mut self, fills: &[Fill]) -> Result<()> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        Err(Error::unsupported(self.kind(), "lay"))
+    }
 }
 
 pub trait Channels: Engine {

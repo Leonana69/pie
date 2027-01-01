@@ -940,6 +940,7 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
     let pointers = Pointers {
         poem: Some(named.pointer()),
         driver: driver.map(|driver| driver.pointer()),
+        slot: None,
     };
     let mut writer = Writer::create_serving(&staging_out, &pointers, records.clone())
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
