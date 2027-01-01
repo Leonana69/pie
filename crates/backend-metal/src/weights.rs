@@ -1743,7 +1743,7 @@ fn warm(
         return Err(Unwarmed::Cold(None));
     }
     let partition = (target.tp_rank, target.tp_size);
-    let artifact = Artifact::open(path).map_err(|_| None)?;
+    let artifact = Artifact::open_linked(path).map_err(|_| None)?;
     let spans = artifact.spans();
     let align = serve::alignment(&spans);
     if align == 0 || !align.is_multiple_of(ALIGN) {
@@ -1918,7 +1918,7 @@ fn warm(
         seats.push(Seat::Artifact(offset));
     }
 
-    let map = Mapping::of(path).map_err(|why| Some(why.to_string()))?;
+    let map = Mapping::of_files(artifact.files()).map_err(|why| Some(why.to_string()))?;
     for (index, param) in trace.params.iter().enumerate() {
         let Some((offset, length)) = from_file[index] else {
             continue;
@@ -2002,13 +2002,21 @@ fn warm(
                 })
             })
             .collect();
-        let file = std::fs::File::open(path).map_err(|why| Some(why.to_string()))?;
         let threads = usize::try_from(crate::chip::perf_cores())
             .unwrap_or(1)
             .max(1);
-        store
-            .write_from_file(&file, &jobs, threads)
-            .map_err(|why| Some(format!("the ranks' shares do not gather ({why})")))?;
+        let bases: Vec<(&Path, u64)> = artifact.files().collect();
+        for (nth, &(path, base)) in bases.iter().enumerate() {
+            let end = bases.get(nth + 1).map_or(u64::MAX, |&(_, next)| next);
+            let held: Vec<(u64, u64, u64)> = (jobs.iter())
+                .filter(|(_, from, _)| (base..end).contains(from))
+                .map(|&(into, from, len)| (into, from - base, len))
+                .collect();
+            let file = std::fs::File::open(path).map_err(|why| Some(why.to_string()))?;
+            store
+                .write_from_file(&file, &held, threads)
+                .map_err(|why| Some(format!("the ranks' shares do not gather ({why})")))?;
+        }
         tracing::info!(
             planes = gathered.len(),
             runs = jobs.len(),

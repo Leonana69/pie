@@ -11,9 +11,18 @@ pub fn page() -> usize {
     if said > 0 { said as usize } else { 4096 }
 }
 
+/// The files a model is served from, mapped in one run of addresses: its
+/// artifact, and those it links to after it.
 pub struct Mapping {
     at: std::ptr::NonNull<u8>,
     span: usize,
+    len: u64,
+    files: Vec<Mapped>,
+}
+
+/// A file of a [`Mapping`], and its place in the run.
+struct Mapped {
+    base: u64,
     len: u64,
     file: std::fs::File,
     path: PathBuf,
@@ -28,83 +37,93 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     pub fn of(path: impl AsRef<Path>) -> Result<Arc<Mapping>> {
-        let path = path.as_ref();
-        let file = std::fs::File::open(path).map_err(|why| Fault::Mapped {
-            step: "open",
-            what: path.display().to_string(),
-            why: why.to_string(),
-        })?;
-        Mapping::of_file(file, path.to_path_buf())
+        Mapping::of_files([(path.as_ref(), 0)])
     }
 
     pub fn of_file(file: std::fs::File, named: PathBuf) -> Result<Arc<Mapping>> {
-        let what = || named.display().to_string();
-        unread_ahead(&file);
-        let len = file
-            .metadata()
-            .map_err(|why| Fault::Mapped {
-                step: "stat",
-                what: what(),
+        Mapping::mapped(vec![Mapped::of(file, named, 0)?])
+    }
+
+    /// Of `files`, each with where it starts in the run: on a page, past the
+    /// end of the one before it, the first at 0.
+    pub fn of_files<'a>(files: impl IntoIterator<Item = (&'a Path, u64)>) -> Result<Arc<Mapping>> {
+        let files = files.into_iter().map(|(path, base)| {
+            let file = std::fs::File::open(path).map_err(|why| Fault::Mapped {
+                step: "open",
+                what: path.display().to_string(),
                 why: why.to_string(),
-            })?
-            .len();
-        if len == 0 {
-            return Err(Fault::Mapped {
-                step: "size",
-                what: what(),
-                why: "the artifact holds no bytes".into(),
-            });
-        }
-        let page = page();
-        let span = usize::try_from(len)
-            .ok()
-            .and_then(|len| len.checked_next_multiple_of(page))
-            .ok_or_else(|| Fault::Mapped {
-                step: "size",
-                what: what(),
-                why: format!("{len} bytes does not fit this process's address space"),
             })?;
-        // Shared, not private: a no-copy buffer over a private mapping that
-        // a residency set holds is copied into anonymous memory, so every
-        // window the GPU reads costs its bytes twice (file-backed and
-        // anonymous) and the copy can only be compressed, never dropped.
-        // Read-only, the two are otherwise alike: nothing writes through it.
-        // SAFETY: a fresh mapping of a file held open, at a page-rounded
-        // span POSIX zero-fills past `len`.
+            Mapped::of(file, path.to_path_buf(), base)
+        });
+        Mapping::mapped(files.collect::<Result<_>>()?)
+    }
+
+    fn mapped(files: Vec<Mapped>) -> Result<Arc<Mapping>> {
+        let first = files.first().expect("a mapping of at least one file");
+        if let [_] = files[..] {
+            let (at, span) = map(&first.file, first.len, None, &first.path)?;
+            let len = first.len;
+            return Ok(Arc::new(Mapping {
+                at,
+                span,
+                len,
+                files,
+            }));
+        }
+        let last = files.last().expect("a mapping of at least one file");
+        let len = last.base + last.len;
+        // The run is taken first, of pages that read as zeros, so that no
+        // other mapping comes to lie between two files.
+        let span = rounded(len, &first.path)?;
+        // SAFETY: a fresh anonymous mapping, at no address asked for.
         let at = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 span,
                 libc::PROT_READ,
-                libc::MAP_SHARED,
-                std::os::fd::AsRawFd::as_raw_fd(&file),
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
                 0,
             )
         };
-        if at == libc::MAP_FAILED {
-            return Err(Fault::Mapped {
-                step: "map",
-                what: what(),
-                why: std::io::Error::last_os_error().to_string(),
-            });
-        }
-        let at = std::ptr::NonNull::new(at.cast::<u8>()).ok_or_else(|| Fault::Mapped {
-            step: "map",
-            what: what(),
-            why: "the kernel answered a null mapping".into(),
-        })?;
-        Ok(Arc::new(Mapping {
+        let at = landed(at, &first.path)?;
+        // (unmaps the run where a file does not land in it)
+        let mapping = Mapping {
             at,
             span,
             len,
-            file,
-            path: named,
-        }))
+            files,
+        };
+        let mut end = 0;
+        for file in &mapping.files {
+            if !file.base.is_multiple_of(page() as u64) || file.base < end {
+                return Err(Fault::Mapped {
+                    step: "map",
+                    what: file.path.display().to_string(),
+                    why: format!("it is laid at {}, over the file before it", file.base),
+                });
+            }
+            // SAFETY: inside the run, whose length covers every file.
+            let into = unsafe { mapping.at.add(file.base as usize) };
+            map(&file.file, file.len, Some(into), &file.path)?;
+            end = file.base + file.len;
+        }
+        Ok(Arc::new(mapping))
     }
 
+    /// Which file holds byte `at` of the run.
+    fn nth(&self, at: u64) -> usize {
+        self.files
+            .partition_point(|file| file.base <= at)
+            .saturating_sub(1)
+    }
+
+    /// The file that holds byte `at` of the run, and which of its own bytes
+    /// that is: a plane lies in one file whole.
     #[must_use]
-    pub fn file(&self) -> &std::fs::File {
-        &self.file
+    pub fn file_at(&self, at: u64) -> (&std::fs::File, u64) {
+        let file = &self.files[self.nth(at)];
+        (&file.file, at - file.base)
     }
 
     #[must_use]
@@ -126,16 +145,98 @@ impl Mapping {
         self.at
     }
 
+    /// The artifact's own path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.files[0].path
     }
+}
 
-    #[must_use]
-    pub fn links(&self) -> Option<u64> {
-        use std::os::unix::fs::MetadataExt;
-        self.file.metadata().ok().map(|it| it.nlink())
+impl Mapped {
+    fn of(file: std::fs::File, path: PathBuf, base: u64) -> Result<Mapped> {
+        let what = || path.display().to_string();
+        unread_ahead(&file);
+        let len = file
+            .metadata()
+            .map_err(|why| Fault::Mapped {
+                step: "stat",
+                what: what(),
+                why: why.to_string(),
+            })?
+            .len();
+        if len == 0 {
+            return Err(Fault::Mapped {
+                step: "size",
+                what: what(),
+                why: "the artifact holds no bytes".into(),
+            });
+        }
+        Ok(Mapped {
+            base,
+            len,
+            file,
+            path,
+        })
     }
+}
+
+/// `len` in whole pages.
+fn rounded(len: u64, named: &Path) -> Result<usize> {
+    usize::try_from(len)
+        .ok()
+        .and_then(|len| len.checked_next_multiple_of(page()))
+        .ok_or_else(|| Fault::Mapped {
+            step: "size",
+            what: named.display().to_string(),
+            why: format!("{len} bytes does not fit this process's address space"),
+        })
+}
+
+fn landed(at: *mut libc::c_void, named: &Path) -> Result<std::ptr::NonNull<u8>> {
+    let refused = |why: String| Fault::Mapped {
+        step: "map",
+        what: named.display().to_string(),
+        why,
+    };
+    if at == libc::MAP_FAILED {
+        return Err(refused(std::io::Error::last_os_error().to_string()));
+    }
+    std::ptr::NonNull::new(at.cast::<u8>())
+        .ok_or_else(|| refused("the kernel answered a null mapping".into()))
+}
+
+/// Maps the `len` bytes of `file`, `into` a run this process holds, else where
+/// the kernel puts them: where they lie, and the whole pages they take.
+fn map(
+    file: &std::fs::File,
+    len: u64,
+    into: Option<std::ptr::NonNull<u8>>,
+    named: &Path,
+) -> Result<(std::ptr::NonNull<u8>, usize)> {
+    let span = rounded(len, named)?;
+    let (at, fixed) = match into {
+        Some(into) => (into.as_ptr().cast(), libc::MAP_FIXED),
+        None => (std::ptr::null_mut(), 0),
+    };
+    // Shared, not private: a no-copy buffer over a private mapping that
+    // a residency set holds is copied into anonymous memory, so every
+    // window the GPU reads costs its bytes twice (file-backed and
+    // anonymous) and the copy can only be compressed, never dropped.
+    // Read-only, the two are otherwise alike: nothing writes through it.
+    // SAFETY: a mapping of a file held open, at a page-rounded span POSIX
+    // zero-fills past `len`; `into` is pages the caller mapped and that
+    // nothing reads yet.
+    let at = unsafe {
+        libc::mmap(
+            at,
+            span,
+            libc::PROT_READ,
+            libc::MAP_SHARED | fixed,
+            std::os::fd::AsRawFd::as_raw_fd(file),
+            0,
+        )
+    };
+    Ok((landed(at, named)?, span))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +342,7 @@ pub fn cut(
     // of file pages mid-serve), so it is cut around its planes instead.
     let bound_bytes: u64 = bound.iter().map(|&(_, _, length)| length).sum();
     let reads_whole = bound_bytes.saturating_add(WHOLE_SLACK) >= len;
-    if span <= ceiling && apart.is_empty() && reads_whole {
+    if span <= ceiling && apart.is_empty() && reads_whole && map.files.len() == 1 {
         // A mapping that fits whole is read ahead as a cut one is.
         if crate::diag::on().prefault {
             let mut planes: Vec<(&str, u64, u64)> = bound.to_vec();
@@ -300,6 +401,8 @@ pub fn cut(
             Some((base, cover))
                 if lo.saturating_sub(cover) as u64 <= SLACK
                     && hi - base <= ceiling
+                    // (a buffer is over one mapping of the kernel's)
+                    && map.nth(base as u64) == map.nth(lo as u64)
                     && !parts(cover.min(lo), lo.max(cover)) =>
             {
                 open = Some((base, cover.max(hi)));
@@ -336,7 +439,7 @@ impl std::ops::Deref for Mapping {
 impl std::fmt::Debug for Mapping {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mapping")
-            .field("path", &self.path)
+            .field("path", &self.path())
             .field("bytes", &self.len)
             .field("span", &self.span)
             .finish()
@@ -456,6 +559,7 @@ mod tests {
         an_oversized_artifact_with_no_bound_plane_is_refused();
         a_ceiling_under_one_page_is_refused_before_the_manifest();
         a_blob_that_leaves_the_artifact_is_refused_by_name();
+        files_beside_each_other_are_read_as_one_and_cut_apart();
     }
 
     fn an_empty_artifact_is_refused_by_name() {
@@ -545,5 +649,33 @@ mod tests {
             said.contains("past-the-end"),
             "the refusal names it: {said}"
         );
+    }
+
+    fn files_beside_each_other_are_read_as_one_and_cut_apart() {
+        use std::os::unix::fs::FileExt;
+        let page = page();
+        let first = scratch("first", 2 * page + 10);
+        let second = scratch("second", 3 * page + 7);
+        let base = 4 * page as u64;
+        let map = Mapping::of_files([(&*first, 0), (&*second, base)]).expect("both map");
+        let held = std::fs::read(&second).expect("the second reads");
+        assert_eq!(map.len(), base + held.len() as u64);
+        assert_eq!(&map[base as usize..], &held[..]);
+        assert!(map[2 * page + 10..base as usize].iter().all(|&b| b == 0));
+        let (file, at) = map.file_at(base + 5);
+        let mut read = [0u8; 9];
+        file.read_exact_at(&mut read, at).expect("the bytes read");
+        assert_eq!(read, held[5..14]);
+        assert_eq!(map.file_at(base - 1).1, base - 1);
+
+        // No window lies over both, however near their planes are.
+        let planes = [("a", 0, 2 * page as u64), ("b", base, 3 * page as u64)];
+        let cuts = cut(&map, 1 << 30, &planes, &[]).expect("both cut");
+        let laid: Vec<(usize, usize)> = cuts.iter().map(|c| (c.base(), c.span())).collect();
+        assert_eq!(laid, [(0, 2 * page), (base as usize, 3 * page)]);
+
+        // One laid over the end of the other is refused.
+        assert!(Mapping::of_files([(&*first, 0), (&*second, 2 * page as u64)]).is_err());
+        let _ = (std::fs::remove_file(&first), std::fs::remove_file(&second));
     }
 }

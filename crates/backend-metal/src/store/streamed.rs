@@ -1006,9 +1006,8 @@ impl FileFills {
         if into.len() < bytes {
             into.resize(bytes, 0);
         }
-        self.file
-            .file()
-            .read_exact_at(&mut into[..bytes], from)
+        let (file, at) = self.file.file_at(from);
+        file.read_exact_at(&mut into[..bytes], at)
             .map_err(|why| Fault::Mapped {
                 step: "read",
                 what: self.file.path().display().to_string(),
@@ -1019,14 +1018,12 @@ impl FileFills {
     /// `into.len()` bytes at `from`, read from the file into `into`.
     pub fn read_into(&self, from: u64, into: &mut [u8]) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        self.file
-            .file()
-            .read_exact_at(into, from)
-            .map_err(|why| Fault::Mapped {
-                step: "read",
-                what: self.file.path().display().to_string(),
-                why: why.to_string(),
-            })
+        let (file, at) = self.file.file_at(from);
+        file.read_exact_at(into, at).map_err(|why| Fault::Mapped {
+            step: "read",
+            what: self.file.path().display().to_string(),
+            why: why.to_string(),
+        })
     }
 }
 
