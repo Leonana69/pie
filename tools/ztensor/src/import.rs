@@ -1760,6 +1760,8 @@ pub struct Source {
     pub origin: String,
     /// The whole model, where the file at `path` is its denoiser alone.
     pub pieces: Option<Pieces>,
+    /// The files what a slot holds is read with (`crate::slot::Kind::with`).
+    pub with: Vec<PathBuf>,
 }
 
 impl Source {
@@ -1789,6 +1791,9 @@ impl Source {
                     self.origin = format!("{} +parts {}", self.origin, part.display());
                 }
             }
+            None if !named.is_empty() && self.is_of_a_slot_read_with_others() => {
+                self.with = named;
+            }
             None if !places.is_empty() => bail!(
                 "--parts: {} is a whole model, or no model's denoiser alone that is read so",
                 crate::ui::short_path(&self.path)
@@ -1798,9 +1803,23 @@ impl Source {
         Ok(())
     }
 
+    fn is_of_a_slot_read_with_others(&self) -> bool {
+        let held = parse_metadata(&self.path);
+        held.is_ok_and(|held| crate::slot::of(&held).is_some_and(|kind| kind.with.is_some()))
+    }
+
+    /// Its file and those it is read with, as one.
+    fn together(&self) -> Result<ztensor::Source, checkpoint::error::Error> {
+        let files = std::iter::once(&self.path).chain(&self.with);
+        let opened = files.map(|file| checkpoint::file::snapshot::open(file));
+        ztensor::Source::merge(opened.collect::<Result<_, _>>()?)
+            .map_err(|why| checkpoint::error::Error::Checkpoint(why.to_string()))
+    }
+
     fn metadata(&self) -> Result<Metadata, checkpoint::error::Error> {
         match &self.pieces {
             Some(pieces) => pieces.metadata(),
+            None if !self.with.is_empty() => checkpoint::file::zt::describe(&self.together()?),
             None => parse_metadata(&self.path),
         }
     }
@@ -1809,6 +1828,7 @@ impl Source {
     fn open(&self, files: Option<&[Vec<String>]>) -> Result<ztensor::Source> {
         match &self.pieces {
             Some(pieces) => Ok(pieces.open()?),
+            None if !self.with.is_empty() => Ok(self.together()?),
             None => runtime::engine::load::open_source(&self.path, files),
         }
     }
@@ -1881,6 +1901,7 @@ pub fn resolve_source(source: &str) -> Result<Source> {
         name,
         origin: canonical.display().to_string(),
         pieces: None,
+        with: Vec::new(),
     })
 }
 
@@ -3982,6 +4003,7 @@ def model():
             name: "tiny".to_string(),
             origin: String::new(),
             pieces: None,
+            with: Vec::new(),
         };
         let why = no_tokenizer(&source);
         assert!(why.contains(&folder.display().to_string()), "{why}");
@@ -4686,6 +4708,7 @@ def model(size = "other", dtype = None, drafter = None):
             name: "tiny".to_string(),
             origin: String::new(),
             pieces: None,
+            with: Vec::new(),
         };
         let drafting = |drafter: &str| {
             let args = poem::Args::new().with("drafter", poem::Arg::Str(drafter.into()));

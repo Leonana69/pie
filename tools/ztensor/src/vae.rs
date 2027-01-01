@@ -5,12 +5,16 @@ use anyhow::{Result, bail};
 
 use checkpoint::file::{Metadata, RawTensor};
 
+use poem::Arg;
+
 use crate::slot::Kind;
 
 pub const KIND: Kind = Kind {
     name: "vaes",
     one: "a VAE",
     none: "no VAE",
+    with: None,
+    opens: |_| Arg::Int(1),
     is: is_vae,
     plain,
     made_for,

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use anyhow::{Result, bail};
 
 use checkpoint::file::{Metadata, RawTensor};
+use poem::Arg;
 use poem::star::Program;
 
 use crate::slot::Kind;
@@ -15,6 +16,8 @@ pub const KIND: Kind = Kind {
     name: "control",
     one: "a ControlNet",
     none: "no ControlNet",
+    with: None,
+    opens: |_| Arg::Int(1),
     is: is_control,
     plain,
     made_for,
@@ -84,7 +87,7 @@ fn is_control(metadata: &Metadata) -> bool {
 }
 
 /// The family that reads prompts `width` wide, as a person knows it.
-fn family(width: u64) -> String {
+pub fn family(width: u64) -> String {
     match width {
         768 => "Stable Diffusion 1.5".to_string(),
         1024 => "Stable Diffusion 2".to_string(),

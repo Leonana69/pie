@@ -1,5 +1,6 @@
 //! What a model holds in a slot (`program(..., slots = ...)`), imported by
-//! itself: a ControlNet of a diffusion model, or a VAE beside its own. The release its makers wrote is
+//! itself: a ControlNet of a diffusion model, an IP-Adapter, or a VAE beside
+//! its own. The release its makers wrote is
 //! landed as the weights of the slot, each by its name within it, in a file a
 //! server lays there (`[slots] folder`). The family's importer reads it
 //! (`slots = {"control": controls}`), so what is laid while the model is served
@@ -28,12 +29,17 @@ const ALIGN: u64 = 4096;
 
 /// A kind of slot, and how a release of what one holds is told and read.
 pub struct Kind {
-    /// The slots' first field, and the argument that opens them.
+    /// The slots' first field, and the argument that opens them (`opens`).
     pub name: &'static str,
     /// "a ControlNet".
     pub one: &'static str,
     /// "no ControlNet".
     pub none: &'static str,
+    /// What a release of one is read together with, another file that `--parts`
+    /// names; `None` where it is whole by itself.
+    pub with: Option<&'static str>,
+    /// The value of that argument that opens one for a release.
+    pub opens: fn(&Metadata) -> Arg,
     /// Whether a release is one by itself, or something of its kind: no model
     /// beside it.
     pub is: fn(&Metadata) -> bool,
@@ -46,17 +52,22 @@ pub struct Kind {
     pub reads: fn(&Program, &Metadata) -> Result<Vec<String>>,
 }
 
-const KINDS: &[Kind] = &[crate::control::KIND, crate::vae::KIND];
+const KINDS: &[Kind] = &[crate::control::KIND, crate::look::KIND, crate::vae::KIND];
 
 /// The kind of slot what `metadata` describes is laid in; `None` for a model.
 pub fn of(metadata: &Metadata) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| (kind.is)(metadata))
 }
 
-/// The program of `arch` with one slot of `kind`.
-fn opened(kind: &Kind, arch: &Arch, importer: Option<&Path>) -> Result<Option<Program>> {
+/// The program of `arch` with one slot of `kind`, opened for `metadata`.
+fn opened(
+    kind: &Kind,
+    metadata: &Metadata,
+    arch: &Arch,
+    importer: Option<&Path>,
+) -> Result<Option<Program>> {
     let mut arch = arch.clone();
-    arch.args.set(kind.name, Arg::Int(1));
+    arch.args.set(kind.name, (kind.opens)(metadata));
     let program = arch.open_with_importer(importer);
     let program = program.map_err(|why| anyhow!("{}", why.0))?;
     let first = |slot: &String| slot.split('.').next() == Some(kind.name);
@@ -115,7 +126,7 @@ fn read(
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     let entries = runtime::catalog::entries_laying(kind.name);
     if let Some(SpecTarget { arch, importer }) = spec {
-        let read = match opened(kind, arch, importer.as_deref()) {
+        let read = match opened(kind, metadata, arch, importer.as_deref()) {
             Ok(Some(program)) => read_by(kind, &program, source, metadata)
                 .with_context(|| format!("it is made for {made_for}"))?,
             // (an entry of no such argument holds no such slot)
@@ -136,6 +147,7 @@ fn read(
     for entry in &entries {
         let program = opened(
             kind,
+            metadata,
             &Arch::new(&format!("{entry}.poem"), Args::new()),
             None,
         )?;
@@ -171,7 +183,7 @@ fn read(
 fn takes(args: &ImportOptions, kind: &Kind) -> Result<()> {
     for (asked, option) in [
         (args.aux.is_some(), "--aux"),
-        (!args.parts.is_empty(), "--parts"),
+        (kind.with.is_none() && !args.parts.is_empty(), "--parts"),
         (!args.without.is_empty(), "--without"),
         (args.precision.is_some(), "--precision"),
         (args.consume_source, "--consume-source"),
