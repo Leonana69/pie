@@ -1475,6 +1475,25 @@ async fn serve_restore(
     )))
 }
 
+/// Has what is drawn from here on drawn with `loras`, where a request names
+/// any, by the model itself: not by the adapter `model` may be.
+fn draw_with(loras: &[compat::images::Lora], model: &str) -> std::result::Result<(), ApiError> {
+    if loras.is_empty() {
+        return Ok(());
+    }
+    let refused = |why: String| ApiError::openai(&why, Some("loras"));
+    if inferlet::model::adapters()
+        .iter()
+        .any(|adapter| adapter == model)
+    {
+        return Err(refused(format!(
+            "`model` names the adapter `{model}`, and `loras` others: name them one way"
+        )));
+    }
+    let picks = loras.iter().map(|lora| (lora.name.as_str(), lora.weight));
+    inferlet::model::pick_adapters(picks).map_err(refused)
+}
+
 async fn serve_image(
     incoming: &Incoming,
     http: &inferlet::Request,
@@ -1482,7 +1501,9 @@ async fn serve_image(
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let (mut req, form) = image_request(incoming, http).await?;
-    compat::models::serve(req.model.as_deref(), args).map_err(ApiError::openai_no_model)?;
+    let model = compat::models::serve(req.model.as_deref(), args);
+    let model = model.map_err(ApiError::openai_no_model)?;
+    draw_with(&req.loras, &model)?;
     let read: Vec<_> = req.references.iter().collect();
     req.seed = drawn_at((req.seed, req.seeded), &req.prompt, &read, &form)?;
     let stated = sampling().map_err(ApiError::openai_server)?;

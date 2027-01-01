@@ -6,7 +6,9 @@
 //! base64 `data:` URL or an http(s) one ([`Reference`]). `strength`, a
 //! fraction, starts the drawing from its picture noised that far instead, and
 //! `mask`, a picture like them, keeps to its transparent pixels what is drawn
-//! anew. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
+//! anew. `loras` names adapters of the server's folder of them to draw with,
+//! all together, each `{"name": ..., "weight": ...}` ([`Lora`]); a form states
+//! it as the same JSON in a field. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
 //! one that sends pictures, one made of them ([`seed_of`]); the reply states
 //! it; picture `i` is seeded `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the model's
 //! release's own by default, where its driver knows one, else the empty one) the sampler guides away from, the blocks that negative skips
@@ -49,6 +51,8 @@ pub enum Background {
 pub struct ImageRequest {
     /// The model it names: an adapter served beside the route's own, or that.
     pub model: Option<String>,
+    /// The adapters of the server's folder it is drawn with, all together.
+    pub loras: Vec<Lora>,
     pub prompt: String,
     /// The text its pictures are guided away from, where named.
     pub negative_prompt: Option<String>,
@@ -78,6 +82,16 @@ pub struct ImageRequest {
     /// The keys it names that nothing here reads (a log names them, never
     /// their values, which may hold a user's text).
     pub unread: Vec<String>,
+}
+
+/// An adapter a request picks by its file's name in the server's folder, and
+/// how strongly it is added (1, where not stated: as it was trained).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lora {
+    pub name: String,
+    #[serde(default = "whole")]
+    pub weight: f32,
 }
 
 /// Skip-layer guidance: the prompt denoised once more without `layers`, and
@@ -116,6 +130,23 @@ fn read_as<T: DeserializeOwned>(
         .map_err(|why| invalid(format!("`{key}` is {what}: {why}"), key))
 }
 
+/// The `loras` a request names, in order.
+fn loras(body: &Map<String, Value>) -> Result<Vec<Lora>, ApiError> {
+    const KEY: &str = "loras";
+    let what = "a list of `{\"name\", \"weight\"}`";
+    let read: Vec<Lora> = read_as(body, KEY, what)?.unwrap_or_default();
+    match read
+        .iter()
+        .any(|lora| lora.name.is_empty() || !lora.weight.is_finite())
+    {
+        true => Err(invalid(
+            format!("`{KEY}` is {what}: a name, and a number"),
+            KEY,
+        )),
+        false => Ok(read),
+    }
+}
+
 fn skip_layer_guidance(body: &Map<String, Value>) -> Result<Option<SkipLayerGuidance>, ApiError> {
     const KEY: &str = "skip_layer_guidance";
     let what = "`{\"layers\", \"scale\", \"start\", \"stop\"}`";
@@ -152,7 +183,8 @@ impl ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 27] = [
+const KEYS: [&str; 28] = [
+    "loras",
     "negative_skip_layers",
     "skip_layer_guidance",
     "strength",
@@ -472,13 +504,17 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         seeded: names_seed(body),
         steps: uint(body, "steps")?,
         guidance,
-        model: body.get("model").and_then(Value::as_str).map(str::to_string),
+        model: body
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         negative_skip_layers: read_as(body, "negative_skip_layers", "a list of blocks, by number")?,
         skip_layer_guidance: skip_layer_guidance(body)?,
         trace,
         sized,
         background,
         references,
+        loras: loras(body)?,
         strength: strength(body)?,
         mask,
         unread,
@@ -852,6 +888,34 @@ mod tests {
         assert_eq!(model(json!({"prompt": "x"})), None);
         let named = model(json!({"prompt": "x", "model": "watercolor"}));
         assert_eq!(named.as_deref(), Some("watercolor"));
+    }
+
+    #[test]
+    fn a_request_names_the_loras_it_is_drawn_with() {
+        let loras = |body: Value| parse(&body).map(|read| read.loras);
+        let lora = |name: &str, weight: f32| Lora {
+            name: name.into(),
+            weight,
+        };
+        assert_eq!(loras(json!({"prompt": "x"})).unwrap(), []);
+        let stated = json!([{"name": "ink", "weight": -0.5}, {"name": "pixel"}]);
+        let named = [lora("ink", -0.5), lora("pixel", 1.0)];
+        for stated in [json!(stated.to_string()), stated] {
+            let read = loras(json!({"prompt": "x", "loras": stated}));
+            assert_eq!(read.unwrap(), named);
+        }
+        for wrong in [
+            json!("ink"),
+            json!(["ink"]),
+            json!([{"weight": 1}]),
+            json!([{"name": ""}]),
+            json!([{"name": "ink", "weight": "1"}]),
+            json!([{"name": "ink", "weight": 1e39}]),
+            json!([{"name": "ink", "strength": 1}]),
+        ] {
+            let refused = loras(json!({"prompt": "x", "loras": wrong})).unwrap_err();
+            assert_eq!(refused.body["error"]["param"], "loras", "{wrong}");
+        }
     }
 
     #[test]

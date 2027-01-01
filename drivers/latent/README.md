@@ -18,6 +18,8 @@ endpoints.
   references.
 - **Adapters**: `"model"` names an adapter served beside the model
   (`[[adapters]]`) to draw with; the model's own name, or none, draws without.
+  `"loras": [{"name": "ink", "weight": 0.8}]` picks any of the files in the
+  server's folder of them (`[[adapters]] folder`), all added together.
 - **Super-resolution**: One-step restorers upscale the input image by the
   model's scale factor and ignore `prompt`.
 - **Skip-layer guidance** (MOSS-Image, Stable Diffusion 3.5):
