@@ -1,0 +1,379 @@
+# Anima as a program: `def model(size)` is the program its argument names
+# (`-a size=2b`), `anima(c)` the model of dimensions `c`. CircleStone Labs'
+# flow-matching image DiT (Anima Base, Aesthetic and Turbo, one layout, and
+# the tunes that stack more blocks): NVIDIA's Cosmos-Predict2 text-to-image
+# transformer, which reads its text by cross-attention alone. A prompt is
+# read twice over, by Qwen 3 0.6B past its final norm (`text`) and as T5's
+# pieces, which a six-layer adapter embeds and turns to the Qwen rows
+# (`text_2`, a lane beside a `text` lane in one group); the adapter's rows,
+# zero-padded to 512, are the denoiser's `context`. Its VAE is Qwen-Image's,
+# as Krea-2's is. Its readings: `text`, `text_2`, `denoise`, `vae.decode`,
+# `vae.encode` and `schedule`, the flow schedule it samples under (a static
+# shift). How ComfyUI's files (`dit.`, `te.`, `vae.`) are read onto it is
+# `importers/anima.poem`.
+#
+# "ComfyUI" below is the release's own code (Comfy-Org made the model with
+# CircleStone Labs): comfy/ldm/anima/model.py, comfy/ldm/cosmos/predict2.py,
+# comfy/ldm/cosmos/position_embedding.py, comfy/text_encoders/anima.py.
+
+load("./krea2.poem", "vae", KREA2 = "SIZES")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "default_size", "published", "sized")
+load("./lib/text_encoders.poem", "encoding")
+load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER", "T5_TOKENIZER")
+
+# The side of the square of latents a token is.
+PATCH = 2
+
+# The rows of text the denoiser reads: the adapter's, then rows of zeros
+# (ComfyUI `Anima.preprocess_text_embeds`), which it attends as it does the
+# others: a key of zeros still takes its share of a softmax.
+CONTEXT_ROWS = 512
+
+def attention(dim, context_dim, head_dim, eps, within = "request"):
+    """Multi-head attention from rows of `dim` over rows of `context_dim`,
+    its queries and keys normed a head: those its request, or its stream
+    (`within`), holds."""
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        q = linear(dim, dim),
+        k = linear(context_dim, dim),
+        v = linear(context_dim, dim),
+        q_norm = rmsnorm_head(head_dim, eps = eps),
+        k_norm = rmsnorm_head(head_dim, eps = eps),
+        out = linear(dim, dim),
+    )
+
+    def forward(s, x, context, turn_q = None, turn_k = None):
+        """`x`'s rows over `context`'s, the two turned by their positions
+        where given a turn."""
+        q, k = s.q_norm(s.q(x)), s.k_norm(s.k(context))
+        q = turn_q(q) if turn_q != None else q
+        k = turn_k(k) if turn_k != None else k
+        return s.out(ops.attention(q, k, s.v(context), head_dim, sm_scale, within = within))
+
+    return module(s, forward)
+
+def modulation(c, parts):
+    """An AdaLN-LoRA modulation: `parts` widths read of the timestep through
+    a narrow one, over what every block shares."""
+    s = struct(
+        down = linear(c.dim, c.adaln),
+        up = linear(c.adaln, parts * c.dim),
+    )
+
+    def forward(s, temb, shared):
+        return (s.up(s.down(temb)).cast(dtype.f32) + shared.cast(dtype.f32)).cast(temb.dtype)
+
+    return module(s, forward)
+
+def dit_block(c):
+    """A Cosmos-Predict2 block: self-attention over a picture's rows,
+    cross-attention over its text's and a GELU MLP, each modulated (ComfyUI
+    `Block`)."""
+    dim, hd = c.dim, c.head_dim
+    s = struct(
+        self_mod = modulation(c, 3),
+        self_attn = attention(dim, dim, hd, c.eps),
+        cross_mod = modulation(c, 3),
+        cross_attn = attention(dim, c.text_dim, hd, c.eps),
+        mlp_mod = modulation(c, 3),
+        up = linear(dim, c.inter),
+        down = linear(c.inter, dim),
+    )
+
+    def forward(s, x, text, mods, turn):
+        def step(x, mod, over):
+            m = mod(mods.temb, mods.shared)
+            shift_scale, gate = ops.gather.split_cols(m, 2 * dim)
+            y = over(modulate(layernorm_no_scale(x, c.eps), shift_scale, "shift_scale"))
+            return gated_residual_add(x, gate, y)
+
+        x = step(x, s.self_mod, lambda h: s.self_attn(h, h, turn, turn))
+        x = step(x, s.cross_mod, lambda h: s.cross_attn(h, text))
+        return step(x, s.mlp_mod, lambda h: s.down(ops.elemwise.gelu(s.up(h), False)))
+
+    return module(s, forward)
+
+def denoiser(c):
+    """The diffusion transformer over a picture's rows, its text a stream of
+    its own (ComfyUI `MiniTrainDIT`)."""
+    dim, hd = c.dim, c.head_dim
+    out_ch = c.latent_ch * PATCH * PATCH
+    patch = [1, PATCH, PATCH]
+
+    # A third of a head to a side, the rest to the frame (ComfyUI
+    # `VideoRopePosition3DEmb`).
+    side = 2 * (hd // 6)
+    rope_dims = [hd - 2 * side, side, side, 0]
+    thetas = [c.rope_theta, c.rope_side_theta, c.rope_side_theta, c.rope_theta]
+
+    s = struct(
+        x_embed = linear(out_ch, dim),
+        t_embed_1 = linear(dim, dim),
+        t_embed_2 = linear(dim, 3 * dim),
+        t_norm = rmsnorm(dim, eps = c.eps),
+        blocks = [dit_block(c) for _ in range(c.dit_layers)],
+        final_mod = modulation(c, 2),
+        proj_out = linear(dim, out_ch),
+    )
+
+    def forward(s, arm):
+        text = fact.switch("stream", "context")
+        txt_in, img_in = arm.on(text), arm.on(~text)
+        given = fact.switch("positions", "given")
+        computed, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
+        positions = merge([arm.on(given).input("positions", "row", 3, dtype.f32), computed.on(~given)]).on(~text)
+        turn = lambda x: ops.elemwise.rope_axes(x, positions, rope_dims, thetas, "neox", hd, hd)
+
+        # It reads the sigma itself, in f32, where the schedule's timestep is
+        # that a thousandfold (ComfyUI `supported_models.Anima`, `multiplier` 1).
+        t = img_in.input("timestep", "lane", 1, dtype.f32) / float(TRAIN_STEPS)
+        sample = sinusoid(t, dim, 10000.0, True, 1.0).cast()
+        shared = s.t_embed_2(ops.elemwise.silu(s.t_embed_1(sample)))
+        mods = struct(temb = ops.elemwise.silu(s.t_norm(sample)), shared = shared)
+
+        rows = txt_in.input("context", "row", c.text_dim, rows = CONTEXT_ROWS)
+
+        # A lane's latents: the largest picture's at most.
+        grid, tgrid = img_in.grid(), img_in.token_grid(patch)
+        latents = img_in.input("latents", "voxel", c.latent_ch, default = default_size(c, 8))
+        x = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
+        for b in s.blocks:
+            x = b(x, rows, mods, turn)
+
+        head, _ = ops.gather.split_cols(shared, 2 * dim)
+        h = modulate(layernorm_no_scale(x, c.eps), s.final_mod(mods.temb, head), "shift_scale")
+        velocity = ops.conv.unpatchify(s.proj_out(h), tgrid, patch, grid)
+        output("velocity", velocity)
+        return velocity
+
+    return module(s, forward)
+
+def adapter_layer(c):
+    """A layer of the adapter: self-attention over a prompt's T5 pieces,
+    cross-attention over its Qwen rows and a GELU MLP, each before its norm
+    (ComfyUI `TransformerBlock`)."""
+    dim, hd = c.text_dim, c.adapter_head_dim
+    s = struct(
+        self_norm = rmsnorm(dim, eps = c.eps),
+        self_attn = attention(dim, dim, hd, c.eps, within = "stream"),
+        cross_norm = rmsnorm(dim, eps = c.eps),
+        cross_attn = attention(dim, c.te_hidden, hd, c.eps),
+        mlp_norm = rmsnorm(dim, eps = c.eps),
+        up = linear(dim, c.adapter_inter, bias = True),
+        down = linear(c.adapter_inter, dim, bias = True),
+    )
+
+    def forward(s, x, source, turn_pieces, turn_words):
+        h = s.self_norm(x)
+        x = residual_add(s.self_attn(h, h, turn_pieces, turn_pieces), x)
+        x = residual_add(s.cross_attn(s.cross_norm(x), source, turn_pieces, turn_words), x)
+        return residual_add(s.down(ops.elemwise.gelu(s.up(s.mlp_norm(x)), False)), x)
+
+    return module(s, forward)
+
+def adapter(c):
+    """What turns a prompt's Qwen rows into the text the denoiser reads, a
+    row a T5 piece (ComfyUI `LLMAdapter`)."""
+    dim, hd = c.text_dim, c.adapter_head_dim
+    s = struct(
+        embed = embed(c.t5_vocab, dim),
+        layers = [adapter_layer(c) for _ in range(c.adapter_layers)],
+        out = linear(dim, dim, bias = True),
+        norm = rmsnorm(dim, eps = c.eps),
+    )
+
+    def forward(s, arm, words_arm, source):
+        turn_by = lambda a: lambda x: ops.elemwise.rope(x, a.positions(), hd, c.rope_theta, rotary.partial(hd))
+        y = s.embed(arm.tokens(most = CONTEXT_ROWS))
+        for layer in s.layers:
+            y = layer(y, source, turn_by(arm), turn_by(words_arm))
+        y = s.norm(s.out(y))
+        output("hidden", y)
+        return y
+
+    return module(s, forward)
+
+def te_layer(c):
+    """A Qwen 3 layer over a prompt read whole, in the one pass that reads
+    it: it holds no kv, as no lane beside the adapter's, which has none, may."""
+    hidden, hd = c.te_hidden, c.te_head_dim
+    q_w, kv_w = c.te_q_heads * hd, c.te_kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = c.te_eps),
+        q = linear(hidden, q_w),
+        k = linear(hidden, kv_w),
+        v = linear(hidden, kv_w),
+        o = linear(q_w, hidden),
+        q_norm = rmsnorm_head(hd, eps = c.te_eps),
+        k_norm = rmsnorm_head(hd, eps = c.te_eps),
+        mlp_norm = rmsnorm(hidden, eps = c.te_eps),
+        mlp = swiglu(hidden, c.te_inter),
+    )
+
+    def forward(s, y, positions, causal):
+        x = s.attn_norm(y)
+        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, rotary.full(), k = s.k_norm(s.k(x)))
+        o = ops.attention(q, k, s.v(x), hd, sm_scale, within = "stream", mask = causal)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def text_encoder(c):
+    """Qwen 3 0.6B, its rows read past its final norm."""
+    # Of a key `d` rows past its query, column `d + CONTEXT_ROWS - 1`: a key
+    # past its query is masked out.
+    ahead = [0.0] * CONTEXT_ROWS + [-1e30] * (CONTEXT_ROWS - 1)
+    s = struct(
+        embed = embed(c.te_vocab, c.te_hidden),
+        causal = weight([c.te_q_heads, len(ahead)], dtype.f32, values = ahead * c.te_q_heads),
+        layers = [te_layer(c) for _ in range(c.te_layers)],
+        final_norm = rmsnorm(c.te_hidden, eps = c.te_eps),
+    )
+
+    def forward(s, arm):
+        causal = ops.attn.relative_bias(s.causal, CONTEXT_ROWS)
+        y = s.embed(arm.tokens(most = CONTEXT_ROWS))
+        for layer in s.layers:
+            y = layer(y, arm.positions(), causal)
+        y = s.final_norm(y)
+        output("hidden", y)
+        return y
+
+    return module(s, forward)
+
+def anima(c):
+    """The Anima model of dimensions `c`."""
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA: heads * head_dim must equal dim")
+    s = struct(
+        tokenizer = QWEN3_TEXT_TOKENIZER,
+        tokenizer_2 = T5_TOKENIZER,
+        dit = denoiser(c),
+        adapter = adapter(c),
+        te = text_encoder(c),
+        vae = vae(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("stream", ["context", "latents"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
+        words = reading("text")
+        s.adapter(reading("text_2"), words, s.te(words))
+        s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
+
+    return program(
+        s,
+        forward,
+        meta = published(c, {
+            # A prompt's context is its adapter's rows, a T5 piece each, read
+            # beside its Qwen rows; neither is padded, and an empty prompt is
+            # one pad to Qwen (ComfyUI's tokenizers: `pad_to_max_length`
+            # False, `min_length` 1). ComfyUI cuts no prompt: past 512 pieces
+            # it is cut here.
+            "conditions": [{
+                "input": "context",
+                "blocks": [[
+                    encoding(
+                        "text_2",
+                        "tokenizer_2",
+                        CONTEXT_ROWS,
+                        pad = False,
+                        beside = encoding("text", "tokenizer", CONTEXT_ROWS, pad = False),
+                    ),
+                ]],
+            }],
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "latent": {
+                "channels": c.latent_ch,
+                "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, a token's square of them)
+                "size_multiple": 8 * PATCH,
+                "temporal_compression": 1,
+                "first_frames": 1,
+                # (`cfg`: it is guided beside the unconditional where
+                # `guidance` is past 1)
+                "guidance": "cfg",
+            },
+        }),
+    )
+
+def anima_of(blocks):
+    """Anima's dimensions, its DiT `blocks` deep."""
+    vae_of = KREA2["12b"]
+    vae_fields = {k: getattr(vae_of, k) for k in dir(vae_of) if k.startswith("vae_") or k.startswith("latents_")}
+    return struct(
+        # What a request naming none of it is sampled at: within what its
+        # makers state for Base ("30-50 steps, CFG 4-5"; Turbo is drawn at a
+        # guidance of 1 in 8 to 12 steps): circlestone-labs/Anima README.md.
+        sampling = {"steps": 30, "guidance": 4.5, "size": {"width": 1024, "height": 1024}},
+        largest = 1536 * 1536,
+        largest_source = "circlestone-labs/Anima README.md (512^2 to 1536^2 pixels)",
+        layers = blocks,
+        dit_layers = blocks,
+        dim = 2048,
+        heads = 16,
+        head_dim = 128,
+        inter = 8192,
+        adaln = 256,
+        latent_ch = 16,
+        text_dim = 1024,
+        rope_theta = 10000.0,
+        # (a side's, stretched for pictures 4 times as wide as an NTK
+        # extrapolation stretches it: 10000 * 4 ** (42 / 40), 42 of a head's
+        # 128 channels a side's)
+        rope_side_theta = 42870.938501451725,
+        eps = 1e-6,
+        shift = 3.0,
+        t5_vocab = 32128,
+        adapter_layers = 6,
+        adapter_head_dim = 64,
+        adapter_inter = 4096,
+        te_layers = 28,
+        te_hidden = 1024,
+        te_vocab = 151936,
+        te_q_heads = 16,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 3072,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        **vae_fields
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Anima: Base, Aesthetic and Turbo, 28 blocks.
+    "2b": anima_of(28),
+    # Its tunes of 40 blocks (MiaoMiao Harem's).
+    "2p9b": anima_of(40),
+}
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"2b": "plain", "2p9b": "plain"}
+
+def config(size = "2b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (its `c`), each field of the size
+    stated over by an argument of its name (`dim = 256`)."""
+    return sized("Anima", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+
+def model(size = "2b", **overrides):
+    """Anima of the size `size` names (`SIZES`)."""
+    return anima(config(size = size, **overrides))

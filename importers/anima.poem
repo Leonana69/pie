@@ -1,0 +1,110 @@
+# How a release of Anima is read onto the program `models/anima.poem` makes:
+# the three files ComfyUI reads it by, its DiT and adapter under `dit.`, its
+# Qwen 3 0.6B under `te.` and its VAE, Qwen-Image's, under `vae.`. Each
+# weight is read under its canonical name, the path of its field in the
+# model's state. Read against, by every tensor's name and shape:
+#   2b     circlestone-labs/Anima anima-base-v1.0, anima-turbo-v1.2
+#   2p9b   MiaoMiao Harem Anime Coloring 2.0, 40 blocks
+# Neither holds a tokenizer: ComfyUI ships the two it reads a prompt by, and
+# so does pie (`importers/tokenizers`).
+
+load("../models/anima.poem", "PATCH")
+load("./krea2.poem", "read_te", "read_vae")
+load("./lib/staged.poem", "via")
+
+# What stands before the DiT's names: its trainer's `net.`, ComfyUI's, or
+# nothing.
+PREFIXES = ["net.", "model.diffusion_model.", ""]
+
+# A tensor only an Anima has, among the DiT's.
+TOLD_BY = "llm_adapter.blocks.0.cross_attn.q_proj.weight"
+
+def prefixes():
+    """What stands before the DiT's names in the checkpoint read, by the
+    ways it may; none in one that holds no Anima."""
+    return [part + p for p in PREFIXES for part in ["dit.", ""] if has(part + p + TOLD_BY)]
+
+def read_attention(reads, a, n, out):
+    for leg, name in [(a.q, "q_proj"), (a.k, "k_proj"), (a.v, "v_proj"), (a.out, out), (a.q_norm.w, "q_norm"), (a.k_norm.w, "k_norm")]:
+        reads.read(leg, n(name + ".weight"))
+
+def read_adapter(reads, a, p):
+    """The adapter `a`, its tensors under `p`."""
+    def biased(proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    reads.read(a.embed, p + "embed.weight")
+    for i, l in enumerate(a.layers):
+        at = "{}blocks.{}.".format(p, i)
+        reads.read(l.self_norm.w, at + "norm_self_attn.weight")
+        read_attention(reads, l.self_attn, lambda leaf: at + "self_attn." + leaf, "o_proj")
+        reads.read(l.cross_norm.w, at + "norm_cross_attn.weight")
+        read_attention(reads, l.cross_attn, lambda leaf: at + "cross_attn." + leaf, "o_proj")
+        reads.read(l.mlp_norm.w, at + "norm_mlp.weight")
+        biased(l.up, at + "mlp.0")
+        biased(l.down, at + "mlp.2")
+    biased(a.out, p + "out_proj")
+    reads.read(a.norm.w, p + "norm.weight")
+
+def read_blocks(reads, d, p):
+    """The DiT `d`'s blocks and the rest of it that is read whole, its
+    tensors under `p`."""
+    def modulation(m, stem):
+        reads.read(m.down, stem + ".1.weight")
+        reads.read(m.up, stem + ".2.weight")
+
+    reads.read(d.t_embed_1, p + "t_embedder.1.linear_1.weight")
+    reads.read(d.t_embed_2, p + "t_embedder.1.linear_2.weight")
+    reads.read(d.t_norm.w, p + "t_embedding_norm.weight")
+    for i, b in enumerate(d.blocks):
+        at = "{}blocks.{}.".format(p, i)
+        for m, a, name in [(b.self_mod, b.self_attn, "self_attn"), (b.cross_mod, b.cross_attn, "cross_attn")]:
+            modulation(m, at + "adaln_modulation_" + name)
+            read_attention(reads, a, lambda leaf: at + name + "." + leaf, "output_proj")
+        modulation(b.mlp_mod, at + "adaln_modulation_mlp")
+        reads.read(b.up, at + "mlp.layer1.weight")
+        reads.read(b.down, at + "mlp.layer2.weight")
+    modulation(d.final_mod, p + "final_layer.adaln_modulation")
+
+def read_dit(reads, d, p, c):
+    read_blocks(reads, d, p)
+
+    # A patch's channels first, the latent's and then the padding mask's,
+    # which a picture leaves at zero: its columns are not read.
+    reads.read_over(d.x_embed, p + "x_embedder.proj.1.weight", lambda e: e.slice(1, 0, c.latent_ch * PATCH * PATCH))
+
+    # A patch's channels last there, first here.
+    rows = [cell * c.latent_ch + ch for ch in range(c.latent_ch) for cell in range(PATCH * PATCH)]
+    reads.read_over(d.proj_out, p + "final_layer.linear.weight", lambda e: e.gather(0, rows))
+
+def checkpoints(b, s, c):
+    """The format a release of the family is read in, onto the model of
+    dimensions `c`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer_2, ["t5_tokenizer/tokenizer.json", "shipped:t5/tokenizer.json"])
+
+    def read(reads, m):
+        # (none is found where no checkpoint is at hand, as where a LoRA's
+        # layers are looked for)
+        p = (prefixes() or ["dit."])[0]
+        read_dit(reads, m.dit, p, c)
+        read_adapter(reads, m.adapter, p + "llm_adapter.")
+        read_te(reads, m.te)
+        reads.read(m.te.final_norm.w, "te.model.norm.weight")
+        read_vae(reads, m.vae, c.latent_ch)
+
+    return [checkpoint("hf", recognizes = lambda chk: prefixes() != [], extra = via(read))]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # Its makers publish no quantized Anima. Its blocks' modulations, its
+    # embedders and its last layer stay wide, as Krea 2's do, and so does the
+    # adapter, easily degraded as its makers say.
+    wide = ["dit.x_embed.**", "dit.t_embed_*.**", "dit.blocks.*.*_mod.**", "dit.final_mod.**", "dit.proj_out.**", "adapter.**"]
+    return {path: compute(target) for path in wide} | {"te.**": compute(target)}
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # (Krea 2's, the same VAE)
+    return ("latent.wasm", {"decode": {"tile": 256, "stride": 192, "blend": 64}})

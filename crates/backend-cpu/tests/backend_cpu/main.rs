@@ -42,6 +42,7 @@ mod an_f16_product_lands_its_f32_sum_rounded_to_f16;
 mod an_integer_input_is_read_as_ints;
 mod an_interleaved_rope_turns_neighbouring_pairs;
 mod an_op_a_lane_s_class_does_not_need_is_not_run;
+mod anima_answers_comfyui_s;
 mod clips_convolve_and_attend_at_f32;
 mod common;
 mod decomposed_norms_match_single_row_in_multi_row_prefill;

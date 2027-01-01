@@ -45,7 +45,9 @@ const ELSEWHERE: [&str; 11] = [
 ];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 16] = [
+const SERVED: [&str; 18] = [
+    "anima(size=2b)",
+    "anima(size=2p9b)",
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
@@ -403,6 +405,7 @@ fn each_program_stating_conditions_names_what_it_has() {
     assert_eq!(
         stating,
         [
+            "anima.poem",
             "flux.poem",
             "hunyuan_video.poem",
             "sd15.poem",
@@ -473,6 +476,7 @@ fn each_latent_program_states_how_its_release_guides_it() {
         stating,
         [
             "ace_music.poem",
+            "anima.poem",
             "flux.poem",
             "flux2.poem",
             "flux3.poem",
@@ -732,6 +736,8 @@ fn each_stated_size_is_one_the_program_reads() {
     assert_eq!(
         stating,
         [
+            "anima(size=2b)",
+            "anima(size=2p9b)",
             "flux(size=dev)",
             "flux(size=schnell)",
             "flux2(size=dev).poem",
@@ -1177,6 +1183,8 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
     assert_eq!(
         stating,
         [
+            "anima(size=2b)",
+            "anima(size=2p9b)",
             "flux(size=dev)",
             "flux(size=schnell)",
             "flux2(size=dev).poem",

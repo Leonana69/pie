@@ -56,6 +56,27 @@ const CASES: &[Case] = &[
             (3, 0.512_844_101_5),
         ],
     ),
+    // Anima: a static shift of 3 of `1 - i / n`, whatever the picture's size (ComfyUI
+    // comfy/supported_models.py `Anima`, comfy/samplers.py `simple_scheduler`).
+    (
+        "anima(size=2b)",
+        4 * 1024,
+        8,
+        &[
+            (0, 1.0),
+            (1, 0.954_545_4),
+            (2, 0.9),
+            (3, 0.833_333_3),
+            (5, 0.642_857_1),
+            (7, 0.3),
+        ],
+    ),
+    (
+        "anima(size=2b)",
+        4 * 9216,
+        20,
+        &[(0, 1.0), (1, 0.982_758_6), (10, 0.75), (19, 0.136_363_6)],
+    ),
     // HunyuanVideo: `linspace(1, 0, n + 1)` shifted by 7, `7t / (1 + 6t)`, its last 0 dropped;
     // not its 50 shifted sigmas resampled to the steps asked.
     (

@@ -888,3 +888,104 @@ fn qwen_image_2p1_vae(t: &mut crate::common::Tensors, comfy: bool) {
         }
     }
 }
+
+const ANIMA: [&str; 18] = [
+    "size=2b",
+    "adaln=32",
+    "adapter_inter=256",
+    "adapter_layers=2",
+    "dim=256",
+    "dit_layers=2",
+    "heads=2",
+    "inter=512",
+    "layers=2",
+    "t5_vocab=64",
+    "te_head_dim=64",
+    "te_hidden=128",
+    "te_inter=256",
+    "te_kv_heads=1",
+    "te_layers=2",
+    "te_q_heads=2",
+    "te_vocab=64",
+    "text_dim=128",
+];
+
+/// Anima as ComfyUI's three files store it, narrow and two layers a stack: its denoiser and
+/// adapter one file, under its trainer's `net.`, ComfyUI's own prefix or none. What its VAE steps
+/// a clip's frames by, a picture never reads.
+#[test]
+fn anima() {
+    let frames = |name: &str| name.contains(".time_conv.");
+    for prefix in ["net.", "model.diffusion_model.", ""] {
+        reads_whole_but("anima.poem", &ANIMA, &anima_release(prefix), frames);
+    }
+}
+
+/// A release of [`ANIMA`], its denoiser's names after `prefix`.
+fn anima_release(prefix: &str) -> Release {
+    let (dim, inter, adaln, text) = (256, 512, 32, 128);
+    let mut t = crate::common::Tensors::new(&format!("dit.{prefix}"));
+    // (a patch's 16 channels and the padding mask's one)
+    t.linear("x_embedder.proj.1", dim, 17 * 4);
+    t.linear("t_embedder.1.linear_1", dim, dim);
+    t.linear("t_embedder.1.linear_2", 3 * dim, dim);
+    t.put("t_embedding_norm.weight", &[dim]);
+    t.linear("final_layer.linear", 16 * 4, dim);
+    t.linear("final_layer.adaln_modulation.1", adaln, dim);
+    t.linear("final_layer.adaln_modulation.2", 2 * dim, adaln);
+    let attention = |t: &mut crate::common::Tensors, s: String, dim, over, head, out: &str| {
+        t.linear(format!("{s}.q_proj"), dim, dim);
+        t.linear(format!("{s}.k_proj"), dim, over);
+        t.linear(format!("{s}.v_proj"), dim, over);
+        t.linear(format!("{s}.{out}"), dim, dim);
+        t.put(format!("{s}.q_norm.weight"), &[head]);
+        t.put(format!("{s}.k_norm.weight"), &[head]);
+    };
+    for i in 0..2 {
+        let s = format!("blocks.{i}.");
+        for part in ["self_attn", "cross_attn", "mlp"] {
+            t.linear(format!("{s}adaln_modulation_{part}.1"), adaln, dim);
+            t.linear(format!("{s}adaln_modulation_{part}.2"), 3 * dim, adaln);
+        }
+        let out = "output_proj";
+        attention(&mut t, format!("{s}self_attn"), dim, dim, 128, out);
+        attention(&mut t, format!("{s}cross_attn"), dim, text, 128, out);
+        t.linear(format!("{s}mlp.layer1"), inter, dim);
+        t.linear(format!("{s}mlp.layer2"), dim, inter);
+
+        let s = format!("llm_adapter.blocks.{i}.");
+        for norm in ["norm_self_attn", "norm_cross_attn", "norm_mlp"] {
+            t.put(format!("{s}{norm}.weight"), &[text]);
+        }
+        attention(&mut t, format!("{s}self_attn"), text, text, 64, "o_proj");
+        attention(&mut t, format!("{s}cross_attn"), text, 128, 64, "o_proj");
+        t.biased(format!("{s}mlp.0"), 256, text);
+        t.biased(format!("{s}mlp.2"), text, 256);
+    }
+    t.put("llm_adapter.embed.weight", &[64, text]);
+    t.biased("llm_adapter.out_proj", text, text);
+    t.put("llm_adapter.norm.weight", &[text]);
+
+    let te = 128;
+    t.under("te.model.");
+    t.linear("embed_tokens", 64, te);
+    t.put("norm.weight", &[te]);
+    for l in 0..2 {
+        let s = format!("layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[te]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[te]);
+        t.linear(format!("{s}self_attn.q_proj"), 128, te);
+        t.linear(format!("{s}self_attn.k_proj"), 64, te);
+        t.linear(format!("{s}self_attn.v_proj"), 64, te);
+        t.linear(format!("{s}self_attn.o_proj"), te, 128);
+        t.put(format!("{s}self_attn.q_norm.weight"), &[64]);
+        t.put(format!("{s}self_attn.k_norm.weight"), &[64]);
+        t.linear(format!("{s}mlp.gate_proj"), 256, te);
+        t.linear(format!("{s}mlp.up_proj"), 256, te);
+        t.linear(format!("{s}mlp.down_proj"), te, 256);
+    }
+
+    t.under("vae.");
+    qwen_image_vae(&mut t);
+    t.release()
+}
