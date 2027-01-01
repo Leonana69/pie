@@ -13,8 +13,8 @@ endpoints.
   `reference_smaller`.
 - **Img2img / inpainting**: Models without a `reference` stream (or requests
   with `strength`) denoise from the input image, restricted to transparent
-  `mask` regions (the unmasked area is still VAE round-tripped). On FLUX.2
-  `[klein]`, `mask` edits the first image while keeping all inputs as
+  `mask` regions; the pixels the mask keeps are returned as they were sent. On
+  FLUX.2 `[klein]`, `mask` edits the first image while keeping all inputs as
   references.
 - **Adapters**: `"model"` names an adapter served beside the model
   (`[[adapters]]`) to draw with; the model's own name, or none, draws without.

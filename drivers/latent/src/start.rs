@@ -1,7 +1,8 @@
 //! A drawing that starts from what a request sends, an edit's picture, a clip
 //! or a sound: its latent, noised as far as the request's `strength` says, where a
 //! drawing of the prompt alone starts from noise, and the steps past there;
-//! under an edit's `mask`, what it does not cover is laid back after every step.
+//! under an edit's `mask`, what it does not cover is laid back after every step,
+//! and its own pixels over the picture drawn, as a VAE gives none back exactly.
 //!
 //! A model states it (`sampling.from_picture`, `sampling.from_clip`,
 //! `sampling.from_sound`): the `strength` a request naming none is drawn at, and whether the steps a
@@ -164,37 +165,91 @@ impl From {
         stretched(&self.picture, width, height)
     }
 
+    /// The picture and its mask at the size drawn, stretched to it.
+    pub fn laid(&self, width: u32, height: u32) -> std::result::Result<Laid, Failed> {
+        let clear = match &self.mask {
+            None => None,
+            Some(mask) => Some(clear(&stretched(mask, width, height)?)?),
+        };
+        Ok(Laid {
+            picture: self.sized(width, height)?,
+            clear,
+        })
+    }
+}
+
+/// How far each pixel of `mask` is transparent, 255 wholly: what shows of a
+/// fill behind it is what its alpha lets through.
+fn clear(mask: &Frames) -> std::result::Result<Vec<u8>, String> {
+    let (white, black) = (
+        rgb(&mask.over((255, 255, 255)))?,
+        rgb(&mask.over((0, 0, 0)))?,
+    );
+    let reds = |of: Vec<u8>| of.into_iter().step_by(3);
+    Ok((reds(white).zip(reds(black)))
+        .map(|(white, black)| white.saturating_sub(black))
+        .collect())
+}
+
+fn rgb(picture: &Frames) -> std::result::Result<Vec<u8>, String> {
+    Ok(picture.encode(ImageFormat::RawRgb8, None)?.bytes())
+}
+
+/// What a drawing starts from, at the size drawn.
+pub struct Laid {
+    pub picture: Frames,
+    /// How far each pixel of its mask is transparent ([`clear`]).
+    clear: Option<Vec<u8>>,
+}
+
+impl Laid {
     /// The mask as `[height * width, 1]` latents of `sc` pixels a side: 1
-    /// where the pixel at the cell's corner is drawn anew, transparent, 0
-    /// where the picture stays; a 400 where it stays everywhere.
-    pub fn covered(
-        &self,
-        [height, width]: [u32; 2],
-        sc: u32,
-    ) -> std::result::Result<Option<Channel>, Failed> {
-        let Some(mask) = &self.mask else {
+    /// where the cell is drawn anew, 0 where the picture stays; a 400 where
+    /// it stays everywhere.
+    pub fn covered(&self, sc: u32) -> std::result::Result<Option<Channel>, Failed> {
+        let Some(clear) = &self.clear else {
             return Ok(None);
         };
-        let mask = stretched(mask, width * sc, height * sc)?;
-        // (what shows of the fill behind it is what an alpha lets through)
-        let over = |fill: u8| -> std::result::Result<Vec<u8>, String> {
-            let shown = mask.over((fill, fill, fill));
-            Ok(shown.encode(ImageFormat::RawRgb8, None)?.bytes())
-        };
-        let (white, black) = (over(255)?, over(0)?);
-        let drawn: Vec<f32> = (0..height)
-            .flat_map(|y| (0..width).map(move |x| ((y * width * sc + x) * sc * 3) as usize))
-            .map(|at| f32::from(u8::from(white[at] - black[at] > 127)))
-            .collect();
-        if !drawn.contains(&1.0) {
+        let drawn = cells(clear, self.picture.width(), sc);
+        if drawn.iter().all(|&drawn| drawn == 0.0) {
             return Err(ApiError::openai(
                 "the mask is opaque: its transparent pixels are where the picture is drawn anew",
                 Some("mask"),
             )
             .into());
         }
-        Ok(Some(Channel::from_shaped([height * width, 1], drawn)))
+        Ok(Some(Channel::from_shaped([drawn.len() as u32, 1], drawn)))
     }
+
+    /// The picture `drawn`, with the pixels its mask keeps laid over it.
+    pub fn kept_over(&self, drawn: Frames) -> std::result::Result<Frames, String> {
+        let Some(clear) = &self.clear else {
+            return Ok(drawn);
+        };
+        let (width, height) = (drawn.width(), drawn.height());
+        let whole = laid_over(&rgb(&self.picture)?, &rgb(&drawn)?, clear);
+        Frames::from_rgb8(&whole, width, height, 1, drawn.fps())
+    }
+}
+
+/// A mask's latents, row by row, of its `clear` pixels, `width` a row and
+/// `sc` a side of a latent: 1 where the pixel at the cell's corner is
+/// transparent, 0 elsewhere.
+fn cells(clear: &[u8], width: u32, sc: u32) -> Vec<f32> {
+    let sc = sc as usize;
+    (clear.chunks(width as usize).step_by(sc))
+        .flat_map(|row| row.iter().step_by(sc))
+        .map(|&clear| f32::from(u8::from(clear > 127)))
+        .collect()
+}
+
+/// RGB8 `drawn` where `clear`, and `kept` elsewhere.
+fn laid_over(kept: &[u8], drawn: &[u8], clear: &[u8]) -> Vec<u8> {
+    (kept.as_chunks::<3>().0.iter())
+        .zip(drawn.as_chunks::<3>().0)
+        .zip(clear)
+        .flat_map(|((kept, drawn), &clear)| if clear > 127 { *drawn } else { *kept })
+        .collect()
 }
 
 fn stretched(picture: &Frames, width: u32, height: u32) -> std::result::Result<Frames, String> {
@@ -552,6 +607,19 @@ mod tests {
         assert_eq!(skipped(8, 1.0, true), Some(0));
         assert_eq!(skipped(4, 0.1, true), Some(3));
         assert_eq!(skipped(4, 0.1, false), None);
+    }
+
+    #[test]
+    fn a_mask_is_read_at_each_cell_s_corner_and_keeps_its_picture_s_pixels() {
+        // 4x2 pixels, 2 a cell: the second cell's corner is transparent.
+        let clear = [0, 255, 200, 0, 255, 255, 0, 0];
+        assert_eq!(cells(&clear, 4, 2), [0.0, 1.0]);
+        let (kept, drawn) = ([1u8; 24], [9u8; 24]);
+        let reds: Vec<u8> = laid_over(&kept, &drawn, &clear)
+            .into_iter()
+            .step_by(3)
+            .collect();
+        assert_eq!(reds, [1, 9, 9, 1, 9, 9, 1, 1]);
     }
 
     #[test]

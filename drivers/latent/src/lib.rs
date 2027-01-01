@@ -2455,11 +2455,12 @@ async fn generate(
         None => None,
         Some(from) => {
             sched = sched.skip(from.over.skipped(steps)?);
-            let picture = from.sized(width, height)?;
             if let Some(refused) = reference::refusal(0, (width, height))? {
                 return Err(refused.into());
             }
-            Some((picture, from.covered([lh, lw], sc)?))
+            let laid = from.laid(width, height)?;
+            let drawn = laid.covered(sc)?;
+            Some((laid, drawn))
         }
     };
     fires.submit(&pipe)?;
@@ -2502,8 +2503,8 @@ async fn generate(
     let tiled = tiled.map(|tiling| one_fire.map_or(tiling, |most| tiling.seated(most, lh, lw)));
     let from = match &picture {
         None => None,
-        Some((picture, drawn)) => Some(sampler::Started {
-            latent: reference::encode(&pipe, picture).await?,
+        Some((laid, drawn)) => Some(sampler::Started {
+            latent: reference::encode(&pipe, &laid.picture).await?,
             drawn: *drawn,
         }),
     };
@@ -2588,7 +2589,12 @@ async fn generate(
     };
     let (appended, stateful) = decode_appended(vae.state)?;
     // (an edit naming no size answers its window, a canvas the size asked)
-    let answered = |picture: media::Frames| -> std::result::Result<media::Frames, String> {
+    // (under a mask, the pixels it keeps are the picture's own)
+    let answered = |drawn: media::Frames| -> std::result::Result<media::Frames, String> {
+        let picture = match &picture {
+            Some((laid, _)) if colours == 3 => laid.kept_over(drawn)?,
+            _ => drawn,
+        };
         match (window, canvas) {
             (Some((left, top, w, h)), _) => picture.crop(left as i32, top as i32, w, h, (0, 0, 0)),
             (None, Some(_)) => picture.resize(asked.0, asked.1, media::Filter::Lanczos),
