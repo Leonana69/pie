@@ -13,8 +13,10 @@ use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
 pub use crate::catalog::Refused;
+pub use folder::{Folder, Pick, RANK, Shelf};
 pub use own::method;
 
+mod folder;
 mod own;
 mod trained;
 
@@ -70,6 +72,7 @@ pub struct Served {
 struct Held {
     adapters: Arc<[Served]>,
     brought: bool,
+    folder: Option<Arc<Folder>>,
 }
 
 static SERVED: RwLock<Option<Held>> = RwLock::new(None);
@@ -91,6 +94,12 @@ pub fn brought() -> bool {
     held().is_some_and(|held| held.brought)
 }
 
+/// The folder of adapters requests pick from, where one is served.
+#[must_use]
+pub fn folder() -> Option<Arc<Folder>> {
+    held()?.folder
+}
+
 /// Serves none.
 pub fn clear() {
     *SERVED.write().expect("the adapters' lock is poisoned") = None;
@@ -109,18 +118,20 @@ pub struct Asked<'a> {
 
 /// Serves `adapters` beside `deployment`: that deployment with a place for
 /// them at each `linear` and `expert_bank` any of them corrects, at the
-/// largest rank any has there, and with `places` for those programs bring
-/// ([`Deployment::with_places_by`]).
+/// largest rank any has there, with `places` for those programs bring
+/// ([`Deployment::with_places_by`]), and with those `shelf` keeps for a
+/// folder's ([`folder`]).
 ///
 /// # Errors
 ///
-/// A folder that does not read or does not fit the deployment's program; a
+/// An adapter that does not read or does not fit the deployment's program; a
 /// place at no `linear` of it; two methods at one, or one that some adapter
 /// of another method than LoRA leaves alone.
 pub fn serve(
     deployment: &Deployment,
     adapters: &[Asked<'_>],
     places: &[(&str, u32, Option<&Method>)],
+    shelf: Option<Shelf<'_>>,
     platform: poem::Platform,
 ) -> Result<Deployment, Refused> {
     let program = &deployment.program().program;
@@ -164,6 +175,18 @@ pub fn serve(
     if !places.is_empty() {
         adapting = adapting.with_places_by(places.iter().copied(), platform)?;
     }
+    let folder = match shelf {
+        Some(shelf) => {
+            let (kept, places) = shelved(&adapting, shelf)?;
+            adapting = kept;
+            Some(Arc::new(Folder {
+                dir: shelf.dir.to_path_buf(),
+                program: Arc::clone(program),
+                places,
+            }))
+        }
+        None => None,
+    };
     // An adapter that says nothing of a place reads zeros there: nothing
     // added under LoRA, and under a method that scales by them, silence.
     for (path, method) in &adapting.program().knobs.methods {
@@ -179,8 +202,47 @@ pub fn serve(
     *SERVED.write().expect("the adapters' lock is poisoned") = Some(Held {
         adapters: served.into(),
         brought: !places.is_empty(),
+        folder,
     });
     Ok(adapting)
+}
+
+/// `deployment` with the places `shelf` keeps, and those: at each `linear` a
+/// release's tensors are read by, a method's own left to it.
+fn shelved(
+    deployment: &Deployment,
+    shelf: Shelf<'_>,
+) -> Result<(Deployment, BTreeMap<String, u32>), Refused> {
+    let own = |why: String| refused(shelf.dir, why);
+    if !shelf.dir.is_dir() {
+        return Err(own("no such folder".to_string()));
+    }
+    let served = deployment.program();
+    let linears = served.program.read_linears();
+    let linears = linears.map_err(|why| own(format!("{why:#}")))?;
+    let mut ranks = served.knobs.adapters.clone();
+    let mut places = BTreeMap::new();
+    let ends = |path: &str, end: &str| {
+        (path.strip_suffix(end)).is_some_and(|head| head.is_empty() || head.ends_with('.'))
+    };
+    if let Some(none) =
+        (shelf.linears.iter()).find(|end| !linears.iter().any(|linear| ends(&linear.path, end)))
+    {
+        return Err(own(format!(
+            "the model has no `linear` at a path ending `{none}`"
+        )));
+    }
+    for linear in &linears {
+        let asked =
+            shelf.linears.is_empty() || shelf.linears.iter().any(|end| ends(&linear.path, end));
+        if !asked || served.knobs.methods.contains_key(&linear.path) {
+            continue;
+        }
+        let most = ranks.entry(linear.path.clone()).or_insert(shelf.rank);
+        *most = shelf.rank.max(*most);
+        places.insert(linear.path.clone(), *most);
+    }
+    Ok((deployment.adapting(ranks), places))
 }
 
 fn refused(dir: &Path, why: impl std::fmt::Display) -> Refused {
@@ -865,6 +927,94 @@ mod tests {
         file.extend(bytes);
         std::fs::write(dir.path().join("adapter_model.safetensors"), file).unwrap();
         dir
+    }
+
+    /// What a request picks of a folder corrects as each picked does alone, at
+    /// its strength, added: whatever order they are named in, and no wider than
+    /// the places kept.
+    #[test]
+    fn several_of_a_folder_correct_by_the_sum_of_each() {
+        let (q, down) = ("layers.0.attn.q", "layers.0.mlp.down");
+        let program = crate::catalog::open_spec("llama3(size=1b,layers=1)").unwrap();
+        let linears = program.read_linears().unwrap();
+        let of = |path: &str| {
+            let at = linears.iter().find(|at| at.path == path).unwrap();
+            (
+                at.tensors[0].strip_suffix(".weight").unwrap().to_string(),
+                at.shape,
+            )
+        };
+        let ((q_name, q_shape), (down_name, down_shape)) = (of(q), of(down));
+        let shelf = tempfile::tempdir().unwrap();
+        for (name, modules, alpha) in [
+            ("ink", vec![(&q_name[..], q_shape)], 2),
+            (
+                "wash",
+                vec![(&down_name[..], down_shape), (&q_name[..], q_shape)],
+                4,
+            ),
+        ] {
+            let config = format!(r#"{{"peft_type": "LORA", "r": 2, "lora_alpha": {alpha}}}"#);
+            std::fs::rename(folder(&modules, &config).keep(), shelf.path().join(name)).unwrap();
+        }
+        let served = |rank: u32, paths: &[&str]| Folder {
+            dir: shelf.path().to_path_buf(),
+            program: Arc::new(crate::catalog::open_spec("llama3(size=1b,layers=1)").unwrap()),
+            places: paths
+                .iter()
+                .map(|path| ((*path).to_string(), rank))
+                .collect(),
+        };
+        let asked = |of: &[(&str, f32)]| -> Vec<(String, f32)> {
+            of.iter()
+                .map(|(name, at)| ((*name).to_string(), *at))
+                .collect()
+        };
+        let all = served(4, &[q, down]);
+        let read = |names: &[(&str, f32)]| all.read(&all.pick(&asked(names)).unwrap()).unwrap();
+
+        // Row 3 of what `fitted` adds to `q` of its first inputs.
+        let adds = |fitted: &Fitted| -> Vec<f32> {
+            let [a, b] = ["lora_a", "lora_b"].map(|half| {
+                let bank = format!("{q}.{half}");
+                let extents = fitted.extents(&bank).unwrap();
+                (fitted.plane(&bank, &extents).unwrap(), extents[1])
+            });
+            (0..8)
+                .map(|x| (0..b.1).map(|r| b.0[3 * b.1 + r] * a.0[r * a.1 + x]).sum())
+                .collect()
+        };
+        let both = read(&[("wash", 0.5), ("ink", -1.0)]);
+        assert_eq!(both.ranks().collect::<Vec<_>>(), [(q, 4), (down, 2)]);
+        let (ink, wash) = (adds(&read(&[("ink", 1.0)])), adds(&read(&[("wash", 1.0)])));
+        let sum: Vec<f32> = ink.iter().zip(&wash).map(|(i, w)| 0.5 * w - i).collect();
+        assert_eq!(adds(&both), sum);
+        assert!(sum.iter().any(|x| *x != 0.0));
+
+        let same = read(&[("ink", -1.0), ("wash", 0.5)]);
+        assert_eq!(both.identity, same.identity);
+        assert_ne!(both.identity, read(&[("ink", 1.0), ("wash", 0.5)]).identity);
+        assert!(all.pick(&asked(&[("ink", 0.0)])).unwrap().is_empty());
+
+        for (folder, names, why) in [
+            (&all, asked(&[("../ink", 1.0)]), "holds `ink`, `wash`"),
+            (&all, asked(&[("ink", 1.0), ("ink", 0.5)]), "named twice"),
+            (&all, asked(&[("ink", f32::NAN)]), "no finite strength"),
+            (
+                &served(3, &[q, down]),
+                asked(&[("ink", 1.0), ("wash", 1.0)]),
+                "room for 3",
+            ),
+            (&served(4, &[q]), asked(&[("wash", 1.0)]), "keeps no place"),
+        ] {
+            let read = folder.pick(&names).and_then(|picks| folder.read(&picks));
+            let said = read.expect_err(why).0;
+            assert!(said.contains(why), "{said}");
+            assert!(
+                !said.contains(&shelf.path().display().to_string()),
+                "{said}"
+            );
+        }
     }
 
     /// The head is a place as any other, at a model that has one of its own and

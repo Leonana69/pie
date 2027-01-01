@@ -613,12 +613,23 @@ fn served_adapters(
         .filter_map(|(adapter, method)| Some((adapter.place()?, method.as_ref())))
         .flat_map(|((ends, rank), method)| ends.iter().map(move |end| (end.as_str(), rank, method)))
         .collect();
-    let adapting = runtime::adapters::serve(&served, &folders, &places, platform)
+    let shelf = adapters.iter().find_map(config::AdapterConfig::shelf);
+    if let Some(shelf) = shelf {
+        anyhow::ensure!(
+            platform == poem_ir::Platform::Metal,
+            "[[adapters]] folder = {:?}: only the metal engine takes an adapter while it serves",
+            shelf.dir
+        );
+    }
+    let adapting = runtime::adapters::serve(&served, &folders, &places, shelf, platform)
         .map_err(|why| anyhow!("[[adapters]] {why}"))?;
     runtime::catalog::serve(adapting.clone());
     for asked in folders {
         let method = asked.method.map_or("lora.poem", |method| method.name());
         tracing::info!(adapter = asked.name, path = %asked.path.display(), method, "an adapter is served");
+    }
+    if let Some(shelf) = shelf {
+        tracing::info!(folder = %shelf.dir.display(), rank = shelf.rank, "a folder of adapters is served");
     }
     Ok(adapting)
 }

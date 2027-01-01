@@ -57,7 +57,11 @@ pub struct Config {
 /// or a place for the adapters programs bring themselves, of rank `rank`, at
 /// each linear layer whose path ends in one of `linears`
 /// (`linears = ["attn.q", "attn.v"]`, `rank = 16`). Either is LoRA, or of the
-/// `method` it names: a `.poem` that ships (`"ia3.poem"`), or a path.
+/// `method` it names: a `.poem` that ships (`"ia3.poem"`), or a path. Or a
+/// `folder` of LoRA adapters a request picks from by their files' names, several
+/// at once and each at a strength, read as they are asked for: with `linears`,
+/// where they may correct the model (every linear layer, where not stated), and
+/// `rank`, the most those of one request may have together.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterConfig {
@@ -65,6 +69,8 @@ pub struct AdapterConfig {
     pub name: Option<String>,
     #[serde(default)]
     pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
     #[serde(default)]
     pub linears: Vec<String>,
     #[serde(default)]
@@ -85,11 +91,27 @@ impl AdapterConfig {
     pub fn place(&self) -> Option<(&[String], u32)> {
         // (a method's banks may have no rank: they are asked at 1)
         let rank = self.rank.or(self.method.as_ref().map(|_| 1))?;
-        (self.name.is_none()).then_some((&self.linears[..], rank))
+        (self.name.is_none() && self.folder.is_none()).then_some((&self.linears[..], rank))
+    }
+
+    /// The folder requests pick from, and the places kept for its adapters.
+    #[must_use]
+    pub fn shelf(&self) -> Option<runtime::adapters::Shelf<'_>> {
+        Some(runtime::adapters::Shelf {
+            dir: self.folder.as_deref()?,
+            linears: &self.linears,
+            rank: self.rank.unwrap_or(runtime::adapters::RANK),
+        })
     }
 
     fn validate(&self) -> Result<()> {
         let one = match (self.served(), self.place()) {
+            _ if self.folder.is_some() => {
+                self.name.is_none()
+                    && self.path.is_none()
+                    && self.method.is_none()
+                    && self.rank != Some(0)
+            }
             (Some((name, _)), None) => {
                 !name.trim().is_empty()
                     && self.linears.is_empty()
@@ -102,7 +124,8 @@ impl AdapterConfig {
         ensure!(
             one,
             "[[adapters]] states a `name` and a `path`, or `linears` and a `rank`, and either a \
-             `method` where it is not LoRA"
+             `method` where it is not LoRA; or a `folder` of LoRA adapters alone, and for it \
+             `linears` and a `rank` where not every one is kept a place at the usual rank"
         );
         Ok(())
     }
@@ -266,6 +289,14 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        ensure!(
+            self.adapters
+                .iter()
+                .filter(|one| one.folder.is_some())
+                .count()
+                <= 1,
+            "[[adapters]] states two folders: requests pick from one"
+        );
         let mut names = std::collections::BTreeSet::from([self.model.name.as_str()]);
         for adapter in &self.adapters {
             adapter.validate()?;
