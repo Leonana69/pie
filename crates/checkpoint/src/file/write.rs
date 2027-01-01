@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ztensor::format::cbor::{self, Value};
 use ztensor::{Leaf, Plane, Term};
@@ -55,6 +55,16 @@ pub struct Writer {
     by_rows: BTreeSet<String>,
     pointers: Pointers,
     serving: Option<Records>,
+    apart: Vec<Apart>,
+}
+
+/// A part of an artifact in a file of its own, which the artifact links to:
+/// the objects named `NAME.…`.
+struct Apart {
+    name: String,
+    path: PathBuf,
+    /// None for one an earlier import wrote, which is linked to as it is.
+    writer: Option<ztensor::Writer>,
 }
 
 struct Group {
@@ -67,6 +77,8 @@ struct Group {
 
 struct Open {
     name: String,
+    /// Which part it goes to, where not to the artifact itself.
+    apart: Option<usize>,
     sink: ztensor::Sink,
     planes: Vec<(String, Plane)>,
     cursor: u64,
@@ -76,6 +88,162 @@ struct Open {
 enum At {
     Between { next: usize },
     Inside { plane: usize, written: u64 },
+}
+
+/// Where the file `name` that the artifact at `root` links to is looked for:
+/// beside it, `model-te.zt` of `model.zt` ([`ztensor::read::positional`]).
+#[must_use]
+pub fn part_path(root: &Path, name: &str) -> PathBuf {
+    let stem = root
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".to_string());
+    root.parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{stem}-{name}.zt"))
+}
+
+/// Whether the object `object` is of the part `name`: `te.layers.0…` of `te`.
+#[must_use]
+pub fn of_part(object: &str, name: &str) -> bool {
+    (object.strip_prefix(name)).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Links `root` to every object of the file at `path`, as its `name`.
+fn link(root: &mut ztensor::Writer, name: &str, path: &Path) -> Result<(), Error> {
+    let identity =
+        ztensor::read::shard_identity(path, ztensor::DigestAlgorithm::Xxh3).map_err(Error::from)?;
+    root.add_shard(name, &identity).map_err(Error::from)?;
+    let manifest = ztensor::read::manifest_of(path)
+        .map_err(Error::from)?
+        .ok_or_else(|| {
+            Error::Checkpoint(format!("shard {} carries no manifest", path.display()))
+        })?;
+    for (object_name, object) in &manifest.objects {
+        root.link(object_name.clone(), object, name)
+            .map_err(Error::from)?;
+    }
+    Ok(())
+}
+
+/// A file of a serving artifact's planes, which sit at the page floor: a
+/// backend maps one where it serves the plane as stored.
+fn serving_file(path: &Path) -> Result<ztensor::Writer, Error> {
+    ztensor::Writer::options()
+        .canonical(false)
+        .align(ztensor::format::ALIGN_FLOOR)
+        .blocks(crate::BLOCK_BYTES)
+        .publish(path)
+        .map_err(Error::from)
+}
+
+/// Writes the artifact at `path` again as `out`, the objects of each of
+/// `parts` in a file of its own beside it ([`part_path`]) that it links to.
+/// The same weights make the same file, whichever model they are taken from.
+/// Answers the parts' files. `at` is told how many bytes were written.
+pub fn split(
+    path: &Path,
+    parts: &[String],
+    out: &Path,
+    mut at: impl FnMut(u64),
+) -> Result<Vec<PathBuf>, Error> {
+    let artifact = super::serve::Artifact::open(path)?;
+    let source = artifact.source();
+    let mut root = serving_file(out)?;
+    if let Some(attributes) = source.attributes() {
+        root.set_attributes(attributes.clone());
+    }
+    let mut apart = Vec::with_capacity(parts.len());
+    for name in parts {
+        if !source.names().any(|object| of_part(object, name)) {
+            return Err(Error::Checkpoint(format!(
+                "{} holds no weight of `{name}`",
+                path.display()
+            )));
+        }
+        let at = part_path(out, name);
+        apart.push((name, serving_file(&at)?, at));
+    }
+    let mut written = 0u64;
+    for tensor in source.tensors() {
+        let to = apart
+            .iter_mut()
+            .find(|(name, ..)| of_part(tensor.name(), name));
+        let to = to.map_or(&mut root, |(_, writer, _)| writer);
+        // Its bytes as they are stored must still be what its file states.
+        tensor.verify().map_err(Error::from)?;
+        let bytes = tensor.bytes().map_err(Error::from)?;
+        let object = artifact.manifest().object(tensor.name());
+        let blocks = object.map_err(Error::from)?.blob.blocks.as_ref();
+        let block = blocks.map(|blocks| blocks.size);
+        to.object(tensor.name(), |mut o| {
+            o = o.shape(tensor.shape().to_vec());
+            if let Some(term) = tensor.term() {
+                o = o.term(term.clone());
+            }
+            if let Some(layout) = tensor.layout() {
+                o = o.layout(layout);
+            }
+            if let Some(attributes) = tensor.attributes() {
+                o = o.attributes(attributes.clone());
+            }
+            // (a table read by rows keeps its small blocks)
+            if let Some(block) = block {
+                o = o.blocks(block);
+            }
+            o.bytes(&bytes)
+        })
+        .map_err(Error::from)?;
+        written += bytes.len() as u64;
+        at(written);
+    }
+    let mut files = Vec::with_capacity(apart.len());
+    for (name, writer, path) in apart {
+        writer.finish().map_err(Error::from)?;
+        link(&mut root, name, &path)?;
+        files.push(path);
+    }
+    root.finish().map_err(Error::from)?;
+    Ok(files)
+}
+
+/// Reads the artifact at `copy`, its parts too, and refuses it unless it holds
+/// every object of the one at `path`, each as that states it. `at` is told how
+/// many bytes were read.
+pub fn check_copy(path: &Path, copy: &Path, mut at: impl FnMut(u64)) -> Result<(), Error> {
+    let differs = |what: &str| {
+        Error::Checkpoint(format!(
+            "{} does not hold what {} does: {what}",
+            copy.display(),
+            path.display()
+        ))
+    };
+    let artifact = super::serve::Artifact::open(path)?;
+    let source = artifact.source();
+    let copied = ztensor::Source::open(copy).map_err(Error::from)?;
+    if copied.names().count() != source.names().count()
+        || copied.attributes() != source.attributes()
+    {
+        return Err(differs("its objects are others"));
+    }
+    let mut read = 0u64;
+    for tensor in source.tensors() {
+        let name = tensor.name();
+        let own = copied.tensor(name).map_err(Error::from)?;
+        let same = own.shape() == tensor.shape()
+            && own.term() == tensor.term()
+            && own.layout() == tensor.layout()
+            && own.attributes() == tensor.attributes()
+            && own.digest().is_some()
+            && own.digest() == tensor.digest();
+        if !same {
+            return Err(differs(name));
+        }
+        own.verify().map_err(Error::from)?;
+        read += own.bytes().map_err(Error::from)?.len() as u64;
+        at(read);
+    }
+    Ok(())
 }
 
 fn text_map(entries: &BTreeMap<String, String>) -> Value {
@@ -119,14 +287,7 @@ impl Writer {
         records: Option<Records>,
     ) -> Result<Self, Error> {
         let mut writer = match &records {
-            // An artifact's planes sit at the page floor: a backend maps one
-            // where it serves the plane as stored.
-            Some(_) => ztensor::Writer::options()
-                .canonical(false)
-                .align(ztensor::format::ALIGN_FLOOR)
-                .blocks(crate::BLOCK_BYTES)
-                .publish(path)
-                .map_err(Error::from)?,
+            Some(_) => serving_file(path)?,
             None => ztensor::Writer::publish(path).map_err(Error::from)?,
         };
         if !metadata.is_empty() {
@@ -140,7 +301,25 @@ impl Writer {
             by_rows: BTreeSet::new(),
             pointers: Pointers::default(),
             serving: records,
+            apart: Vec::new(),
         })
+    }
+
+    /// Writes the objects of the part `name` to the file at `path`, which this
+    /// one links to; where it is `there`, links to it as an earlier import
+    /// wrote it, and none of them is to be written here.
+    pub fn apart(&mut self, name: &str, path: PathBuf, there: bool) -> Result<(), Error> {
+        self.nothing_open("a part")?;
+        let writer = match there {
+            true => None,
+            false => Some(serving_file(&path)?),
+        };
+        self.apart.push(Apart {
+            name: name.to_string(),
+            path,
+            writer,
+        });
+        Ok(())
     }
 
     pub fn group(
@@ -240,7 +419,7 @@ impl Writer {
                     open.name, plane.leaf, decl.encoding
                 )));
             }
-            let writer = self.writer.as_mut().expect("writer present");
+            let writer = written_to(&mut self.writer, &mut self.apart, open.apart);
             pad_to(&mut open.sink, writer, &mut open.cursor, plane.offset)?;
             open.at = At::Inside {
                 plane: next,
@@ -301,8 +480,16 @@ impl Writer {
         let laid: Vec<(String, Plane)> = planes.into_iter().zip(expected).collect();
         let name = decl.name.clone();
         let by_rows = self.by_rows.contains(&name);
-        let sink = self
-            .writer()
+        let apart = (self.apart.iter()).position(|part| of_part(&name, &part.name));
+        if let Some(part) = apart.map(|at| &self.apart[at])
+            && part.writer.is_none()
+        {
+            return Err(Error::Internal(format!(
+                "{name} is in {} already",
+                part.path.display()
+            )));
+        }
+        let sink = written_to(&mut self.writer, &mut self.apart, apart)
             .stream(&decl.name, move |mut o| {
                 o = o.shape(shape);
                 if let Some(term) = described.term {
@@ -322,6 +509,7 @@ impl Writer {
             .map_err(Error::from)?;
         self.open = Some(Open {
             name,
+            apart,
             sink,
             planes: laid,
             cursor: 0,
@@ -336,6 +524,7 @@ impl Writer {
     pub fn write(&mut self, chunk: &[u8]) -> Result<(), Error> {
         let Some(Open {
             name,
+            apart,
             sink,
             planes,
             cursor,
@@ -352,7 +541,7 @@ impl Writer {
                 *written + chunk.len() as u64
             )));
         }
-        let writer = self.writer.as_mut().expect("writer present");
+        let writer = written_to(&mut self.writer, &mut self.apart, *apart);
         sink.write(writer, chunk).map_err(Error::from)?;
         *written += chunk.len() as u64;
         *cursor += chunk.len() as u64;
@@ -378,7 +567,7 @@ impl Writer {
             return Ok(());
         }
         let open = self.open.take().expect("open");
-        let writer = self.writer.as_mut().expect("writer present");
+        let writer = written_to(&mut self.writer, &mut self.apart, open.apart);
         open.sink.close(writer).map_err(Error::from)
     }
 
@@ -427,6 +616,12 @@ impl Writer {
         if serving.is_some() {
             writer.set_attributes(self.pointers.attributes());
         }
+        for part in std::mem::take(&mut self.apart) {
+            if let Some(own) = part.writer {
+                own.finish().map_err(Error::from)?;
+            }
+            link(&mut writer, &part.name, &part.path)?;
+        }
         writer.finish().map_err(Error::from)?;
         Ok(())
     }
@@ -434,6 +629,19 @@ impl Writer {
     fn writer(&mut self) -> &mut ztensor::Writer {
         self.writer.as_mut().expect("writer present")
     }
+}
+
+/// What an object of the part `apart` is written to, or of the artifact itself.
+fn written_to<'w>(
+    root: &'w mut Option<ztensor::Writer>,
+    parts: &'w mut [Apart],
+    apart: Option<usize>,
+) -> &'w mut ztensor::Writer {
+    let own = match apart {
+        Some(at) => &mut parts[at].writer,
+        None => root,
+    };
+    own.as_mut().expect("writer present")
 }
 
 pub(crate) fn pad_to(

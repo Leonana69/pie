@@ -151,9 +151,9 @@ impl Pass {
     /// Reads the next [`TAKEN`] pages; whether there may be more.
     fn take(&self, artifact: &Artifact) -> bool {
         let from = self.next.fetch_add(TAKEN, Ordering::Relaxed);
-        let store = artifact.source().store(ztensor::StoreId(0));
         for &page in self.pages.iter().skip(from).take(TAKEN) {
-            if let Err(why) = store.touch(page * PAGE) {
+            let (store, at) = artifact.stored(page * PAGE);
+            if let Err(why) = store.touch(at) {
                 let mut unread = self.unread.lock().expect("no lane panics holding it");
                 unread.get_or_insert((page * PAGE, why.to_string()));
                 self.next.store(self.pages.len(), Ordering::Relaxed);

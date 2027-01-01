@@ -220,7 +220,15 @@ impl Options {
 
         for (name, shard) in &manifest.shards {
             let shard_path = resolver.resolve(name, shard)?;
-            let store = self.open_store(&shard_path, "zt")?;
+            let store = self
+                .open_store(&shard_path, "zt")
+                .map_err(|why| match why {
+                    Error::Io(why) => Error::Io(std::io::Error::new(
+                        why.kind(),
+                        format!("shard {name:?}, {}: {why}", shard_path.display()),
+                    )),
+                    why => why,
+                })?;
             if store.len() != shard.size {
                 return Err(Error::reject(
                     Rule::ShardIdentity,
