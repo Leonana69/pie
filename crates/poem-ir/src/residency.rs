@@ -234,7 +234,12 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
     // extent) stays on the device; one of two or more axes along another
     // extent, or one read in another role, keeps the whole weight resident.
     let mut out: Vec<Residency> = (0..trace.params.len())
-        .map(|p| seen[lead[p]].unwrap_or(Residency::Resident))
+        .map(|p| match trace.params[p].placement.in_slot() {
+            // (laid while the model is served: no file of the load's holds it
+            // for an engine to read a few rows of)
+            true => Residency::Resident,
+            false => seen[lead[p]].unwrap_or(Residency::Resident),
+        })
         .collect();
     let first = |q: usize| {
         let param = &trace.params[q];

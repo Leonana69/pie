@@ -266,6 +266,74 @@ fn a_slot_laid_from_a_file_answers_the_weights_written_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A token table, or another where a lane turns `net` `on`, its rows read out as logits.
+struct Tabled;
+
+impl ForwardHybrid for Tabled {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        inputs.recorder().declare_switch("net", &["off", "on"]);
+        let (own, other) = (
+            sym(2),
+            Weight::sym("other", [VOCAB as u64, WIDTH as u64], Dtype::Bf16),
+        );
+        let x = poem::switch(&inputs.tokens())
+            .case(poem::fact::switch_is("net", "on"), |ids| {
+                ops::gather::embed(ids, &other, VOCAB as u32)
+            })
+            .otherwise(|ids| ops::gather::embed(ids, &own, VOCAB as u32));
+        let x = ops::linear::matmul(&x, &sym(1));
+        let x = ops::gather::gather_rows(&x, &inputs.readout_rows());
+        poem::output("logits", &x, None);
+    }
+}
+
+/// A token table of a slot is no table an engine streams by its rows, as it does the model's
+/// own: each file laid answers by its rows, none of the one before.
+#[test]
+fn a_token_table_of_a_slot_is_the_one_laid_last() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-slot-table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(format!("{name}.zt"));
+    let trace = poem::trace_hybrid("slot-table", &Tabled, Platform::Metal);
+    let table = |seed| {
+        (
+            "other".to_string(),
+            [VOCAB, WIDTH],
+            vals(VOCAB * WIDTH, seed),
+        )
+    };
+    let on = asks("on");
+    let whole = |seed: u64| {
+        let name = format!("whole-{seed}");
+        let mut planes = own();
+        planes.push(table(seed));
+        write(&at(&name), &planes);
+        write(&at(&format!("net-{seed}")), &[table(seed)]);
+        rows(&mut load(at(&name), &trace), &trace, &on).expect("the lanes fire")
+    };
+    let answers = [700, 800].map(|seed| (format!("net-{seed}"), whole(seed)));
+    assert_ne!(answers[0].1, answers[1].1);
+
+    let trace = slotted(trace, "other", ParamPlacement::Slot);
+    write(&at("apart"), &own());
+    let mut engine = load(at("apart"), &trace);
+    for (name, answer) in answers.iter().chain(&answers) {
+        lay(&mut engine, &dir, &[("net.0", name)]).expect("a file is laid");
+        assert_eq!(&rows(&mut engine, &trace, &on).unwrap(), answer, "{name}");
+    }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file that leaves out the part of a slot stated below it answers the lanes that do not read
 /// that part, bit for bit as the one that holds it; those that do are refused while it is laid. A
 /// file that holds some of the part is none of the slot's.
