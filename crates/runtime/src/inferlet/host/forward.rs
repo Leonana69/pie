@@ -1254,7 +1254,7 @@ impl ProcessCtx {
                 }
                 None => (None, None),
             };
-            let adapter = self.adapter;
+            let adapter = self.adapter.clone();
             let pass = self.ctx().table.get(&this)?;
             if pass.is_bound() {
                 return Ok(Err("forward pass program is already attached".to_string()));
@@ -1425,7 +1425,7 @@ impl ProcessCtx {
                     clips: lane_clips(&lane.inputs),
                     patch: decl.patch,
                     // (a working set's own, where the pass binds sets)
-                    adapter: adapter.filter(|_| pass.bindings.state.is_none()),
+                    adapter: (adapter.clone()).filter(|_| pass.bindings.state.is_none()),
                 })
                 .collect();
             let readouts: Vec<Vec<eta_ir::registry::OutputDecl>> = decls
@@ -1951,15 +1951,32 @@ impl pie::inferlet::forward::Host for ProcessCtx {
     async fn adapter(&mut self, name: Option<String>) -> Anyhow<Result<(), String>> {
         self.adapter = match name {
             Some(name) => {
-                let served = artifact::adapters::served();
-                let Some(id) = served.iter().position(|adapter| adapter.name == name) else {
+                let Some(adapter) = crate::model::adapters::Adapter::named(&name) else {
                     return Ok(Err(format!("no adapter `{name}` is served")));
                 };
-                Some(id as u32)
+                Some(adapter)
             }
             None => None,
         };
         Ok(Ok(()))
+    }
+
+    async fn adapters(
+        &mut self,
+        picks: Vec<pie::inferlet::forward::AdapterPick>,
+    ) -> Anyhow<Result<(), String>> {
+        let asked: Vec<(String, f32)> = (picks.into_iter())
+            .map(|pick| (pick.name, pick.strength))
+            .collect();
+        Ok(
+            match crate::model::adapters::Adapter::picked(&asked).await {
+                Ok(adapter) => {
+                    self.adapter = adapter;
+                    Ok(())
+                }
+                Err(why) => Err(why),
+            },
+        )
     }
 }
 

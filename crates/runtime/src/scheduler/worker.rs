@@ -424,6 +424,9 @@ pub(crate) enum HostKvOp {
     /// A beam group's beam's page list (`Programs::beam_list`), little-endian
     /// u32s: behind every fire queued before it.
     BeamList(::engine::InstanceId, u32),
+    /// Lands an adapter's planes, or lets go of one (`Programs::adapter`):
+    /// behind every fire queued before it.
+    Adapter(::engine::AdapterRegistration),
     /// Overwrites the model's weights in place from a checkpoint
     /// (`WeightCache::reload`), answering what it wrote as JSON.
     ReloadWeights(std::path::PathBuf),

@@ -302,33 +302,13 @@ fn adapters_of(served: &Deployment, platform: Platform) -> Result<::engine::Adap
         return Ok(::engine::Adapters::default());
     }
     let recorded = served.recorded(platform).map_err(|why| anyhow!("{why}"))?;
-    let plane = |fitted: &crate::adapters::Fitted, bank: &poem_ir::BankDecl| {
-        let shape: Vec<usize> = bank.shape.iter().map(|&n| n as usize).collect();
-        // (Metal reads each adapter at its own rank)
-        let extents = (fitted.extents(&bank.name)).filter(|_| platform == Platform::Metal);
-        let shape = extents.map_or(shape, Vec::from);
-        let values = fitted.plane(&bank.name, &shape)?;
-        let bytes = match bank.dtype {
-            poem_ir::Dtype::F32 => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            poem_ir::Dtype::F16 => (values.iter())
-                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
-                .collect(),
-            _ => (values.iter())
-                .flat_map(|x| half::bf16::from_f32(*x).to_le_bytes())
-                .collect(),
-        };
-        Some(::engine::AdapterPlane {
-            bank: bank.name.clone(),
-            bytes,
-            extents: extents.map(|held| held.map(|n| n as u32)),
-        })
-    };
+    crate::model::adapters::kept(platform, &recorded.banks);
     let banks = || recorded.banks.iter();
     let served = (adapters.iter().enumerate())
         .map(|(id, adapter)| ::engine::AdapterRegistration {
             id: id as u32,
             planes: banks()
-                .filter_map(|bank| plane(&adapter.fitted, bank))
+                .filter_map(|bank| crate::model::adapters::plane(&adapter.fitted, bank, platform))
                 .collect(),
         })
         .collect();

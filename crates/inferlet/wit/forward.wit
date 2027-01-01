@@ -218,6 +218,18 @@ interface forward {
     /// its own adapter alone. Refused where no adapter of the name is served.
     adapter: func(name: option<string>) -> result<_, error>;
 
+    /// An adapter of the folder the configuration names (`[[adapters]]
+    /// folder`): its file's name there, without the extension, and how
+    /// strongly what it corrects is added (1: as it was trained).
+    record adapter-pick { name: string, strength: f32 }
+
+    /// As `adapter`, with `picks` of the folder together as the one adapter;
+    /// with none, by the model alone. They are read now, where nothing else
+    /// computes with the same ones: call it once, before the sets and passes
+    /// that are to compute with them. Refused where the server names no folder,
+    /// and where one is not in it or does not fit the model.
+    adapters: func(picks: list<adapter-pick>) -> result<_, error>;
+
     /// Submit ONE FRAME on `on`: exactly `model.frame-size()` ordered slots.
     /// Slot i executes in wave i of the frame; the composer never moves a
     /// slot to another wave. `none` is a no-op for that wave. The slot list

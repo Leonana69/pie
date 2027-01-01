@@ -630,7 +630,7 @@ pub(super) fn stamp_lane_facts<C: FireContext>(
     for (lane, rep) in req.lanes.iter_mut().zip(sets) {
         let set: Resource<KvWorkingSet> = Resource::new_borrow(rep);
         let set = ctx.resources().get(&set)?;
-        lane.adapter = set.adapter;
+        lane.adapter = set.adapter.as_ref().map(|adapter| adapter.id());
         // Rows no reading takes from the kv list take pages of it all the
         // same where the device names their slots through the set's table,
         // and in a set that shares: its pages' keys name its checkpoints.

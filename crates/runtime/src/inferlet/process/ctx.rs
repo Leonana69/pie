@@ -64,8 +64,8 @@ pub struct ProcessCtx {
     /// arrival before it runs.
     keying: Option<Keying>,
     /// The adapter the sets it makes, and its passes binding none, compute
-    /// with (`forward.adapter`).
-    pub(crate) adapter: Option<u32>,
+    /// with (`forward.adapter`, `forward.adapters`).
+    pub(crate) adapter: Option<crate::model::adapters::Adapter>,
     /// The hash of the program it runs, set as [`Self::keying`] is.
     program: Option<String>,
     /// This context's count among those a shutdown waits to see torn down

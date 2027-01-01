@@ -113,7 +113,7 @@ pub struct LaneFacts {
     pub patch: Option<[u32; 3]>,
     /// The adapter it is computed with, where it binds no working set, whose
     /// own is taken.
-    pub adapter: Option<u32>,
+    pub adapter: Option<crate::model::adapters::Adapter>,
 }
 
 impl LaneFacts {
@@ -133,7 +133,7 @@ impl LaneFacts {
         for (at, (lane, facts)) in req.lanes.iter_mut().zip(lanes).enumerate() {
             lane.group = facts.group;
             lane.inputs = facts.inputs.clone();
-            lane.adapter = facts.adapter;
+            lane.adapter = facts.adapter.as_ref().map(|adapter| adapter.id());
             if facts.pageless && !lane.kv_less {
                 lane.pageless = true;
                 lane.pages.clear();

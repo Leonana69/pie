@@ -355,6 +355,17 @@ impl SchedulerHandle {
         let _ = self.send(SchedulerItem::HostKv { op, response });
     }
 
+    /// The adapter `id` is computed with by no fire to come; nobody waits for
+    /// the answer.
+    pub(crate) fn forget_adapter(&self, id: u32) {
+        let (response, _receiver) = tokio::sync::oneshot::channel();
+        let op = HostKvOp::Adapter(::engine::AdapterRegistration {
+            id,
+            planes: Vec::new(),
+        });
+        let _ = self.send(SchedulerItem::HostKv { op, response });
+    }
+
     pub fn close_instance(&self, id: ::engine::InstanceId, pacing_wait_id: u64) -> Result<()> {
         self.send(SchedulerItem::CloseInstance { id, pacing_wait_id })
     }

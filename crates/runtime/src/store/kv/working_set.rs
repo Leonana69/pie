@@ -250,8 +250,8 @@ pub struct KvWorkingSet {
     pub engine: EngineId,
     pub id: WorkingSetId,
     pub page_size: u32,
-    /// The adapter its passes compute with ([`artifact::adapters::served`]).
-    pub adapter: Option<u32>,
+    /// The adapter its passes compute with.
+    pub adapter: Option<crate::model::adapters::Adapter>,
     lifecycle: Arc<KvLifecycle>,
 }
 
@@ -262,7 +262,7 @@ impl KvWorkingSet {
 
     /// This set, its passes computed with `adapter`.
     #[must_use]
-    pub fn adapted(self, adapter: Option<u32>) -> Self {
+    pub fn adapted(self, adapter: Option<crate::model::adapters::Adapter>) -> Self {
         KvWorkingSet { adapter, ..self }
     }
 
@@ -297,7 +297,7 @@ impl KvWorkingSet {
     pub fn forked(&self, id: WorkingSetId) -> Self {
         let scope = self.lifecycle.pipeline_scope.lock().unwrap().clone();
         KvWorkingSet {
-            adapter: self.adapter,
+            adapter: self.adapter.clone(),
             ..Self::new_with_scope(self.model, self.engine, id, self.page_size, scope)
         }
     }

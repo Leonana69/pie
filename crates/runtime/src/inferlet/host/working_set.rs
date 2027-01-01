@@ -305,7 +305,7 @@ fn new_kv(ctx: &mut ProcessCtx) -> Result<u32> {
     let stores = store_registry::get(0, engine);
     let id =
         store_registry::with_kv_lock(&stores.kv, "host-working-set", |kv| kv.create_working_set());
-    let ws = KvWorkingSet::new(0, engine, id, stores.kv_page_size).adapted(ctx.adapter);
+    let ws = KvWorkingSet::new(0, engine, id, stores.kv_page_size).adapted(ctx.adapter.clone());
     ctx.register_kv_working_set(&ws);
     Ok(ctx.ctx().table.push(ws)?.rep())
 }
@@ -511,14 +511,7 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
         use pie::inferlet::working_set::ShareScope as Wit;
         let kv_rep = self.ctx().table.get(&this)?.kv;
         let kv = kv_of(self, kv_rep)?;
-        let adapter = (kv.adapter).and_then(|id| {
-            Some(
-                artifact::adapters::served()
-                    .get(id as usize)?
-                    .fitted
-                    .identity,
-            )
-        });
+        let adapter = (kv.adapter.as_ref()).map(|adapter| adapter.identity());
         let ask = match self.keying() {
             Some(crate::inferlet::process::Keying::Asker(asker)) => ShareAs::Scope(
                 match scope {

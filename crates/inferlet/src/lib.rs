@@ -155,6 +155,23 @@ pub mod model {
         crate::pie::inferlet::forward::adapter(name)
     }
 
+    /// As [`adapter`], with `picks` of the folder the server names, `(name,
+    /// strength)` each, together: refused where one is not there or does not
+    /// fit the model.
+    pub fn pick_adapters<'a>(
+        picks: impl IntoIterator<Item = (&'a str, f32)>,
+    ) -> Result<(), String> {
+        let picks: Vec<_> = (picks.into_iter())
+            .map(
+                |(name, strength)| crate::pie::inferlet::forward::AdapterPick {
+                    name: name.to_string(),
+                    strength,
+                },
+            )
+            .collect();
+        crate::pie::inferlet::forward::adapters(&picks)
+    }
+
     /// The switch `name` the model declares.
     #[must_use]
     pub fn switch(name: &str) -> Option<SwitchDecl> {

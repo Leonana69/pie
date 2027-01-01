@@ -24,6 +24,7 @@ use super::held::{Held, Parts};
 use crate::inferlet::ProcessId;
 use crate::inferlet::host::working_set::Cursor;
 use crate::model::RsCaps;
+use crate::model::adapters::Adapter;
 use crate::planner::{self, Demand};
 use crate::scheduler;
 use crate::store::kv::hash::Hash256;
@@ -650,7 +651,7 @@ async fn finish(
         folded: set.folded,
         prompt_pages: set.prompt_pages,
         logged: set.logged.clone(),
-        adapter: kv.adapter.and_then(identity).map(|adapter| hex(&adapter)),
+        adapter: (kv.adapter.as_ref()).map(|adapter| hex(&adapter.identity())),
         pages: set
             .pages
             .iter()
@@ -740,21 +741,14 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
     Ok(held)
 }
 
-/// What the served adapter `id` is.
-fn identity(id: u32) -> Option<[u8; 32]> {
-    let served = artifact::adapters::served();
-    Some(served.get(id as usize)?.fitted.identity)
-}
-
 /// The served adapter the snapshot `name` was computed with, if with one: none
 /// other goes on from its rows.
-fn served_adapter(name: &str, manifest: &Manifest) -> Result<Option<u32>, HandleError> {
+fn served_adapter(name: &str, manifest: &Manifest) -> Result<Option<Adapter>, HandleError> {
     let Some(adapter) = &manifest.adapter else {
         return Ok(None);
     };
-    let served = artifact::adapters::served();
-    let id = (served.iter()).position(|at| hex(&at.fitted.identity) == *adapter);
-    id.map(|id| Some(id as u32)).ok_or_else(|| {
+    let held = unhash(adapter).and_then(|identity| Adapter::of(&identity));
+    held.map(Some).ok_or_else(|| {
         HandleError::invalid(format!(
             "snapshot `{name}` was computed with an adapter that is not served"
         ))
@@ -803,7 +797,7 @@ async fn load_on_shards(
     dir: &Path,
     stores: &store_registry::Stores,
     manifest: Manifest,
-    adapter: Option<u32>,
+    adapter: Option<Adapter>,
 ) -> Result<Held, HandleError> {
     let engine = 0;
     let shares = manifest
@@ -927,7 +921,7 @@ async fn load_on_shards(
             backings,
             tenant,
             holder,
-            adapter.and_then(identity),
+            adapter.as_ref().map(Adapter::identity),
         )
     })
     .map_err(|error| failed("taking the pages in", error))?;

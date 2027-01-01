@@ -2036,6 +2036,10 @@ impl Lane {
                         .beam_list(instance, beam)
                         .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())
                         .map_err(Into::into),
+                    HostKvOp::Adapter(registration) => engine
+                        .register_adapter(&registration)
+                        .map(|()| Vec::new())
+                        .map_err(Into::into),
                     HostKvOp::ReloadWeights(_) => Err(anyhow::Error::from(
                         ::engine::Error::unsupported(engine.kind(), "reload_weights"),
                     )),
