@@ -1485,6 +1485,36 @@ fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
     );
 }
 
+/// A program of a VAE beside its own takes one by its `vae` switch, its own where a lane
+/// names none: another of its own's very weights, in a slot its meta states. One of none
+/// declares no such switch.
+#[test]
+fn a_program_of_another_vae_takes_it_by_a_switch() {
+    for family in ["sdxl(size=base_1p0", "sd15(size=base"] {
+        let traced = |entry: &str| {
+            (opened(entry).trace(entry, Platform::Metal, &Knobs::default()))
+                .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+        };
+        let (alone, beside) = (format!("{family})"), format!("{family}, vaes=1)"));
+        assert!(traced(&alone).facts.check("vae", "own").is_err());
+        let traced = traced(&beside);
+        for vae in ["own", "vaes.0"] {
+            (traced.facts.check("vae", vae)).unwrap_or_else(|e| panic!("{beside}: {e}"));
+        }
+        let program = opened(&beside);
+        assert_eq!(program.slots(), ["vaes.0"]);
+        let meta: serde_json::Value = serde_json::from_str(&program.meta()).unwrap();
+        assert_eq!(meta["vaes"]["slots"], serde_json::json!(["vaes.0"]));
+        let under = |prefix: &str| -> BTreeSet<(String, Vec<u64>)> {
+            (traced.params.iter())
+                .filter_map(|w| Some((w.name.strip_prefix(prefix)?.to_string(), w.shape.clone())))
+                .collect()
+        };
+        assert!(!under("vae.").is_empty());
+        assert_eq!(under("vae."), under("vaes.0."));
+    }
+}
+
 /// A program of ControlNets states the slot of each and what it reads a picture into,
 /// and turns each on by a switch that is off where a lane names none; a program
 /// of none holds none of it.

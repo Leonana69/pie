@@ -9,7 +9,7 @@ load("./lib/clip_text.poem", "read_clip")
 load("./lib/control.poem", "controls")
 load("./lib/staged.poem", "via")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
-load("./lib/vae.poem", "read_vae")
+load("./lib/vae.poem", "read_vae", "vaes")
 
 # Where Stability's single file keeps each part.
 SINGLE_FILE = struct(
@@ -116,7 +116,7 @@ def precisions(target, _c):
     }
 
 # What is laid in its slots (`models/sd15.poem`).
-slots = {"control": controls}
+slots = {"control": controls, "vaes": vaes}
 
 # The file that answers for it.
 serves = "latent.wasm"

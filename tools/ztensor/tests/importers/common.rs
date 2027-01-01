@@ -311,7 +311,10 @@ pub fn reads_slot(
     let contract = (program.import_slot(&source, kind, &Knobs::default()))
         .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"))
         .expect("the importer reads a slot");
-    let landed: BTreeSet<&str> = contract.tensors.iter().map(|t| t.name.as_str()).collect();
+    let landed: BTreeSet<&str> = (contract.tensors.iter())
+        .filter(|held| held.visibility == checkpoint::contract::Visibility::Public)
+        .map(|held| held.name.as_str())
+        .collect();
     let slots = slotted(arch, args);
     let of_slot = slots
         .iter()

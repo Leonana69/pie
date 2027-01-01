@@ -1209,6 +1209,39 @@ fn a_union_control_holds_the_part_of_a_slot_others_leave_out() {
     }
 }
 
+/// A VAE by itself, which a slot holds beside the model's own: as diffusers and as
+/// Stability's code name its weights, under nothing or where a model's file keeps its own.
+#[test]
+fn a_vae_by_itself_is_what_a_slot_holds() {
+    for entry in ["sdxl.poem", "sd15.poem"] {
+        for (makers, kept_at) in [(false, ""), (true, ""), (true, "first_stage_model.")] {
+            let held = vae_spelled(makers, kept_at).written();
+            reads_slot(entry, &["vaes=1"], &held, "vaes", "vaes.0", true);
+        }
+    }
+}
+
+/// SDXL's VAE has SD 1.5's very shapes, and decodes latents of another scale.
+#[test]
+#[should_panic(expected = "scaling_factor")]
+fn a_vae_that_states_another_scale_is_refused() {
+    let held = vae_spelled(false, "").written();
+    let held = held.with_file("config.json", r#"{"scaling_factor": 0.18215}"#);
+    reads_slot("sdxl.poem", &["vaes=1"], &held, "vaes", "vaes.0", true);
+}
+
+/// SDXL's VAE by itself, its weights under `kept_at`, by its makers' names
+/// (`makers`) or by diffusers'.
+fn vae_spelled(makers: bool, kept_at: &str) -> Tensors {
+    let own = if makers { "first_stage_model." } else { "vae." };
+    let whole = sdxl_spelled(&params_of("sdxl.poem", &[]), makers);
+    let of_vae = (whole.0.into_iter()).filter_map(|(name, shape, dtype)| {
+        let name = name.strip_prefix(own)?;
+        Some((format!("{kept_at}{name}"), shape, dtype))
+    });
+    Tensors(of_vae.collect())
+}
+
 /// A ControlNet of the program `entry`: by its makers' names (`makers`) under
 /// `kept_at`, or by diffusers'.
 fn control_spelled(entry: &str, makers: bool, kept_at: &str) -> Tensors {

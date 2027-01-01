@@ -259,3 +259,20 @@ def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, q
         output("pixels", (mf * scale).cast(mean.dtype), grid = egrid)
 
     return module(s, forward)
+
+def vae_slots(count):
+    """Where a program of `count` VAEs beside its own keeps each (`s.vaes`)."""
+    return ["vaes.{}".format(n) for n in range(count)]
+
+def chosen_vae(own, beside, decode_arm, encode_arm):
+    """Decodes and encodes each lane by the VAE its `vae` switch names: the
+    model's `own`, or the slot (`vae_slots`) of one of those `beside` it. Of none
+    there is no such switch."""
+    if not beside:
+        own(decode_arm, encode_arm)
+        return
+    slots = vae_slots(len(beside))
+    switch("vae", ["own"] + slots)
+    for name, by in [("own", own)] + list(zip(slots, beside)):
+        chosen = fact.switch("vae", name)
+        by(decode_arm.on(chosen), encode_arm.on(chosen))

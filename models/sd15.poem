@@ -14,6 +14,9 @@
 # laid while it is served from a file of its own (`ztensor import` of one): its
 # reading `control` makes a hint of a picture, and a `denoise` lane under one
 # reads it.
+#
+# Of `vaes` (`-a vaes=1`) it holds that many VAEs beside its own, laid the same
+# way: a `vae.decode` or `vae.encode` lane names one by its switch `vae`.
 
 load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch")
 load("./lib/preview.poem", "PREVIEWS")
@@ -22,7 +25,7 @@ load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
-load("./lib/vae.poem", "vae")
+load("./lib/vae.poem", "chosen_vae", "vae", "vae_slots")
 
 def sd15(c, kv = None):
     """The Stable Diffusion 1.5 model of dimensions `c`."""
@@ -56,11 +59,13 @@ def sd15(c, kv = None):
     sampling = dict({"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}, **epsilon_solvers(betas))
     at_default = default_size(struct(sampling = sampling), 8)
     head_dims = [ch // heads for ch, heads in zip(c.channels, c.unet_heads)]
+    autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default)
     s = struct(
         unet = unet(c, head_dims, c.mid_transformer_depth, betas, context = c.te_max_pos, latents_default = at_default),
         control = [control_net(c, head_dims, c.mid_transformer_depth, n) for n in range(c.control)],
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default),
+        vae = autoencoder(),
+        vaes = [autoencoder() for _ in range(c.vaes)],
         tokenizer = CLIP_L_TOKENIZER,
     )
 
@@ -79,13 +84,15 @@ def sd15(c, kv = None):
         s.unet(reading("denoise"), s.control)
         if c.control:
             control_hints(s.control, reading("control"))
-        s.vae(reading("vae.decode"), reading("vae.encode"))
+        chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     beside = {"control": control_meta(c, c.control)} if c.control else {}
+    if c.vaes:
+        beside["vaes"] = {"slots": vae_slots(c.vaes)}
     return program(
         s,
         forward,
-        slots = control_slots(c.control),
+        slots = control_slots(c.control) + vae_slots(c.vaes),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -158,6 +165,8 @@ SIZES = {
         vae_scale = 0.18215,
         # The most ControlNets a picture is drawn under (`-a control=1`).
         control = 0,
+        # The VAEs held beside its own, of which a picture names one (`-a vaes=1`).
+        vaes = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

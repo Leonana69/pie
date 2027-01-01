@@ -16,6 +16,9 @@
 # laid while it is served from a file of its own (`ztensor import` of one): its
 # reading `control` makes a hint of a picture, and a `denoise` lane under one
 # reads it.
+#
+# Of `vaes` (`-a vaes=1`) it holds that many VAEs beside its own, laid the same
+# way: a `vae.decode` or `vae.encode` lane names one by its switch `vae`.
 
 load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "control_unions")
 load("./lib/preview.poem", "PREVIEWS")
@@ -24,7 +27,7 @@ load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
-load("./lib/vae.poem", "vae")
+load("./lib/vae.poem", "chosen_vae", "vae", "vae_slots")
 
 def sdxl(c, kv = dtype.bf16):
     """The Stable Diffusion XL model of dimensions `c`."""
@@ -57,6 +60,7 @@ def sdxl(c, kv = dtype.bf16):
     at_default = default_size(struct(sampling = sampling), 8)
     head_dims = [c.head_dim] * len(c.channels)
     mid_depth = c.transformer_depths[-1]
+    autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default)
     s = struct(
         unet = unet(c, head_dims, mid_depth, betas, add_embed_in = c.add_embed_in, context = c.te1_max_pos, latents_default = at_default),
         control = [control_net(c, head_dims, mid_depth, n, add_embed_in = c.add_embed_in, union = True) for n in range(c.control)],
@@ -88,7 +92,8 @@ def sdxl(c, kv = dtype.bf16):
             readout = "split",
             skips = clip_skips("split"),
         ),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default),
+        vae = autoencoder(),
+        vaes = [autoencoder() for _ in range(c.vaes)],
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = CLIP_G_TOKENIZER,
     )
@@ -107,13 +112,15 @@ def sdxl(c, kv = dtype.bf16):
         if c.control:
             control_hints(s.control, reading("control"))
             control_unions(s.control, reading("control_union"))
-        s.vae(reading("vae.decode"), reading("vae.encode"))
+        chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     beside = {"control": control_meta(c, c.control, union = True)} if c.control else {}
+    if c.vaes:
+        beside["vaes"] = {"slots": vae_slots(c.vaes)}
     return program(
         s,
         forward,
-        slots = control_slots(c.control, union = True),
+        slots = control_slots(c.control, union = True) + vae_slots(c.vaes),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -202,6 +209,8 @@ SIZES = {
         vae_scale = 0.13025,
         # The most ControlNets a picture is drawn under (`-a control=1`).
         control = 0,
+        # The VAEs held beside its own, of which a picture names one (`-a vaes=1`).
+        vaes = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

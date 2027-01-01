@@ -4,6 +4,7 @@
 # writes.
 
 load("./codec.poem", "read_conv", "read_conv_head")
+load("./staged.poem", "via")
 load("./unet2d.poem", "biased", "pointwise")
 
 def _resnet(reads, r, stem):
@@ -69,3 +70,21 @@ def read_vae(reads, v, p, latent_ch):
     _mid(reads, v.enc_mid, at("encoder.mid_block" if diffusers else "encoder.mid"))
     biased(reads, v.enc_norm, at("encoder.conv_norm_out" if diffusers else "encoder.norm_out"))
     read_conv(reads, v.enc_out, at("encoder.conv_out"))
+
+def vaes(_b, _s, c):
+    """What the slots of the kind `vaes` are read from (`slots = {"vaes": vaes}`):
+    a VAE by itself, under nothing or where a model's file keeps its own. The
+    families' are of the very same shapes, so one whose config states latents of
+    another scale than `c`'s is refused."""
+    def kept_at():
+        for p in ["", "vae.", "first_stage_model."]:
+            if has(p + "decoder.conv_in.weight"):
+                return p
+        return None
+
+    return [checkpoint(
+        "hf",
+        states = {"scaling_factor": c.vae_scale},
+        recognizes = lambda chk: kept_at() != None and shape(kept_at() + "decoder.conv_in.weight")[1] == c.latent_ch,
+        extra = via(lambda reads, m: read_vae(reads, m.vaes[0], kept_at(), c.latent_ch)),
+    )]
