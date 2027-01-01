@@ -9,7 +9,7 @@ use checkpoint::executor::sink::TensorSink;
 use checkpoint::file::pieces::Pieces;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::file::serve::Pointers;
-use checkpoint::file::write::Writer;
+use checkpoint::file::write::{Writer, part_path};
 use checkpoint::file::{Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
 use checkpoint::types::{
@@ -21,6 +21,7 @@ use runtime::engine::load::Platform;
 
 use crate::beside::{Beside, Fetch, gather};
 use crate::runs::Run;
+use crate::split::{PartArg, Staged};
 
 pub const AUX_PREFIX: &str = "aux.";
 
@@ -31,6 +32,10 @@ pub struct ImportOptions {
     /// Where the rest of a model is looked for whose denoiser alone `source`
     /// is, before beside it (`--parts`).
     pub parts: Vec<String>,
+    /// The parts kept in files of their own beside the artifact (`--apart`).
+    pub apart: Vec<PartArg>,
+    /// Files of the source that state their weights and hold none (`--stand-in`).
+    pub stand_ins: Vec<PathBuf>,
     /// The program imported to a target (`--arch`); none named, the entry
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
@@ -452,6 +457,12 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
         .all(|file| file.format == CheckpointFormat::Zt)
         && !args.force
     {
+        if !args.apart.is_empty() {
+            bail!(
+                "{} is an artifact already: `ztensor split` puts a part of it in a file of its own",
+                crate::ui::short_path(&source.path)
+            );
+        }
         if args.delete_source {
             eprintln!("  (--delete-source has nothing to do: the source is the artifact)");
         }
@@ -673,8 +684,17 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
             poem_compiler::catalog::across_layers(&landing.float8)
         );
     }
-    let mut split = split_contract(&contract, &landing, &metadata)?;
     let read = read_of(&contract, &consulted);
+    // A part that is there already is read of nothing: neither converted nor
+    // written again.
+    let rest = crate::split::without(&contract, &args.apart)?;
+    refuse_a_stand_in(&metadata, &read_of(&rest, &consulted), &args.stand_ins)?;
+    let landing = match args.apart.iter().any(|part| part.path.is_some()) {
+        true => checkpoint::plan::compile(&metadata, &rest, decode_target())
+            .map_err(|err| anyhow!("{deployment}: the rest of the model does not land: {err}"))?,
+        false => landing,
+    };
+    let mut split = split_contract(&rest, &landing, &metadata)?;
     let stated =
         crate::left_out::stated(&serves.program().program, &metadata, &read, source.home());
     for line in &stated.lines {
@@ -951,8 +971,14 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
         driver: driver.map(|driver| driver.pointer()),
         slot: None,
     };
+    let staged = Staged::of(&staging_out, &args.apart)?;
     let mut writer = Writer::create_serving(&staging_out, &pointers, records.clone())
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
+    for PartArg { name, path } in &args.apart {
+        writer
+            .apart(name, part_path(&staging_out, name), path.is_some())
+            .map_err(|err| anyhow!("cannot write the artifact's part {name}: {err}"))?;
+    }
     for group in &groups {
         writer
             .group_as(
@@ -993,13 +1019,7 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
     })();
     drop(spool);
     drop(overlay);
-    let written_bytes = match write_res {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = std::fs::remove_file(&staging_out);
-            return Err(err);
-        }
-    };
+    let written_bytes = write_res?;
     let refused = match round_trips(deployment, arch, &staging_out, platform) {
         Ok(refused) => refused,
         Err(why) => {
@@ -1015,8 +1035,7 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
             );
         }
     };
-    std::fs::rename(&staging_out, &final_out)
-        .with_context(|| format!("cannot move artifact into {}", final_out.display()))?;
+    staged.publish(&final_out, &args.apart)?;
     let out_file = final_out;
 
     // Each platform it does not load on is said after the rest, the last
@@ -1083,6 +1102,28 @@ fn read_of<'a>(contract: &'a ModelContract, consulted: &'a BTreeSet<String>) -> 
         .chain(contract.factors.values().map(String::as_str))
         .chain(consulted.iter().map(String::as_str))
         .collect()
+}
+
+/// Refuses an import that `read`s a weight of one of `stand_ins`, which hold
+/// nothing in its place.
+fn refuse_a_stand_in(
+    metadata: &Metadata,
+    read: &BTreeSet<&str>,
+    stand_ins: &[PathBuf],
+) -> Result<()> {
+    let hollow = |path: &str| stand_ins.iter().any(|file| file == Path::new(path));
+    let files: Vec<_> = (metadata.files.iter())
+        .filter(|file| hollow(&file.path))
+        .map(|file| file.id)
+        .collect();
+    let of_one = |raw: &&RawTensor| files.contains(&raw.file_id) && read.contains(&*raw.name);
+    if let Some(raw) = metadata.tensors.iter().find(of_one) {
+        bail!(
+            "the model reads `{}`, which none of its files holds: a stand-in is in its place",
+            raw.name
+        );
+    }
+    Ok(())
 }
 
 /// Each dtype the weights land at: how many weights, and the bytes of the
@@ -3939,6 +3980,164 @@ def model():
             import("joined", joined, &[("embed.0", 33), ("embed.1", 28)]),
             whole
         );
+    }
+
+    /// The text encoder of one model, written to a file of its own, serves a
+    /// second whose source has nothing in its own: that file is linked to as it
+    /// is, and one of another model is refused.
+    #[test]
+    fn a_part_is_written_once_and_linked_to_by_the_next() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        tiny_lm(home.path());
+        let entry = home.path().join("tiny_drawn.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.te.proj(s.embed(inputs.tokens()))))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+    read_weight(b, s.te.proj, "te.proj.weight")
+
+def model():
+    return program(
+    struct(embed = embed(64, 16), head = linear(16, 64), te = struct(proj = linear(16, 16))),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        // The model of `fill`s: what each of its bytes is.
+        let release = |name: &str, embed: u8, te: u8| {
+            let header = serde_json::json!({
+                "embed.weight": {"dtype": "BF16", "shape": [64, 16], "data_offsets": [0, 2048]},
+                "head.weight": {"dtype": "BF16", "shape": [64, 16], "data_offsets": [2048, 4096]},
+                "te.proj.weight": {"dtype": "BF16", "shape": [16, 16], "data_offsets": [4096, 4608]},
+            })
+            .to_string();
+            let snapshot = home.path().join(name);
+            std::fs::create_dir_all(&snapshot).expect("snapshot");
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(header.as_bytes());
+            file.extend(std::iter::repeat_n(embed, 4096));
+            file.extend(std::iter::repeat_n(te, 512));
+            std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+            snapshot
+        };
+        let import = |snapshot: &Path, out: &Path, apart: &str| {
+            let options = ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    importer: None,
+                }),
+                out: Some(out.to_path_buf()),
+                apart: vec![apart.parse().expect("a part")],
+                ..ImportOptions::default()
+            };
+            run(options, &mut NoopObserver)
+        };
+        let filled = |artifact: &Path, name: &str| {
+            let source = ztensor::Source::open(artifact).expect("the artifact opens");
+            let tensor = source.tensor(name).expect("it holds the weight");
+            let bytes = tensor.bytes().expect("its bytes").into_owned();
+            assert!(bytes.iter().all(|&byte| byte == bytes[0]), "{name}");
+            bytes[0]
+        };
+
+        let (one, two) = (home.path().join("one.zt"), home.path().join("two.zt"));
+        import(&release("one", 1, 7), &one, "te").unwrap_or_else(|why| panic!("{why:#}"));
+        let te = home.path().join("one-te.zt");
+        assert_eq!(filled(&te, "te.proj"), 7);
+        assert_eq!((filled(&one, "embed"), filled(&one, "te.proj")), (1, 7));
+        let own = ztensor::read::manifest_of(&one).unwrap().unwrap();
+        assert_eq!(own.objects["te.proj"].blob.shard.as_deref(), Some("te"));
+
+        let reused = format!("te={}", te.display());
+        import(&release("two", 2, 0), &two, &reused).unwrap_or_else(|why| panic!("{why:#}"));
+        assert_eq!((filled(&two, "embed"), filled(&two, "te.proj")), (2, 7));
+        let linked = home.path().join("two-te.zt");
+        assert_eq!(std::fs::read(&linked).unwrap(), std::fs::read(&te).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+            assert_eq!(inode(&linked), inode(&te), "it was copied");
+        }
+
+        // Taken out of a model that was imported whole, it is the same file.
+        let (whole, split) = (home.path().join("whole.zt"), home.path().join("split.zt"));
+        let options = ImportOptions {
+            source: home.path().join("one").to_string_lossy().into_owned(),
+            spec: Some(SpecTarget {
+                arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                importer: None,
+            }),
+            out: Some(whole.clone()),
+            ..ImportOptions::default()
+        };
+        run(options, &mut NoopObserver).unwrap_or_else(|why| panic!("{why:#}"));
+        let parts = ["te".parse().expect("a part")];
+        crate::split::run(&whole, &parts, &split, &mut NoopObserver)
+            .unwrap_or_else(|why| panic!("{why:#}"));
+        let apart = std::fs::read(home.path().join("split-te.zt")).unwrap();
+        assert!(apart == std::fs::read(&te).unwrap());
+        assert!(std::fs::read(&split).unwrap() == std::fs::read(&one).unwrap());
+        // One that was written wrong is told from it.
+        let check = || checkpoint::file::write::check_copy(&whole, &split, |_| ());
+        check().unwrap_or_else(|why| panic!("{why}"));
+        let mut bytes = apart;
+        let at = bytes
+            .iter()
+            .position(|&byte| byte == 7)
+            .expect("the weight");
+        bytes[at] = 6;
+        std::fs::write(home.path().join("split-te.zt"), bytes).unwrap();
+        check().unwrap_err();
+
+        // What fails leaves no file behind.
+        let files = || std::fs::read_dir(home.path()).unwrap().count();
+        let held = files();
+        let three = home.path().join("three.zt");
+        let refused = |apart: &str| {
+            let why = import(&home.path().join("two"), &three, apart).unwrap_err();
+            format!("{why:#}")
+        };
+        let why = refused(&format!("te={}", two.display()));
+        assert!(why.contains("no weight of that part"), "{why}");
+        let why = refused("vae");
+        assert!(why.contains("no weight named `vae"), "{why}");
+        let gone = home.path().join("gone.zt");
+        refused(&format!("te={}", gone.display()));
+        assert_eq!(files(), held);
+
+        // Nor is anything read of a file that only stands in for one.
+        let hollow = home.path().join("two").join("model.safetensors");
+        let import = |apart: Vec<PartArg>| {
+            let options = ImportOptions {
+                source: home.path().join("two").to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    importer: None,
+                }),
+                out: Some(three.clone()),
+                apart,
+                stand_ins: vec![hollow.clone()],
+                ..ImportOptions::default()
+            };
+            run(options, &mut NoopObserver)
+        };
+        let why = format!("{:#}", import(Vec::new()).unwrap_err());
+        assert!(why.contains("stand-in"), "{why}");
+        assert_eq!(files(), held);
     }
 
     /// A GGUF of `tiny_lm`'s two matrices, holding no tokenizer of its own.

@@ -13,6 +13,7 @@ mod look;
 mod misnamed;
 mod runs;
 mod slot;
+mod split;
 mod upscaler;
 mod vae;
 
@@ -57,7 +58,10 @@ struct Cli {
 enum Command {
     /// Convert a local Safetensors/GGUF checkpoint into a `.zt` serving artifact of a model entry.
     #[command(visible_alias = "pack")]
-    Import(ImportArgs),
+    Import(Box<ImportArgs>),
+
+    /// Write a `.zt` serving artifact again with a part of it (its text encoder, its VAE) in a file of its own, which other models of its family can be served with too.
+    Split(SplitArgs),
 
     /// Inspect a `.zt` serving artifact: its layout, entry, driver, tensors, and what its model publishes.
     #[command(visible_alias = "inspect")]
@@ -112,6 +116,20 @@ pub struct ImportArgs {
     /// ComfyUI keeps it, so it is named where it is elsewhere. Repeatable.
     #[arg(long, value_name = "PATH")]
     pub parts: Vec<String>,
+
+    /// A part of the model kept in a file of its own beside the artifact, which
+    /// links to it (`model-te.zt` of `model.zt`): the weights named `NAME.…`,
+    /// its text encoder (`te`) or its VAE (`vae`), which others of its family
+    /// have too. With a `PATH`, the file an earlier import wrote for that part
+    /// is linked to as it is, and of the source's own only names and shapes are
+    /// read. Repeatable.
+    #[arg(long, value_name = "NAME[=PATH]")]
+    pub apart: Vec<split::PartArg>,
+
+    /// A file of `--parts` that states its weights and holds none, in the place of one whose
+    /// weights are all in `--apart` files. An import that would read one is refused. Repeatable.
+    #[arg(long = "stand-in", value_name = "PATH")]
+    pub stand_ins: Vec<PathBuf>,
 
     /// The architecture the checkpoint is imported for: a model file
     /// (`qwen35.poem`, one of those `ztensor families` lists) or a path to
@@ -192,6 +210,25 @@ pub struct ImportArgs {
     /// platform is kept, and each platform it does not load on is warned of last.
     #[arg(long, short = 'p', value_name = "PLATFORM")]
     pub platform: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SplitArgs {
+    /// The `.zt` serving artifact, which stays as it is.
+    pub source: PathBuf,
+
+    /// The part put in a file of its own: the weights named `NAME.…` (`te`).
+    /// Repeatable.
+    #[arg(long, value_name = "NAME", required = true)]
+    pub apart: Vec<split::PartArg>,
+
+    /// The artifact written: `model.zt` links to its part `te` in `model-te.zt` beside it.
+    #[arg(long, short = 'o', value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Exit when standard input closes, so a split never outlives the program that started it.
+    #[arg(long)]
+    pub parent_stdin: bool,
 }
 
 #[derive(Args, Debug)]
@@ -545,8 +582,10 @@ fn exit_when_stdin_closes(who: &'static str) {
 }
 
 fn execute(cli: Cli) -> Result<ExitCode> {
-    if matches!(&cli.command, Command::Import(args) if args.parent_stdin) {
-        exit_when_stdin_closes("import");
+    match &cli.command {
+        Command::Import(args) if args.parent_stdin => exit_when_stdin_closes("import"),
+        Command::Split(args) if args.parent_stdin => exit_when_stdin_closes("split"),
+        _ => {}
     }
     apply_catalog_overlay(cli.models_dir.as_deref(), cli.config.as_deref())?;
 
@@ -555,6 +594,8 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             let opts = ImportOptions {
                 source: args.source,
                 parts: args.parts,
+                apart: args.apart,
+                stand_ins: args.stand_ins,
                 aux: args.aux,
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 precision: args.precision,
@@ -571,6 +612,13 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             };
             let mut observer = CliObserver::new(cli.json);
             match import::run(opts, &mut observer)? {
+                Outcome::Did(msg) => Answer::did(msg),
+                Outcome::Noop(msg) => Answer::noop(msg),
+            }
+        }
+        Command::Split(args) => {
+            let mut observer = CliObserver::new(cli.json);
+            match split::run(&args.source, &args.apart, &args.out, &mut observer)? {
                 Outcome::Did(msg) => Answer::did(msg),
                 Outcome::Noop(msg) => Answer::noop(msg),
             }
