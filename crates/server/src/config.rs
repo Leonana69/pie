@@ -29,6 +29,9 @@ pub struct Config {
     /// those programs bring.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapters: Vec<AdapterConfig>,
+    /// The files the model's slots are laid from (`[slots]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<SlotsConfig>,
     /// Which backend runs the model, on what devices.
     pub engine: EngineConfig,
     /// Batching and timeout policy. Every field has a measured default; the
@@ -50,6 +53,15 @@ pub struct Config {
     /// `/_pie/*` answers.
     #[serde(default)]
     pub routes: std::collections::BTreeMap<String, RouteConfig>,
+}
+
+/// `[slots]`: the `folder` of files requests pick from by their names, each
+/// laid in a slot of the model while it is asked for: a diffusion model's
+/// ControlNets, as `ztensor import` writes them.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotsConfig {
+    pub folder: PathBuf,
 }
 
 /// One `[[adapters]]`: a LoRA adapter's folder as PEFT writes it, under the

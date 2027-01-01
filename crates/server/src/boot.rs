@@ -172,6 +172,7 @@ fn load_engines(
         platform_of(backend),
         unread_stored(backend, is_cpu),
     )?;
+    serve_slots(user_cfg.slots.as_ref(), platform_of(backend))?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -500,6 +501,7 @@ fn load_without_engine(
         platform_of(backend),
         unread_stored(backend, kind == config::EngineKind::Cpu),
     )?;
+    serve_slots(user_cfg.slots.as_ref(), platform_of(backend))?;
     let config = translate::build_without_engine(
         user_cfg,
         builtins,
@@ -578,6 +580,26 @@ fn served_within(
         runtime::catalog::serve(within.clone());
     }
     Ok(within)
+}
+
+/// Lays the model's slots from the folder `slots` names, where it names one.
+fn serve_slots(
+    slots: Option<&config::SlotsConfig>,
+    platform: Option<poem_ir::Platform>,
+) -> Result<()> {
+    if let Some(config::SlotsConfig { folder }) = slots {
+        anyhow::ensure!(
+            platform == Some(poem_ir::Platform::Metal),
+            "[slots] folder = {folder:?}: only the metal engine lays a model's slots"
+        );
+        anyhow::ensure!(
+            folder.is_dir(),
+            "[slots] folder = {folder:?}: no such folder"
+        );
+        tracing::info!(folder = %folder.display(), "the model's slots are laid from a folder");
+    }
+    runtime::model::slots::serve(slots.map(|slots| slots.folder.clone()));
+    Ok(())
 }
 
 /// `served` with the adapters the configuration states beside it.
