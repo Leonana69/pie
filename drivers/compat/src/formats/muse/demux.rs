@@ -1,8 +1,9 @@
 //! The sampled tokens classified by the message they are in, by the
 //! recipient its header names: `self` is reasoning, `user` and `commentary`
 //! are content, and a message to anyone else, where the request has tools,
-//! holds calls. A header is never text. The model may leave a message with no
-//! mark, writing the next one's `to=NAME<|message|>` right after its text.
+//! holds calls. The model may leave a message with no mark, writing the
+//! next one's `to=self`, `to=user` or `to=commentary` header after its text.
+//! A tool message requires its own start mark.
 
 pub use inferlet::demux::Event;
 use inferlet::tokenizer::TextDecoder;
@@ -142,9 +143,12 @@ impl Demux {
         events
     }
 
-    /// Whether the text held back is a header whole.
+    /// Whether the text held back is an unmarked non-tool header.
     fn headed(&self) -> bool {
-        self.held.trim_end().len() > 3 && self.held.starts_with("to=")
+        matches!(
+            self.held.trim_end(),
+            "to=self" | "to=user" | "to=commentary"
+        )
     }
 
     /// What a message is, by its header (`assistant to=user`).

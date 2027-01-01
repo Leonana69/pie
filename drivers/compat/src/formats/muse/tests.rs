@@ -63,43 +63,44 @@ fn a_message_s_media_stand_in_its_order() {
     assert_eq!(p.encode(bytes).tokens, [97, 9, 7, 7]);
 }
 
+fn read_reply(reply: &str, spark: bool, tools: Vec<String>) -> (String, String, CallList) {
+    use super::demux::{Demux, Event, Marks};
+    const MARKS: [&str; 3] = ["<|start|>", "<|message|>", "<|eom|>"];
+    let bytes = |token: u32| match token.checked_sub(256) {
+        Some(mark) => MARKS[mark as usize].as_bytes().to_vec(),
+        None => vec![token as u8],
+    };
+    let marks = Marks {
+        start: 256,
+        message: 257,
+        eom: 258,
+    };
+    let mut demux = Demux::new(bytes, marks, tools, false).spark(spark);
+    let (mut events, mut rest) = (Vec::new(), reply);
+    while !rest.is_empty() {
+        let mark = MARKS.iter().position(|mark| rest.starts_with(mark));
+        let token = mark.map_or(u32::from(rest.as_bytes()[0]), |mark| 256 + mark as u32);
+        rest = &rest[mark.map_or(1, |mark| MARKS[mark].len())..];
+        events.extend(demux.feed(token));
+    }
+    events.extend(demux.finish(true));
+    let (mut reasoning, mut text, mut calls) = (String::new(), String::new(), Vec::new());
+    for event in events {
+        match event {
+            Event::Reasoning(said) => reasoning += &said,
+            Event::Text(said) => text += &said,
+            Event::ToolCall { name, arguments } => calls.push((name, arguments)),
+            Event::ReasoningEnd => {}
+        }
+    }
+    (reasoning, text, calls)
+}
+
 /// What Spark writes, read by whom each message names: no one is reasoning,
 /// the `developer`'s is dropped, and one it leaves with no mark ends where
 /// the next one's header begins.
 #[test]
 fn a_spark_reply_is_read_by_its_recipients() {
-    use super::demux::{Demux, Event, Marks};
-    const MARKS: [&str; 3] = ["<|start|>", "<|message|>", "<|eom|>"];
-    let read = |reply: &str| {
-        let bytes = |token: u32| match token.checked_sub(256) {
-            Some(mark) => MARKS[mark as usize].as_bytes().to_vec(),
-            None => vec![token as u8],
-        };
-        let marks = Marks {
-            start: 256,
-            message: 257,
-            eom: 258,
-        };
-        let mut demux = Demux::new(bytes, marks, vec!["{}".into()], false).spark(true);
-        let (mut events, mut rest) = (Vec::new(), reply);
-        while !rest.is_empty() {
-            let mark = MARKS.iter().position(|mark| rest.starts_with(mark));
-            let token = mark.map_or(u32::from(rest.as_bytes()[0]), |mark| 256 + mark as u32);
-            rest = &rest[mark.map_or(1, |mark| MARKS[mark].len())..];
-            events.extend(demux.feed(token));
-        }
-        events.extend(demux.finish(true));
-        let (mut reasoning, mut text, mut calls) = (String::new(), String::new(), Vec::new());
-        for event in events {
-            match event {
-                Event::Reasoning(said) => reasoning += &said,
-                Event::Text(said) => text += &said,
-                Event::ToolCall { name, arguments } => calls.push((name, arguments)),
-                Event::ReasoningEnd => {}
-            }
-        }
-        (reasoning, text, calls)
-    };
     let said = |reasoning: &str, text: &str| (reasoning.to_string(), text.to_string(), vec![]);
     let call = "<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n\
                 </atem:function_calls>";
@@ -120,16 +121,82 @@ fn a_spark_reply_is_read_by_its_recipients() {
         ),
         (
             format!(" to=self<|message|>The time. to=now{call}"),
-            (
-                "The time. ".into(),
-                String::new(),
-                vec![("now".into(), "{}".into())],
-            ),
+            said(&format!("The time. to=now{call}"), ""),
         ),
     ] as [(String, _); 4]
     {
-        assert_eq!(read(&reply), want, "{reply}");
+        assert_eq!(read_reply(&reply, true, vec!["{}".into()]), want, "{reply}");
     }
+}
+
+/// The reasoning quotes a header and an example, before making its actual call.
+#[test]
+fn a_quoted_tool_header_stays_in_reasoning() {
+    let reasoning = r#"Call lookup_code exactly once with this JSON: {"yes": true, "no": false, "empty": null, "city": "Oslo", "nested": {"code": "A"}}
+
+We need to call lookup_code exactly once with this JSON. The function lookup_code has parameters: yes boolean, no boolean, empty null?, city string, nested object.
+
+We need to call lookup_code exactly once with this JSON. So we need to invoke lookup_code with yes=true, no=false, empty=null, city="Oslo", nested={"code":"A"}.
+
+The tool description: Return the parcel number
+
+We just need to call it. Probably output the function call.
+
+We must follow format. The example shows to=example_tool_name.example_function_name
+
+We need to call lookup_code. So:
+
+to=lookup_code<|message|>... ?
+
+Parameters: yes, no, empty, city, nested
+
+yes true
+no false
+empty null
+city Oslo
+nested {"code":"A"}
+
+We need to ensure JSON format. Probably:
+
+<atem:function_calls>
+<atem:invoke name="lookup_code">
+<atem:parameter name="yes">true</atem:parameter>
+<atem:parameter name="no">false</atem:parameter>
+<atem:parameter name="empty">null</atem:parameter>
+<atem:parameter name="city">Oslo</atem:parameter>
+<atem:parameter name="nested">{"code": "A"}</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+The schema says empty type null. Might need empty as null. Could be empty: null.
+
+Make sure exactly once.
+
+Probably just call.
+
+No extra text? The instruction says Call lookup_code exactly once with this JSON. Might be just do the call. Possibly no extra commentary. Safer to just output the function call.
+
+We should not add extra text. Might be okay to add minimal.
+
+I'll output the function call."#;
+    let tool = r#"{"type":"function","function":{"name":"lookup_code","description":"Return the parcel number","parameters":{"type":"object","properties":{"yes":{"type":"boolean"},"no":{"type":"boolean"},"empty":{"type":"null"},"city":{"type":"string"},"nested":{"type":"object"}},"required":["yes","no","empty","city","nested"]}}}"#;
+    let open = "<atem:function_calls>";
+    let close = "</atem:function_calls>";
+    let (_, example) = reasoning.split_once(open).unwrap();
+    let (example, _) = example.split_once(close).unwrap();
+    let call = format!("{open}{example}{close}");
+    let reply = format!(
+        " to=self<|message|>{reasoning}<|eom|><|start|>assistant to=lookup_code<|message|>{call}"
+    );
+    let (thought, text, calls) = read_reply(&reply, false, vec![tool.into()]);
+    assert_eq!(thought, reasoning);
+    assert!(text.is_empty());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "lookup_code");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+        serde_json::json!({"yes": true, "no": false, "empty": null, "city": "Oslo", "nested": {"code": "A"}})
+    );
 }
 
 fn conversation() -> ChatRequest {
