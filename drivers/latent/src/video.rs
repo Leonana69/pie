@@ -1639,7 +1639,7 @@ pub async fn generate(
     let from = match &reel {
         None => None,
         Some(reel) => {
-            sched = sched.skip(reel.over.skipped(steps)?);
+            sched = reel.over.begun(&sched)?;
             Some(sampler::Started {
                 latent: (reel.encoded(&pipe, grid, [lt, lh, lw, wide], sc)).await?,
                 drawn: None,

@@ -312,7 +312,7 @@ pub async fn generate(
     let from = match &over {
         None => None,
         Some(over) => {
-            sched = sched.skip(over.over.skipped(steps)?);
+            sched = over.over.begun(&sched)?;
             Some(sampler::Started {
                 latent: over.encoded(&pipe, [rows, c], hop).await?,
                 drawn: None,

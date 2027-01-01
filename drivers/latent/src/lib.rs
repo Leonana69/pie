@@ -2454,7 +2454,7 @@ async fn generate(
     let picture = match from {
         None => None,
         Some(from) => {
-            sched = sched.skip(from.over.skipped(steps)?);
+            sched = from.over.begun(&sched)?;
             if let Some(refused) = reference::refusal(0, (width, height))? {
                 return Err(refused.into());
             }

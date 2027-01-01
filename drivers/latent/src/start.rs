@@ -10,7 +10,7 @@
 //! A model states it (`sampling.from_picture`, `sampling.from_clip`,
 //! `sampling.from_sound`): the `strength` a request naming none is drawn at, and whether the steps a
 //! fraction of them comes to round `up` or `down`, as its release's pipeline
-//! counts them. Where the model reads references too, an edit's pictures are
+//! counts them, or are begun where it falls, `exact`. Where the model reads references too, an edit's pictures are
 //! those unless it names a `strength`; one whose release does both at once
 //! states `reference`: under a `mask` the first picture is drawn over and
 //! read, beside any others; a `strength` alone draws over its one picture.
@@ -28,11 +28,23 @@ use crate::video::{FrameGrid, VideoRequest};
 use crate::{Failed, lane, on, reference, tile};
 
 /// How much of what a drawing starts from is drawn anew: a fraction of its
-/// steps, which its release rounds `up` or down.
+/// steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Over {
     strength: f64,
-    up: bool,
+    steps: Steps,
+}
+
+/// What becomes of a strength that falls between two steps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Steps {
+    /// The step before it runs too, whole.
+    Up,
+    /// Only the steps after it run.
+    Down,
+    /// The first step begins where it falls ([`SamplingSchedule::begun`]): of
+    /// a few steps alone, whole ones are strengths far apart.
+    Exact,
 }
 
 /// The picture a drawing starts from, its mask, and how much is drawn anew.
@@ -137,20 +149,35 @@ impl Over {
     fn of(stated: &Value, strength: Option<f64>) -> std::result::Result<Over, String> {
         let own = (stated.get("strength").and_then(Value::as_f64))
             .ok_or("what a drawing starts from states its `strength`, a number (`sampling`)")?;
-        let up = match stated.get("steps").and_then(Value::as_str) {
-            Some("up") => true,
-            Some("down") => false,
-            _ => return Err("the `steps` of a drawing's start round `up` or `down`".into()),
+        let steps = match stated.get("steps").and_then(Value::as_str) {
+            Some("up") => Steps::Up,
+            Some("down") => Steps::Down,
+            Some("exact") => Steps::Exact,
+            _ => {
+                let why = "the `steps` of a drawing's start round `up` or `down`, or are `exact`";
+                return Err(why.into());
+            }
         };
         Ok(Over {
             strength: strength.unwrap_or(own),
-            up,
+            steps,
         })
     }
 
-    /// How many of `steps` steps are left out before the first.
-    pub fn skipped(&self, steps: u32) -> std::result::Result<usize, ApiError> {
-        skipped(steps, self.strength, self.up).ok_or_else(|| {
+    /// What is left of `sched` from where its strength begins.
+    pub fn begun(&self, sched: &SamplingSchedule) -> std::result::Result<SamplingSchedule, Failed> {
+        let steps = sched.steps();
+        let up = match self.steps {
+            Steps::Up => true,
+            Steps::Down => false,
+            Steps::Exact => {
+                let trained = TrainedSigmas::of(&inferlet::model::meta_value()?)?;
+                let strength = self.strength as f32;
+                let run = ((steps as f32 * strength).round() as u32).clamp(1, steps.max(1));
+                return Ok(sched.begun(run, strength, trained.as_ref()));
+            }
+        };
+        let left_out = skipped(steps, self.strength, up).ok_or_else(|| {
             ApiError::openai(
                 format!(
                     "`strength` {} of {steps} steps is none: name a larger one, or more `steps`",
@@ -158,7 +185,8 @@ impl Over {
                 ),
                 Some("strength"),
             )
-        })
+        })?;
+        Ok(sched.skip(left_out))
     }
 }
 
@@ -669,7 +697,10 @@ mod tests {
             (body.as_object_mut().unwrap()).extend(extra.as_object().unwrap().clone());
             compat::images::parse(&body).unwrap()
         };
-        let at = |strength| Over { strength, up: true };
+        let at = |strength| Over {
+            strength,
+            steps: Steps::Up,
+        };
         let chosen = |extra, stated, reads| chosen(&of(extra), stated, reads).ok();
         assert_eq!(chosen(json!({}), Some(&stated), false), Some(Some(at(0.6))));
         assert_eq!(chosen(json!({}), Some(&stated), true), Some(None));

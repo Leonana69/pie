@@ -300,6 +300,68 @@ impl SamplingSchedule {
         }
     }
 
+    /// The last `run` steps, the first of them begun where `strength` falls
+    /// (a fraction of the way from the picture to noise), not at the whole
+    /// step nearest it: the last of 4 steps would stand for every strength
+    /// under 0.375. The steps after it stay the model's own, and a strength
+    /// that is a whole step begins at that step. `trained` reads an epsilon
+    /// model's sigma at the timestep the strength falls on; a flow's shift is
+    /// read between the two steps beside it.
+    #[must_use]
+    pub fn begun(
+        &self,
+        run: u32,
+        strength: f32,
+        trained: Option<&TrainedSigmas>,
+    ) -> SamplingSchedule {
+        const WHOLE: f64 = 1e-3;
+        let steps = self.steps();
+        let from = steps.saturating_sub(run);
+        let mut sched = self.skip(from as usize);
+        let (n, strength) = (f64::from(steps), f64::from(strength));
+        let at = n * (1.0 - strength);
+        if strength <= 0.0 || at < 0.0 || (at - f64::from(from)).abs() < WHOLE {
+            return sched;
+        }
+        let low = at.floor() as u32;
+        let along = at - f64::from(low);
+        let between = |low: f64, high: f64| low + along * (high - low);
+        let sigma = if let Some(trained) = trained {
+            let ends = [low, low + 1].map(|i| f64::from(self.timestep(i)));
+            let t = between(ends[0], ends[1]);
+            if let Some(first) = sched.timesteps.first_mut() {
+                *first = t as f32;
+            }
+            flow_of(trained.sigma(t))
+        } else {
+            let logit = |s: f64| (s / (1.0 - s)).ln();
+            // (neither end of a schedule has a shift: noise alone, and none)
+            let shift = |i: u32| {
+                let sigma = f64::from(*self.sigmas.get(i as usize)?);
+                let inside = 0 < i && i < steps && 0.0 < sigma && sigma < 1.0;
+                inside.then(|| logit(sigma) - logit(1.0 - f64::from(i) / n))
+            };
+            let shift = match (shift(low), shift(low + 1)) {
+                (Some(low), Some(high)) => between(low, high),
+                (one, other) => one.or(other).unwrap_or(0.0),
+            };
+            let sigma = 1.0 / (1.0 + (-shift - logit(strength)).exp());
+            if let Some(first) = sched.timesteps.first_mut() {
+                let ends = [low, low + 1].map(|i| {
+                    let sigma = self.sigmas.get(i as usize).copied().unwrap_or(0.0);
+                    (f64::from(sigma), f64::from(self.timestep(i)))
+                });
+                let part = (ends[0].0 - sigma) / (ends[0].0 - ends[1].0);
+                *first = (ends[0].1 + part * (ends[1].1 - ends[0].1)) as f32;
+            }
+            sigma as f32
+        };
+        if let Some(first) = sched.sigmas.first_mut() {
+            *first = sigma;
+        }
+        sched
+    }
+
     /// The schedule a two-stage solver evaluates: each step cut half way
     /// along, both halves its expert's.
     #[must_use]
@@ -771,6 +833,16 @@ impl TrainedSigmas {
         };
         let low = self.logs[above - 1];
         (above - 1) as f64 + (log - low) / (high - low)
+    }
+
+    /// The sigma at `timestep`, the first's or the last's past either end.
+    #[must_use]
+    pub fn sigma(&self, timestep: f64) -> f64 {
+        let last = self.logs.len().saturating_sub(1);
+        let t = timestep.clamp(0.0, last as f64);
+        let low = t.floor() as usize;
+        let held = |i: usize| self.logs.get(i.min(last)).copied().unwrap_or(0.0);
+        (held(low) + (t - low as f64) * (held(low + 1) - held(low))).exp()
     }
 
     /// The schedule of `steps` steps Karras et al. space from the last
@@ -1716,6 +1788,80 @@ mod tests {
         a_shift_bends_the_sigmas_up();
         pinned_sigmas_are_taken_and_resampled();
         the_dynamic_shift_interpolates_mu();
+        a_start_begins_where_its_strength_says();
+        an_epsilon_start_reads_the_sigma_of_its_timestep();
+    }
+
+    fn a_start_begins_where_its_strength_says() {
+        // FLUX.2 klein's 4 steps, their shift `e^2.29`: `t` of the way is
+        // `e / (e + 1/t - 1)`.
+        let shifted = |t: f32| {
+            if t > 0.0 {
+                9.9 / (9.9 + 1.0 / t - 1.0)
+            } else {
+                0.0
+            }
+        };
+        let grid = [1.0, 0.75, 0.5, 0.25, 0.0].map(shifted).to_vec();
+        let sched = SamplingSchedule::from_sigmas(grid, 1000);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} is not {b}");
+        for (run, strength) in [
+            (1, 0.05),
+            (1, 0.35),
+            (2, 0.4),
+            (2, 0.6),
+            (3, 0.65),
+            (4, 0.95),
+        ] {
+            let begun = sched.begun(run, strength, None);
+            assert_eq!(begun.steps(), run);
+            near(begun.sigmas[0], shifted(strength));
+            near(begun.timestep(0), shifted(strength) * 1000.0);
+            assert_eq!(begun.sigmas[1..], sched.sigmas[(5 - run as usize)..]);
+            assert!(begun.dts().iter().all(|&dt| dt < 0.0), "{:?}", begun.sigmas);
+        }
+        // A whole step is that step to the bit, and so is all of them.
+        for (run, strength) in [(1, 0.25), (2, 0.5), (3, 0.75), (4, 1.0)] {
+            assert_eq!(
+                sched.begun(run, strength, None),
+                sched.skip(4 - run as usize)
+            );
+        }
+        // Timesteps the model states are read between its own.
+        let stated = SamplingSchedule {
+            timesteps: sched.sigmas.iter().map(|s| s * 10.0).collect(),
+            ..sched.clone()
+        };
+        let begun = stated.begun(1, 0.05, None);
+        near(begun.timestep(0), shifted(0.05) * 10.0);
+        // One step alone has no shift to read.
+        let one = SamplingSchedule::from_sigmas(vec![1.0], 1000);
+        near(one.begun(1, 0.3, None).sigmas[0], 0.3);
+    }
+
+    fn an_epsilon_start_reads_the_sigma_of_its_timestep() {
+        let betas = serde_json::json!({"sampling": {"betas": {
+            "kind": "scaled_linear", "start": 0.00085, "end": 0.012, "train_steps": 1000}}});
+        let trained = TrainedSigmas::of(&betas).unwrap().unwrap();
+        for t in [0.0, 12.5, 999.0] {
+            assert!((trained.timestep(trained.sigma(t)) - t).abs() < 1e-6);
+        }
+        assert_eq!(trained.sigma(-1.0), trained.sigma(0.0));
+        assert_eq!(trained.sigma(2000.0), trained.sigma(999.0));
+        let timesteps = [751.0, 501.0, 251.0, 1.0];
+        let sched = SamplingSchedule {
+            sigmas: (timesteps.iter().map(|&t| flow_of(trained.sigma(t))))
+                .chain([0.0])
+                .collect(),
+            train_steps: 1000,
+            timesteps: timesteps.iter().map(|&t| t as f32).chain([0.0]).collect(),
+            experts: Vec::new(),
+        };
+        let begun = sched.begun(2, 0.6, Some(&trained));
+        assert!((begun.timestep(0) - 351.0).abs() < 1e-3);
+        assert!((begun.sigmas[0] - flow_of(trained.sigma(351.0))).abs() < 1e-6);
+        assert_eq!(begun.timesteps[1..], sched.timesteps[3..]);
+        assert_eq!(sched.begun(2, 0.5, Some(&trained)), sched.skip(2));
     }
 
     fn a_flow_schedule_ends_at_zero_and_steps_downhill() {
