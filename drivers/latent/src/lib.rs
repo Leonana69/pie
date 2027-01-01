@@ -1108,22 +1108,31 @@ fn size_refusal(
     } else {
         format!("{width}x{height} was asked")
     };
-    let message = match step.largest_in_shape(latents, refusal)? {
+    Ok(Some(match step.largest_in_shape(latents, refusal)? {
         Some(most) => {
+            let (width, height) = (most.0 * step.sc, most.1 * step.sc);
             let most = step.named(most);
-            format!(
+            let message = format!(
                 "this deployment draws at most {most} in this shape; {asked}: ask for a `size` \
                  of at most {most}"
-            )
+            );
+            ApiError::openai(message, Some("size"))
+                .stating("code", "size_too_large")
+                .stating(
+                    "largest",
+                    serde_json::json!({"width": width, "height": height}),
+                )
         }
-        None => format!(
-            "this deployment serves no picture of this model, not even {} ({}); {asked}: \
-             {MORE_MEMORY}",
-            step.smallest(latents),
-            refused.message()
-        ),
-    };
-    Ok(Some(ApiError::openai(message, Some("size"))))
+        None => {
+            let message = format!(
+                "this deployment serves no picture of this model, not even {} ({}); {asked}: \
+                 {MORE_MEMORY}",
+                step.smallest(latents),
+                refused.message()
+            );
+            ApiError::openai(message, Some("size"))
+        }
+    }))
 }
 
 /// The largest square side, in pixels, a reference is staged at: under its
@@ -2994,6 +3003,12 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("1024x1024"), "{said}");
+        let error = &refused.body["error"];
+        assert_eq!(error["code"], "size_too_large");
+        assert_eq!(
+            error["largest"],
+            serde_json::json!({"width": 1280, "height": 1280})
+        );
     }
 
     #[test]

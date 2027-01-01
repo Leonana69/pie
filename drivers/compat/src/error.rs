@@ -121,6 +121,14 @@ impl ApiError {
         self
     }
 
+    /// The error, its body's `error` holding `value` as `key` too: what its
+    /// message says, for a client that reads it by machine.
+    #[must_use]
+    pub fn stating(mut self, key: &str, value: impl Into<Value>) -> Self {
+        self.body["error"][key] = value.into();
+        self
+    }
+
     /// The message the body carries.
     #[must_use]
     pub fn message(&self) -> &str {
