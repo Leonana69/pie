@@ -6,10 +6,10 @@
 # tokenizer.
 
 load("./lib/clip_text.poem", "read_clip")
-load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/control.poem", "controls")
 load("./lib/staged.poem", "via")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
+load("./lib/vae.poem", "read_vae")
 
 # Where Stability's single file keeps each part.
 SINGLE_FILE = struct(
@@ -26,79 +26,6 @@ OTHER_INPUTS = {
 }
 
 def checkpoints_of(c):
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read_gn(reads, n, stem):
-        reads.read(n.w, stem + ".weight")
-        reads.read(n.bias, stem + ".bias")
-
-    def read_vae_resnet(reads, r, stem):
-        read_gn(reads, r.norm1, stem + ".norm1")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_gn(reads, r.norm2, stem + ".norm2")
-        read_conv(reads, r.conv2, stem + ".conv2")
-        if r.shortcut != None:
-            sc = stem + (".conv_shortcut" if has(stem + ".conv_shortcut.weight") else ".nin_shortcut")
-            read_conv(reads, r.shortcut, sc)
-
-    def read_vae_mid(reads, mid, stem):
-        if has(stem + ".resnets.0.conv1.weight"):
-            read_vae_resnet(reads, mid.res0, stem + ".resnets.0")
-            n = lambda s: stem + ".attentions.0." + s
-            read_gn(reads, mid.norm, n("group_norm"))
-            if has(n("to_q.weight")):
-                read_b(reads, mid.q, n("to_q"))
-                read_b(reads, mid.k, n("to_k"))
-                read_b(reads, mid.v, n("to_v"))
-                read_b(reads, mid.out, n("to_out.0"))
-            else:
-                read_b(reads, mid.q, n("query"))
-                read_b(reads, mid.k, n("key"))
-                read_b(reads, mid.v, n("value"))
-                read_b(reads, mid.out, n("proj_attn"))
-            read_vae_resnet(reads, mid.res1, stem + ".resnets.1")
-        else:
-            read_vae_resnet(reads, mid.res0, stem + ".block_1")
-            n = lambda s: stem + ".attn_1." + s
-            read_gn(reads, mid.norm, n("norm"))
-            for leg, nm in [(mid.q, "q"), (mid.k, "k"), (mid.v, "v"), (mid.out, "proj_out")]:
-                wname = n(nm) + ".weight"
-                reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)), names = wname)
-                reads.read(leg.bias, n(nm) + ".bias")
-            read_vae_resnet(reads, mid.res1, stem + ".block_2")
-
-    def read_vae(reads, v, p):
-        at = lambda tail: p + tail
-        read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
-        read_conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
-        diffusers = has(at("decoder.mid_block.resnets.0.conv1.weight"))
-        read_conv(reads, v.dec_in, at("decoder.conv_in"))
-        read_vae_mid(reads, v.dec_mid, at("decoder.mid_block" if diffusers else "decoder.mid"))
-        n_up = len(v.dec_up_res)
-        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
-            for r, block in enumerate(stage):
-                stem = at("decoder.up_blocks.{}.resnets.{}".format(i, r)) if diffusers else at("decoder.up.{}.block.{}".format(n_up - 1 - i, r))
-                read_vae_resnet(reads, block, stem)
-            if upc != None:
-                stem = at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)) if diffusers else at("decoder.up.{}.upsample.conv".format(n_up - 1 - i))
-                read_conv(reads, upc, stem)
-        read_gn(reads, v.dec_norm, at("decoder.conv_norm_out" if diffusers else "decoder.norm_out"))
-        read_conv(reads, v.dec_out, at("decoder.conv_out"))
-
-        read_conv(reads, v.enc_in, at("encoder.conv_in"))
-        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
-            for r, block in enumerate(stage):
-                stem = at("encoder.down_blocks.{}.resnets.{}".format(i, r)) if diffusers else at("encoder.down.{}.block.{}".format(i, r))
-                read_vae_resnet(reads, block, stem)
-            if dnc != None:
-                stem = at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)) if diffusers else at("encoder.down.{}.downsample.conv".format(i))
-                read_conv(reads, dnc, stem)
-        read_vae_mid(reads, v.enc_mid, at("encoder.mid_block" if diffusers else "encoder.mid"))
-        read_gn(reads, v.enc_norm, at("encoder.conv_norm_out" if diffusers else "encoder.norm_out"))
-        read_conv(reads, v.enc_out, at("encoder.conv_out"))
 
     def unet_prefix():
         if has("unet.down_blocks.3.resnets.0.conv1.weight"):
@@ -123,7 +50,7 @@ def checkpoints_of(c):
         read_unet(reads, m.unet, diffusers_names(unet_prefix()))
         read_text(reads, m, ["te.", "text_encoder."], unet_prefix() + "conv_in.weight")
         if has_prefix("vae."):
-            read_vae(reads, m.vae, "vae.")
+            read_vae(reads, m.vae, "vae.", c.latent_ch)
 
     def read_single_file(reads, m):
         at = SINGLE_FILE
@@ -134,7 +61,7 @@ def checkpoints_of(c):
         read_unet(reads, m.unet, stability_names(at.unet, m.unet))
         read_text(reads, m, [at.te], at.unet + "input_blocks.0.0.weight")
         if has_prefix(at.vae):
-            read_vae(reads, m.vae, at.vae)
+            read_vae(reads, m.vae, at.vae, c.latent_ch)
 
     # (its first attention over the prompt: SD 2's text is 1024 wide)
     def reads_clip_l():
