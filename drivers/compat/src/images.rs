@@ -7,8 +7,9 @@
 //! fraction, starts the drawing from its picture noised that far instead, and
 //! `mask`, a picture like them, keeps to its transparent pixels what is drawn
 //! anew. `loras` names adapters of the server's folder of them to draw with,
-//! all together, each `{"name": ..., "weight": ...}` ([`Lora`]); a form states
-//! it as the same JSON in a field. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
+//! all together, each `{"name": ..., "weight": ...}` ([`Lora`]), and `control`
+//! the pictures it is told what to draw by, each beside the ControlNet that
+//! reads it ([`Control`]); a form states either as the same JSON in a field. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
 //! one that sends pictures, one made of them ([`seed_of`]); the reply states
 //! it; picture `i` is seeded `seed + i`), its `steps` and `guidance`, the `sampler` that steps it (one the model states it samples with), `clip_skip`, the layer its CLIP is read at, counted from the last, 1, a `negative_prompt` (the model's
 //! release's own by default, where its driver knows one, else the empty one) the sampler guides away from, the blocks that negative skips
@@ -87,6 +88,8 @@ pub struct ImageRequest {
     pub strength: Option<f64>,
     /// The picture whose transparent pixels say what is drawn anew.
     pub mask: Option<Reference>,
+    /// The pictures it is told what to draw by.
+    pub controls: Vec<Control>,
     /// What it is shown of its pictures as they are drawn; answered whole
     /// where `None`.
     pub stream: Option<Partials>,
@@ -104,6 +107,23 @@ pub struct Lora {
     #[serde(default = "whole")]
     pub weight: f32,
 }
+
+/// A picture a request is told what to draw by (its lines, a pose, a depth),
+/// how strongly, and in which part of the steps, from 0 to 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    /// The ControlNet that reads it, by its file's name in the server's folder.
+    pub name: String,
+    /// The kind of picture it is, for a ControlNet that reads many.
+    pub kind: Option<String>,
+    pub picture: Reference,
+    pub strength: f32,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// The most a control's strength is.
+pub const MOST_CONTROL: f32 = 2.0;
 
 /// Skip-layer guidance: the prompt denoised once more without `layers`, and
 /// pushed away from by `scale` (either left out: no such pass), from `start`
@@ -158,6 +178,49 @@ fn loras(body: &Map<String, Value>) -> Result<Vec<Lora>, ApiError> {
     }
 }
 
+/// The pictures a request names to be told what to draw by, in order.
+fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
+    const KEY: &str = "control";
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Named {
+        name: String,
+        kind: Option<String>,
+        image_url: String,
+        #[serde(default = "whole")]
+        strength: f32,
+        #[serde(default)]
+        start: f32,
+        #[serde(default = "whole")]
+        end: f32,
+    }
+    let what = "a list of `{\"name\", \"kind\", \"image_url\", \"strength\", \"start\", \"end\"}`";
+    let read: Vec<Named> = read_as(body, KEY, what)?.unwrap_or_default();
+    (read.into_iter())
+        .map(|control| {
+            let (strength, start, end) = (control.strength, control.start, control.end);
+            let why = if control.name.is_empty() {
+                "each `name` is the ControlNet that reads the picture".to_string()
+            } else if !(strength > 0.0 && strength <= MOST_CONTROL) {
+                format!("each `strength` is a number past 0, {MOST_CONTROL} at most")
+            } else if !(0.0 <= start && start < end && end <= 1.0) {
+                "each `start` and `end` are fractions of the steps, in that order".to_string()
+            } else {
+                let named = json!({"image_url": control.image_url});
+                return Ok(Control {
+                    name: control.name,
+                    kind: control.kind.filter(|kind| !kind.is_empty()),
+                    picture: named_picture(&named, "each of `control`", KEY)?,
+                    strength,
+                    start,
+                    end,
+                });
+            };
+            Err(invalid(format!("`{KEY}`: {why}"), KEY))
+        })
+        .collect()
+}
+
 fn skip_layer_guidance(body: &Map<String, Value>) -> Result<Option<SkipLayerGuidance>, ApiError> {
     const KEY: &str = "skip_layer_guidance";
     let what = "`{\"layers\", \"scale\", \"start\", \"stop\"}`";
@@ -194,8 +257,9 @@ impl ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 31] = [
+const KEYS: [&str; 32] = [
     "loras",
+    "control",
     "negative_skip_layers",
     "skip_layer_guidance",
     "strength",
@@ -525,6 +589,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         background,
         references,
         loras: loras(body)?,
+        controls: controls(body)?,
         strength: strength(body)?,
         mask,
         stream,
@@ -1006,6 +1071,52 @@ mod tests {
         );
         assert_eq!(param(json!({"prompt": "x", "sampler": 1})), "sampler");
         assert_eq!(param(json!({"prompt": "x", "clip_skip": "2"})), "clip_skip");
+    }
+
+    #[test]
+    fn a_control_is_read_with_its_strength_and_the_steps_it_counts_in() {
+        const URL: &str = "data:image/png;base64,AAEC";
+        let control = |kind: Option<&str>, strength, start, end| Control {
+            name: "pose".into(),
+            kind: kind.map(Into::into),
+            picture: Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
+            strength,
+            start,
+            end,
+        };
+        let asked = json!([
+            {"name": "pose", "image_url": URL},
+            {"name": "pose", "image_url": URL, "strength": 0.5, "start": 0.25, "end": 0.75,
+             "kind": "depth"},
+        ]);
+        let want = [
+            control(None, 1.0, 0.0, 1.0),
+            control(Some("depth"), 0.5, 0.25, 0.75),
+        ];
+        let req = parse(&json!({"prompt": "x", "control": asked})).unwrap();
+        assert!(req.unread.is_empty() && req.references.is_empty());
+        assert_eq!(req.controls, want);
+        assert_eq!(parse(&json!({"prompt": "x"})).unwrap().controls, []);
+
+        // (a form states it as the same JSON in a field)
+        let form = parse(&json!({"prompt": "x", "control": asked.to_string()}));
+        assert_eq!(form.unwrap().controls, want);
+
+        for wrong in [
+            json!({"name": "a", "image_url": URL}),
+            json!([{"image_url": URL}]),
+            json!([{"name": "a", "strength": 1}]),
+            json!([{"name": "a", "image_url": URL, "strength": 0}]),
+            json!([{"name": "a", "image_url": URL, "strength": 2.5}]),
+            json!([{"name": "a", "image_url": URL, "start": 0.5, "end": 0.5}]),
+            json!([{"name": "a", "image_url": URL, "end": 1.5}]),
+            json!([{"name": "a", "image_url": URL, "start": "0"}]),
+            json!([{"name": "a", "image_url": URL, "weight": 0.5}]),
+            json!([{"name": "a", "image_url": URL, "kind": 1}]),
+        ] {
+            let refused = parse(&json!({"prompt": "x", "control": wrong})).unwrap_err();
+            assert_eq!(refused.body["error"]["param"], "control", "{wrong}");
+        }
     }
 
     #[test]

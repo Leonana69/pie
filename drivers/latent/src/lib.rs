@@ -52,6 +52,7 @@ use compat::formats::latent as template;
 
 mod audio;
 mod compose;
+mod control;
 mod ends;
 mod opened;
 mod opening;
@@ -1579,6 +1580,19 @@ async fn serve_image(
     let from = start::asked(&req, &form, &meta, reads)
         .await
         .map_err(Failed::into_error)?;
+    let controls = (control::open(&req, &form, &meta).await).map_err(Failed::into_error)?;
+    if let Some(controls) = &controls {
+        controls.lay()?;
+        // (one naming no size, and no picture to draw over, is its first's)
+        if !req.sized && req.references.is_empty() {
+            let space = model::latent().map_err(ApiError::openai_server)?;
+            let sc = space.map_or(1, |space| space.spatial_compression);
+            let step = SizeStep::of(&meta, sc).map_err(ApiError::openai_server)?;
+            let most = u64::from(req.width) * u64::from(req.height);
+            (req.width, req.height) = controls.size(most, step.pixels());
+            req.sized = true;
+        }
+    }
     let unread = from.as_ref().is_some_and(|from| !from.read);
     let pictures = if req.references.is_empty() || unread || among {
         reference::Pictures::default()
@@ -1616,7 +1630,7 @@ async fn serve_image(
         generate(
             &req,
             pictures,
-            from,
+            (from, controls),
             opened,
             template,
             said,
@@ -1888,7 +1902,7 @@ fn unsized_latents(
 async fn generate(
     req: &images::ImageRequest,
     pictures: reference::Pictures,
-    from: Option<&start::From>,
+    (from, controls): (Option<&start::From>, Option<control::Opened>),
     opened: Option<opened::Opened>,
     template: &PromptTemplate,
     (steps, guidance): (u32, f32),
@@ -2338,6 +2352,7 @@ async fn generate(
             }
         }
         shape(streams, [1, h, w, c]);
+        let weighed = (controls.as_ref()).map_or_else(Vec::new, |told| told.weighed(h, w));
         let d = sampler::Denoise {
             streams,
             made: &made,
@@ -2350,6 +2365,7 @@ async fn generate(
             by_expert: Vec::new(),
             cfg,
             skips: skips.clone(),
+            controls: &weighed,
             constants: Vec::new(),
             zeroed: Vec::new(),
             noised: Vec::new(),
@@ -2508,6 +2524,16 @@ async fn generate(
         }
     };
     fires.submit(&pipe)?;
+    // What each picture it is told what to draw by says, at the size drawn.
+    let told = match controls {
+        None => Vec::new(),
+        Some(controls) => {
+            if let Some(trace) = &mut trace {
+                (trace.passes).extend((0..controls.pictures()).map(|_| "control".into()));
+            }
+            controls.read(&pipe, (width, height))?
+        }
+    };
     let mut noised = Vec::new();
     let lanes = (streams.iter_mut()).filter(|s| s.name == reference::STREAM);
     for (k, (stream, picture)) in lanes.zip(&pictures).enumerate() {
@@ -2605,6 +2631,7 @@ async fn generate(
             by_expert: Vec::new(),
             cfg,
             skips: skips.clone(),
+            controls: &told,
             constants: Vec::new(),
             zeroed,
             noised,

@@ -25,6 +25,14 @@ endpoints.
   (`sampling.solvers`); a wrong name is a 400 that lists them. `clip_skip`
   counts, from the last layer (1), which one of a model's CLIP reads the prompt:
   SD 1.5 takes 1 to 4, SDXL 2 to 4.
+- **Pictures to draw by**: Where the model is served with room for a ControlNet
+  (`[model] args = { control = 1 }`), `"control": [{"name": "pose",
+  "image_url": ..., "strength": 1, "start": 0, "end": 1}]` draws by a picture of
+  lines, a pose or a depth. `name` is a ControlNet of the server's folder
+  (`[slots] folder`, each written by `ztensor import`), `start` and `end` the
+  part of the steps it counts in, and `kind` says what the picture is to a
+  ControlNet that reads many kinds (a union): `pose`, `depth`, `lines`. Requests
+  that name other files wait for one another.
 - **Streaming**: With `stream: true` the reply is OpenAI's events. `partial_images`
   asks for up to three small previews (a pixel a latent), or `partial_every`
   for one every so many seconds (0: each step). A model shows previews if it

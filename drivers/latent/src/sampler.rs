@@ -26,6 +26,7 @@ use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
+use crate::control::Control;
 use crate::preview::{self, Shown};
 use crate::reference::Sights;
 use crate::skips::{Branch, Skips};
@@ -301,6 +302,8 @@ pub struct Denoise<'a> {
     pub cfg: bool,
     /// The blocks its lanes skip, where the program reads them.
     pub skips: Option<Skips>,
+    /// The pictures it is told what to draw by, each in its part of the steps.
+    pub controls: &'a [Control],
     pub constants: Vec<(&'static str, f32)>,
     /// Channels of `made` the loop's prologue fills with zeros (a negative
     /// a model reads as zeros where a prompt's inputs go).
@@ -578,9 +581,11 @@ enum Bound {
 /// whether the step's landing timestep is bound. Returns the lanes placed
 /// and the voxel clips they carry, as the engine counts a pass's
 /// (`model.max-pass-clips()`), and their rows (`model.max-pass-voxels()`).
+/// Every lane is drawn under those of `d`'s controls that count (`under`),
+/// whose hints lie on its sample's own voxels.
 fn bind_part(
     pass: &ForwardPass,
-    reading: &str,
+    (reading, under): (&str, Under),
     part: &[u32],
     d: &Denoise<'_>,
     constant: impl Fn(&str) -> Option<usize>,
@@ -602,6 +607,12 @@ fn bind_part(
             on(pass, at, d.reading(reading), &stream.name)?;
             if d.stored.is_empty() {
                 pass.group(at, pos)?;
+            }
+            for control in under.of(d.controls) {
+                control.on(pass, at)?;
+                if stream.sample.is_some() {
+                    control.bind(pass, at)?;
+                }
             }
             // A stream holding no sample and given nothing conditions its
             // group: the context rows the prompt made. A given latent's rows
@@ -836,7 +847,7 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
         let constant = |name: &str| constants.iter().position(|c| *c == name);
         let (_, clips) = bind_part(
             &pass,
-            reading,
+            (reading, Under::all(d.controls)),
             part,
             d,
             constant,
@@ -1357,7 +1368,7 @@ pub async fn denoise(
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
         let (mut placed, clips) = bind_part(
             &pass,
-            reading,
+            (reading, how.under),
             part,
             &d,
             constant,
@@ -1468,6 +1479,7 @@ pub async fn denoise(
             guided: guided(cfg, guidance[step as usize]),
             skipping: (d.skips.as_ref())
                 .is_some_and(|s| s.at(step / whole.max(1), d.sched.steps())),
+            under: Under::at(d.controls, step / whole.max(1), d.sched.steps()),
         };
         (sched.reading(step), step == 0, how)
     };
@@ -1550,12 +1562,39 @@ pub async fn denoise(
 }
 
 /// How a step makes its velocity of its groups': the scale it is guided at
-/// beside its unconditional, none where it runs none, and whether its lanes
-/// skip what their branches do.
+/// beside its unconditional, none where it runs none, whether its lanes skip
+/// what their branches do, and the controls it is drawn under.
 #[derive(Clone, Copy, PartialEq)]
 struct How {
     guided: Option<f32>,
     skipping: bool,
+    under: Under,
+}
+
+/// Those of a drawing's controls that count in a step, a bit each.
+#[derive(Clone, Copy, PartialEq)]
+struct Under(u32);
+
+impl Under {
+    fn all(controls: &[Control]) -> Under {
+        Under::those(controls, |_| true)
+    }
+
+    fn at(controls: &[Control], step: u32, steps: u32) -> Under {
+        Under::those(controls, |control| control.counts(step, steps))
+    }
+
+    fn those(controls: &[Control], count: impl Fn(&Control) -> bool) -> Under {
+        let bits =
+            (controls.iter().enumerate()).map(|(at, control)| u32::from(count(control)) << at);
+        Under(bits.sum())
+    }
+
+    fn of(self, controls: &[Control]) -> impl Iterator<Item = &Control> {
+        (controls.iter().enumerate())
+            .filter(move |(at, _)| self.0 >> at & 1 == 1)
+            .map(|(_, control)| control)
+    }
 }
 
 /// What a lane of `branch` binds of the blocks it skips.

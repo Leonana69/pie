@@ -333,6 +333,7 @@ pub async fn generate(
             by_expert: Vec::new(),
             cfg,
             skips: skips.clone(),
+            controls: &[],
             constants: vec![
                 ("seconds_start", req.seconds_start),
                 ("seconds_total", req.seconds_start + seconds),
