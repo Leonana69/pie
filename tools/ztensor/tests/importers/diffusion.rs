@@ -5,7 +5,7 @@
 
 use poem::star::Knobs;
 
-use crate::common::{Dtype, Release, reads_whole};
+use crate::common::{Dtype, Release, reads_slot, reads_whole};
 
 /// A program's weights, by their canonical names: each one's shape and
 /// dtype as the program declares them.
@@ -1153,4 +1153,152 @@ fn sdxl_stored(name: &str, at: &[u64]) -> Vec<u64> {
     };
     assert_eq!(at[1] % (k * k), 0, "`{name}` {at:?} is no kernel {k} wide");
     vec![at[0], at[1] / (k * k), k, k]
+}
+
+/// A ControlNet of SDXL and of SD 1.5 by itself, by the names diffusers writes
+/// and by its makers' code's, under `control_model.` or under nothing: all of
+/// it is read, onto every weight of the program's first slot. The release of
+/// the model the slot is in holds none of it.
+#[test]
+fn a_control_by_itself_is_what_a_slot_holds() {
+    for entry in ["sdxl.poem", "sd15.poem"] {
+        for (makers, kept_at) in [(false, ""), (true, "control_model."), (true, "")] {
+            let held = control_spelled(entry, makers, kept_at).written();
+            reads_slot(entry, &["control=2"], &held, "control", "control.0", false);
+        }
+    }
+}
+
+/// A union ControlNet of SDXL, of six kinds of picture and of eight, as its makers write it: a
+/// plain one's weights by diffusers' names, and the part that reads which kind a picture is.
+#[test]
+fn a_union_control_holds_the_part_of_a_slot_others_leave_out() {
+    for kinds in [6, 8] {
+        let mut held = control_spelled("sdxl.poem", false, "");
+        let mut put = |name: &str, shape: &[u64]| {
+            held.put_as(name, shape, "BF16");
+        };
+        let layer = "transformer_layes.0";
+        put("task_embedding", &[kinds, 320]);
+        put(&format!("{layer}.attn.in_proj_weight"), &[960, 320]);
+        put(&format!("{layer}.attn.in_proj_bias"), &[960]);
+        for norm in ["ln_1", "ln_2"] {
+            put(&format!("{layer}.{norm}.weight"), &[320]);
+            put(&format!("{layer}.{norm}.bias"), &[320]);
+        }
+        for (stem, wide, from) in [
+            (format!("{layer}.attn.out_proj"), 320, 320),
+            (format!("{layer}.mlp.c_fc"), 1280, 320),
+            (format!("{layer}.mlp.c_proj"), 320, 1280),
+            ("spatial_ch_projs".into(), 320, 320),
+            ("control_add_embedding.linear_1".into(), 1280, kinds * 256),
+            ("control_add_embedding.linear_2".into(), 1280, 1280),
+        ] {
+            put(&format!("{stem}.weight"), &[wide, from]);
+            put(&format!("{stem}.bias"), &[wide]);
+        }
+        let held = held.written();
+        reads_slot(
+            "sdxl.poem",
+            &["control=2"],
+            &held,
+            "control",
+            "control.0",
+            true,
+        );
+    }
+}
+
+/// A ControlNet of the program `entry`: by its makers' names (`makers`) under
+/// `kept_at`, or by diffusers'.
+fn control_spelled(entry: &str, makers: bool, kept_at: &str) -> Tensors {
+    let (sdxl, at) = (entry == "sdxl.poem", "control.0.");
+    let stems = if sdxl {
+        sdxl_unet_stems(makers)
+    } else {
+        sd15_unet_stems(makers)
+    };
+    let mut stems: Vec<(String, String)> = (stems.into_iter())
+        .map(|(field, name)| {
+            let bare = name.trim_start_matches("model.diffusion_model.");
+            (
+                field.replacen("unet.", at, 1),
+                format!("{kept_at}{}", bare.trim_start_matches("unet.")),
+            )
+        })
+        .collect();
+    let mut put = |field: String, theirs: String, diffusers: String| {
+        let name = if makers { theirs } else { diffusers };
+        stems.push((format!("{at}{field}"), format!("{kept_at}{name}")));
+    };
+    let hint = "controlnet_cond_embedding";
+    // (the convolutions of its picture, and the places its makers' code keeps them in)
+    put(
+        "hint_in".into(),
+        "input_hint_block.0".into(),
+        format!("{hint}.conv_in"),
+    );
+    for i in 0..3 {
+        let block = |of: usize| format!("{hint}.blocks.{of}");
+        put(
+            format!("hint_keep.{i}"),
+            format!("input_hint_block.{}", 4 * i + 2),
+            block(2 * i),
+        );
+        put(
+            format!("hint_halve.{i}"),
+            format!("input_hint_block.{}", 4 * i + 4),
+            block(2 * i + 1),
+        );
+    }
+    put(
+        "hint_out".into(),
+        "input_hint_block.14".into(),
+        format!("{hint}.conv_out"),
+    );
+    for i in 0..if sdxl { 9 } else { 12 } {
+        put(
+            format!("zero_down.{i}"),
+            format!("zero_convs.{i}.0"),
+            format!("controlnet_down_blocks.{i}"),
+        );
+    }
+    put(
+        "zero_mid".into(),
+        "middle_block_out.0".into(),
+        "controlnet_mid_block".into(),
+    );
+
+    let stems = borrowed(&stems);
+    let plain = by_names(&[], &stems);
+    let own: Params = (crate::common::slotted(entry, &["control=1"]).into_iter())
+        .filter(|param| param.placement == poem_ir::ParamPlacement::Slot)
+        .map(|param| (param.name, (param.shape, param.dtype)))
+        .collect();
+    release(&own, |p, path, shape| {
+        (plain(p, path, shape).into_iter())
+            .map(|(name, shape)| {
+                let one_wide = [
+                    "zero_convs",
+                    "middle_block_out",
+                    "controlnet_down_blocks",
+                    "controlnet_mid_block",
+                ];
+                let kernel = name.ends_with(".weight") && shape.len() == 2;
+                let shape = if kernel && path.contains(".hint_") {
+                    vec![shape[0], shape[1] / 9, 3, 3]
+                } else if kernel
+                    && (one_wide.iter().any(|zero| name.contains(zero))
+                        || !sdxl
+                            && (name.ends_with(".proj_in.weight")
+                                || name.ends_with(".proj_out.weight")))
+                {
+                    vec![shape[0], shape[1], 1, 1]
+                } else {
+                    sdxl_stored(&name, &shape)
+                };
+                (name, shape)
+            })
+            .collect()
+    })
 }

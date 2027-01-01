@@ -51,7 +51,8 @@ def stability_names(p, u):
             down_conv[i] = n
             n += 1
     up, n = {}, 0
-    for i, stage in enumerate(u.up_res):
+    # (a ControlNet has no way up)
+    for i, stage in enumerate(getattr(u, "up_res", [])):
         for r in range(len(stage)):
             up[(i, r)] = n
             n += 1
@@ -84,12 +85,13 @@ def stability_names(p, u):
         ),
     )
 
-def _biased(reads, proj, stem):
+def biased(reads, proj, stem):
+    """What is read by a weight and a bias of the name `stem`."""
     reads.read(proj.w, stem + ".weight")
     reads.read(proj.bias, stem + ".bias")
 
-# (a linear, or a convolution of one pixel, as its release stores it)
-def _pointwise(reads, proj, stem):
+def pointwise(reads, proj, stem):
+    """A linear, or a convolution of one pixel, as its release stores it."""
     name = stem + ".weight"
     if len(shape(name, assumed = proj.w.shape)) == 2:
         reads.read(proj.w, name)
@@ -98,42 +100,43 @@ def _pointwise(reads, proj, stem):
     reads.read(proj.bias, stem + ".bias")
 
 def _resnet(reads, r, stem, leaf):
-    _biased(reads, r.norm1, stem + "." + leaf.norm1)
+    biased(reads, r.norm1, stem + "." + leaf.norm1)
     read_conv(reads, r.conv1, stem + "." + leaf.conv1)
-    _biased(reads, r.time_proj, stem + "." + leaf.time_proj)
-    _biased(reads, r.norm2, stem + "." + leaf.norm2)
+    biased(reads, r.time_proj, stem + "." + leaf.time_proj)
+    biased(reads, r.norm2, stem + "." + leaf.norm2)
     read_conv(reads, r.conv2, stem + "." + leaf.conv2)
     if r.shortcut != None:
         read_conv(reads, r.shortcut, stem + "." + leaf.shortcut)
 
 def _transformer(reads, st, stem):
     # Both codebases name what is inside an attention block alike.
-    _biased(reads, st.norm, stem + ".norm")
-    _pointwise(reads, st.proj_in, stem + ".proj_in")
+    biased(reads, st.norm, stem + ".norm")
+    pointwise(reads, st.proj_in, stem + ".proj_in")
     for i, b in enumerate(st.blocks):
         bp = "{}.transformer_blocks.{}.".format(stem, i)
-        _biased(reads, b.norm1, bp + "norm1")
+        biased(reads, b.norm1, bp + "norm1")
         reads.read(b.attn1_q, bp + "attn1.to_q.weight")
         reads.read(b.attn1_k, bp + "attn1.to_k.weight")
         reads.read(b.attn1_v, bp + "attn1.to_v.weight")
-        _biased(reads, b.attn1_out, bp + "attn1.to_out.0")
-        _biased(reads, b.norm2, bp + "norm2")
+        biased(reads, b.attn1_out, bp + "attn1.to_out.0")
+        biased(reads, b.norm2, bp + "norm2")
         reads.read(b.attn2_q, bp + "attn2.to_q.weight")
         reads.read(b.attn2_k, bp + "attn2.to_k.weight")
         reads.read(b.attn2_v, bp + "attn2.to_v.weight")
-        _biased(reads, b.attn2_out, bp + "attn2.to_out.0")
-        _biased(reads, b.norm3, bp + "norm3")
-        _biased(reads, b.ff_in, bp + "ff.net.0.proj")
-        _biased(reads, b.ff_out, bp + "ff.net.2")
-    _pointwise(reads, st.proj_out, stem + ".proj_out")
+        biased(reads, b.attn2_out, bp + "attn2.to_out.0")
+        biased(reads, b.norm3, bp + "norm3")
+        biased(reads, b.ff_in, bp + "ff.net.0.proj")
+        biased(reads, b.ff_out, bp + "ff.net.2")
+    pointwise(reads, st.proj_out, stem + ".proj_out")
 
-def read_unet(reads, u, names):
-    """The U-Net `u`'s weights, each by the name `names` spells it."""
-    _biased(reads, u.time_embed.linear_1, names.time(1))
-    _biased(reads, u.time_embed.linear_2, names.time(2))
+def read_way_down(reads, u, names):
+    """What a U-Net and a ControlNet of it both hold: the embedders, the way
+    down and the middle."""
+    biased(reads, u.time_embed.linear_1, names.time(1))
+    biased(reads, u.time_embed.linear_2, names.time(2))
     if hasattr(u, "add_embed"):
-        _biased(reads, u.add_embed.linear_1, names.add(1))
-        _biased(reads, u.add_embed.linear_2, names.add(2))
+        biased(reads, u.add_embed.linear_1, names.add(1))
+        biased(reads, u.add_embed.linear_2, names.add(2))
     read_conv(reads, u.conv_in, names.conv_in)
 
     for i, (stage_r, stage_a, conv) in enumerate(zip(u.down_res, u.down_attn, u.down_conv)):
@@ -148,6 +151,9 @@ def read_unet(reads, u, names):
     _transformer(reads, u.mid_attn, names.mid_attn)
     _resnet(reads, u.mid_res1, names.mid_res(1), names.resnet)
 
+def read_unet(reads, u, names):
+    """The U-Net `u`'s weights, each by the name `names` spells it."""
+    read_way_down(reads, u, names)
     for i, (stage_r, stage_a, conv) in enumerate(zip(u.up_res, u.up_attn, u.up_conv)):
         for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
             _resnet(reads, res, names.up_res(i, r), names.resnet)
@@ -156,5 +162,5 @@ def read_unet(reads, u, names):
         if conv != None:
             read_conv(reads, conv, names.up_conv(i))
 
-    _biased(reads, u.conv_norm_out, names.norm_out)
+    biased(reads, u.conv_norm_out, names.norm_out)
     read_conv(reads, u.conv_out, names.conv_out)

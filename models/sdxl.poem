@@ -11,7 +11,13 @@
 # text pooled (`meta["conditions"]`); its denoiser reads the picture's
 # `image_size` for its time ids. Read from a diffusers pipeline or a bare
 # UNet.
+#
+# Of `control` (`-a control=1`) it is drawn under that many ControlNets, each
+# laid while it is served from a file of its own (`ztensor import` of one): its
+# reading `control` makes a hint of a picture, and a `denoise` lane under one
+# reads it.
 
+load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "control_unions")
 load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
@@ -49,8 +55,11 @@ def sdxl(c, kv = dtype.bf16):
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     sampling = dict({"steps": 50, "guidance": 5.0, "size": {"width": 1024, "height": 1024}, "timestep_spacing": c.spacing}, **epsilon_solvers(betas))
     at_default = default_size(struct(sampling = sampling), 8)
+    head_dims = [c.head_dim] * len(c.channels)
+    mid_depth = c.transformer_depths[-1]
     s = struct(
-        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, context = c.te1_max_pos, latents_default = at_default),
+        unet = unet(c, head_dims, mid_depth, betas, add_embed_in = c.add_embed_in, context = c.te1_max_pos, latents_default = at_default),
+        control = [control_net(c, head_dims, mid_depth, n, add_embed_in = c.add_embed_in, union = True) for n in range(c.control)],
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,
@@ -85,20 +94,27 @@ def sdxl(c, kv = dtype.bf16):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + (["control", "control_union"] if c.control else []))
         switch("stream", ["context", "latents"])
         clip_skip_switch(clip_skips("split"))
+        for n in range(c.control):
+            switch(control_switch(n), ["off", "on"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te1(reading("text"))
         s.te2(reading("text_2"))
-        s.unet(reading("denoise"))
+        s.unet(reading("denoise"), s.control)
+        if c.control:
+            control_hints(s.control, reading("control"))
+            control_unions(s.control, reading("control_union"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    beside = {"control": control_meta(c, c.control, union = True)} if c.control else {}
     return program(
         s,
         forward,
-        meta = published(c, {
+        slots = control_slots(c.control, union = True),
+        meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
             # is its makers' word, and a deployment serves past it what it
@@ -136,7 +152,7 @@ def sdxl(c, kv = dtype.bf16):
                 ]]},
                 {"input": "pooled", "blocks": [[encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "projected", rows = "end", clip_skip = clip_skips("split"))]]},
             ],
-        }),
+        }, **beside)),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -184,6 +200,8 @@ SIZES = {
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_scale = 0.13025,
+        # The most ControlNets a picture is drawn under (`-a control=1`).
+        control = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

@@ -1,0 +1,87 @@
+# A ControlNet of a latent U-Net (`models/lib/control.poem`) read from a file of
+# its own: by diffusers' names, or by those its makers' code writes.
+
+load("./codec.poem", "read_conv")
+load("./staged.poem", "via")
+load("./unet2d.poem", "biased", "diffusers_names", "pointwise", "read_way_down", "stability_names")
+
+def _union(reads, u, p):
+    """What a union ControlNet reads which kind of picture it is given by. A
+    file of fewer kinds than the program counts is one of as many whose last
+    are never given: zeros."""
+    def as_many(name, axis, wanted):
+        held = shape(name)[axis]
+        if held == wanted[axis]:
+            return src(name)
+        beside = list(wanted)
+        beside[axis] -= held
+        return concat(axis, [src(name), fill(0.0, beside, stored(name))])
+
+    given = p + "control_add_embedding.linear_1"
+    reads.read_expr(u.given.linear_1.w, as_many(given + ".weight", 1, u.given.linear_1.w.shape), names = given + ".weight")
+    reads.read(u.given.linear_1.bias, given + ".bias")
+    biased(reads, u.given.linear_2, p + "control_add_embedding.linear_2")
+    kinds = p + "task_embedding"
+    reads.read_expr(u.kinds, as_many(kinds, 0, u.kinds.shape), names = kinds)
+    # (one layer, its attention's query, key and value in one weight, of which
+    # the last is read: `_union`)
+    at = p + "transformer_layes.0."
+    biased(reads, u.norm1, at + "ln_1")
+    width = u.v.w.shape[0]
+    for w, name in [(u.v.w, at + "attn.in_proj_weight"), (u.v.bias, at + "attn.in_proj_bias")]:
+        reads.read_expr(w, src(name).slice(0, 2 * width, width), names = name)
+    biased(reads, u.out, at + "attn.out_proj")
+    biased(reads, u.norm2, at + "ln_2")
+    biased(reads, u.ff_in, at + "mlp.c_fc")
+    biased(reads, u.ff_out, at + "mlp.c_proj")
+    biased(reads, u.shift, p + "spatial_ch_projs")
+
+def read_control(reads, net):
+    """The ControlNet `net`'s weights: by diffusers' names, or by those of its
+    makers' code, whose file keeps them under `control_model.` or under
+    nothing."""
+    p = "control_model." if has_prefix("control_model.") else ""
+    diffusers = has(p + "controlnet_cond_embedding.conv_in.weight")
+    read_way_down(reads, net, diffusers_names(p) if diffusers else stability_names(p, net))
+    if diffusers:
+        at = p + "controlnet_cond_embedding."
+        first, last = at + "conv_in", at + "conv_out"
+        between = lambda i: "{}blocks.{}".format(at, i)
+        down = lambda i: "{}controlnet_down_blocks.{}".format(p, i)
+        mid = p + "controlnet_mid_block"
+        # (a union, which its makers write by diffusers' names alone)
+        if hasattr(net, "union") and has(p + "task_embedding"):
+            _union(reads, net.union, p)
+    else:
+        # (its convolutions stand among their SiLUs, two places each)
+        at = lambda i: "{}input_hint_block.{}".format(p, 2 * i)
+        first, last = at(0), at(1 + 2 * len(net.hint_keep))
+        between = lambda i: at(1 + i)
+        down = lambda i: "{}zero_convs.{}.0".format(p, i)
+        mid = p + "middle_block_out.0"
+    read_conv(reads, net.hint_in, first)
+    for i, (keep, halve) in enumerate(zip(net.hint_keep, net.hint_halve)):
+        read_conv(reads, keep, between(2 * i))
+        read_conv(reads, halve, between(2 * i + 1))
+    read_conv(reads, net.hint_out, last)
+    for i, zero in enumerate(net.zero_down):
+        pointwise(reads, zero, down(i))
+    pointwise(reads, net.zero_mid, mid)
+
+def _prompt_width():
+    """How wide a prompt the ControlNet being read attends over, which tells
+    the families' apart."""
+    for p in ["", "control_model."]:
+        for name in ["down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight", "input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight"]:
+            if has(p + name):
+                return shape(p + name)[1]
+    return None
+
+def controls(_b, _s, c):
+    """What the slots of the kind `control` are read from
+    (`slots = {"control": controls}`), for the U-Net of the dimensions `c`."""
+    return [checkpoint(
+        "hf",
+        recognizes = lambda chk: _prompt_width() == c.context_dim,
+        extra = via(lambda reads, m: read_control(reads, m.control[0])),
+    )]

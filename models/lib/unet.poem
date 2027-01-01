@@ -5,6 +5,9 @@
 # 0, conditioned on a sinusoidal timestep embedding and, where it has one,
 # an added micro-conditioning embedding.
 #
+# What may add to what the way down hands to the way up is called with it: a
+# ControlNet (`./control.poem`), which is made of the same way down.
+#
 # Each field is named as the importers read it.
 
 load("//lib/elemwise.poem", "residual_add", "sinusoid")
@@ -107,6 +110,102 @@ def unet_grid(channels):
     many halvings divide reaches exactly."""
     return 1 << (len(channels) - 1)
 
+def skips(c):
+    """The channels of each of the values the way down of the dimensions `c`
+    hands to the way up, in the order it makes them."""
+    chs = c.channels
+    widths = [chs[0]]
+    for i, ch in enumerate(chs):
+        widths += [ch] * c.layers_per_block
+        if i + 1 < len(chs):
+            widths.append(ch)
+    return widths
+
+def way_down(c, head_dims, mid_depth):
+    """The fields of a UNet's way down and its middle."""
+    res, attn, down = [], [], []
+    c_prev = c.channels[0]
+    for i, ch in enumerate(c.channels):
+        stage_r, stage_a = [], []
+        for _ in range(c.layers_per_block):
+            stage_r.append(unet_resnet(c_prev, ch, c.time_dim, c.unet_groups, c.unet_eps))
+            stage_a.append(
+                spatial_transformer(ch, c.transformer_depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps)
+                if c.transformer_depths[i] > 0 else None,
+            )
+            c_prev = ch
+        res.append(stage_r)
+        attn.append(stage_a)
+        down.append(conv3d(ch, ch, 9, bias = dtype.f32) if i + 1 < len(c.channels) else None)
+    top = c.channels[-1]
+    return dict(
+        down_res = res,
+        down_attn = attn,
+        down_conv = down,
+        mid_res0 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps),
+        mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps),
+        mid_res1 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps),
+    )
+
+def text_kvs(st, ctx):
+    """The keys and values each block of the spatial transformer `st`, where
+    there is one, reads of the text rows `ctx`."""
+    return [(b.attn2_k(ctx), b.attn2_v(ctx)) for b in st.blocks] if st != None else None
+
+def walk_down(s, x, g, emb, down_kvs, mid_kvs):
+    """`x`, what `conv_in` made on the grid `g`, through the way down and the
+    middle of `s` (`way_down`). Returns the middle's value and its grid, what
+    the way up reads beside it, and each stage's embedding and grid (the up
+    path's stage reads its twin's)."""
+    # (diffusers pads 1 on each side; on the even extents a UNet takes, the
+    # far pad is never read, and padding the near side alone keeps the
+    # out rows a quarter of the in)
+    shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
+    handed, embs, grids = [x], [emb], []
+    for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
+        grids.append(g)
+        for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
+            x = res(x, g, emb)
+            if attn != None:
+                x = attn(x, g, kvs, g)
+            handed.append(x)
+        if dnc != None:
+            emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
+            x, g = dnc(x, g, shape_down)
+            handed.append(x)
+            embs.append(emb)
+    x = s.mid_res0(x, g, emb)
+    x = s.mid_attn(x, g, mid_kvs, grids[-1])
+    return s.mid_res1(x, g, emb), g, handed, embs, grids
+
+def sized_inputs(img_in, add_embed_in):
+    """What a UNet that embeds a micro-conditioning of `add_embed_in` reads for
+    it: each lane's `image_size` and its `pooled` text."""
+    size = img_in.input("image_size", "lane", 2, dtype.f32)
+    return size, img_in.input("pooled", "lane", add_embed_in - 6 * _SIZE_IDS)
+
+# The width of a size's sinusoids.
+_SIZE_IDS = 256
+
+def embedded(s, t, channels, sized = None):
+    """Each lane's embedding of its timestep `t` and, where it reads them, of
+    its size and pooled text (`sized_inputs`)."""
+    temb = s.time_embed(sinusoid(t, channels, 10000.0, True, 1.0).cast())
+    if sized == None:
+        return temb
+    size, pooled = sized
+    h, w = ops.gather.split_cols(size, 1)
+    crop = h * 0.0
+    # (original size, crop's top-left, target size)
+    times = [sinusoid(x, _SIZE_IDS, 10000.0, True, 1.0).cast() for x in [h, w, crop, crop, h, w]]
+    return ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times)))
+
+def on_voxels(img_in, grid, columns):
+    """Each lane's row of `columns` on each of its voxels, through its unpatched
+    token rows."""
+    rows = ops.gather.concat_cols([x.expand_as(img_in).cast() for x in columns])
+    return ops.conv.unpatchify(rows, img_in.token_grid([1, 1, 1]), [1, 1, 1], grid)
+
 def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, latents_default = None):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
@@ -121,44 +220,17 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, la
     256-wide sinusoids of its time ids, the `image_size` (`[height, width]`
     pixels) it is made at, uncropped, at that size. Where `latents_default` is
     given, it is what a lane reads at the program's default size; where
-    `context`, its prompt is
-    that many rows (`rows = n`)."""
+    `context`, its prompt is that many rows (`rows = n`). It is called with the
+    ControlNets it is drawn under (`./control.poem`), each of which adds to what
+    its way down hands over."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
-    # (diffusers pads 1 on each side; on the even extents a UNet takes, the
-    # far pad is never read, and padding the near side alone keeps the
-    # out rows a quarter of the in)
-    shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
     chs = c.channels
     depths = c.transformer_depths
     n_stages = len(chs)
 
-    # Track skip-connection channel widths identically to Diffusers UNet2DConditionModel.
-    skip_chs = [chs[0]]
-    down_res, down_attn, down_conv = [], [], []
-    c_prev = chs[0]
-    for i, ch in enumerate(chs):
-        stage_r, stage_a = [], []
-        for _ in range(c.layers_per_block):
-            stage_r.append(unet_resnet(c_prev, ch, c.time_dim, c.unet_groups, c.unet_eps))
-            stage_a.append(
-                spatial_transformer(ch, depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps)
-                if depths[i] > 0 else None,
-            )
-            c_prev = ch
-            skip_chs.append(ch)
-        down_res.append(stage_r)
-        down_attn.append(stage_a)
-        if i + 1 < n_stages:
-            down_conv.append(conv3d(ch, ch, 9, bias = dtype.f32))
-            skip_chs.append(ch)
-        else:
-            down_conv.append(None)
-
+    down = way_down(c, head_dims, mid_depth)
+    skip_chs = skips(c)
     top = chs[-1]
-    mid_res0 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps)
-    mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps)
-    mid_res1 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps)
-
     up_res, up_attn, up_conv = [], [], []
     c_prev = top
     for i in range(n_stages):
@@ -182,12 +254,9 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, la
         fields["add_embed"] = embedder(add_embed_in, c.time_dim)
     fields.update(
         conv_in = conv3d(c.latent_ch, chs[0], 9, bias = dtype.f32),
-        down_res = down_res,
-        down_attn = down_attn,
-        down_conv = down_conv,
-        mid_res0 = mid_res0,
-        mid_attn = mid_attn,
-        mid_res1 = mid_res1,
+        **down
+    )
+    fields.update(
         up_res = up_res,
         up_attn = up_attn,
         up_conv = up_conv,
@@ -196,79 +265,41 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, la
     )
     s = struct(**fields)
 
-    def forward(s, arm):
+    def forward(s, arm, controls = []):
         ctx_in = arm.on(fact.switch("stream", "context"))
         img_in = arm.on(~fact.switch("stream", "context"))
 
         # Project all text cross-attention K/V on the Tokens unit before entering the Voxel UNet.
         ctx = ctx_in.input("context", "row", c.context_dim, rows = context)
 
-        def project_kvs(st):
-            if st == None:
-                return None
-            out = []
-            for b in st.blocks:
-                out.append((b.attn2_k(ctx), b.attn2_v(ctx)))
-            return out
-
-        down_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.down_attn]
-        mid_kvs = project_kvs(s.mid_attn)
-        up_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.up_attn]
+        down_kvs = [[text_kvs(a, ctx) for a in stage_a] for stage_a in s.down_attn]
+        mid_kvs = text_kvs(s.mid_attn, ctx)
+        up_kvs = [[text_kvs(a, ctx) for a in stage_a] for stage_a in s.up_attn]
 
         grid = img_in.grid()
         t = img_in.input("timestep", "lane", 1, dtype.f32)
-        temb = s.time_embed(sinusoid(t, chs[0], 10000.0, True, 1.0).cast())
-        if add_embed_in != None:
-            ids = 256
-            size = img_in.input("image_size", "lane", 2, dtype.f32)
-            pooled = img_in.input("pooled", "lane", add_embed_in - 6 * ids)
-            h, w = ops.gather.split_cols(size, 1)
-            crop = h * 0.0
-            # (original size, crop's top-left, target size)
-            times = [sinusoid(x, ids, 10000.0, True, 1.0).cast() for x in [h, w, crop, crop, h, w]]
-            temb = ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times)))
-        # (each lane's embedding and timestep on each of its voxels, through
-        # its unpatched token rows: the timestep as two bf16 columns, its
-        # bf16 and what that leaves, so a whole step's count lands exact)
-        cells = img_in.token_grid([1, 1, 1])
-        t = t.expand_as(img_in)
+        sized = sized_inputs(img_in, add_embed_in) if add_embed_in != None else None
+        temb = embedded(s, t, chs[0], sized)
+        under = [net(img_in, ctx, t, sized) for net in controls]
+
+        # (the timestep as two bf16 columns, its bf16 and what that leaves, so
+        # a whole step's count lands exact)
         hi = t.cast()
         lo = (t - hi.cast(dtype.f32)).cast()
-        rows = ops.gather.concat_cols([ops.elemwise.silu(temb).expand_as(img_in).cast(), hi, lo])
-        emb_rows, t = ops.gather.split_cols(ops.conv.unpatchify(rows, cells, [1, 1, 1], grid), c.time_dim)
+        emb_rows, t = ops.gather.split_cols(on_voxels(img_in, grid, [ops.elemwise.silu(temb), hi, lo]), c.time_dim)
         hi, lo = ops.gather.split_cols(t, 1)
         t = hi.cast(dtype.f32) + lo.cast(dtype.f32)
 
         def predict(lat):
-            g, emb = grid, emb_rows
-            x = s.conv_in(lat.cast(), g, shape3)[0]
-            skips = [x]
-            stage_embs = [emb]
-            # (each stage's grid as the down path halved to it: the up path's
-            # stage reads its twin's)
-            stage_grids = []
-
-            for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
-                stage_grids.append(g)
-                for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
-                    x = res(x, g, emb)
-                    if attn != None:
-                        x = attn(x, g, kvs, g)
-                    skips.append(x)
-                if dnc != None:
-                    emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
-                    x, g = dnc(x, g, shape_down)
-                    skips.append(x)
-                    stage_embs.append(emb)
-
-            x = s.mid_res0(x, g, emb)
-            x = s.mid_attn(x, g, mid_kvs, stage_grids[-1])
-            x = s.mid_res1(x, g, emb)
+            x = s.conv_in(lat.cast(), grid, shape3)[0]
+            x, g, handed, stage_embs, stage_grids = walk_down(s, x, grid, emb_rows, down_kvs, mid_kvs)
+            for add in under:
+                x, handed = add(lat, x, handed)
 
             for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
                 u_emb = stage_embs[n_stages - 1 - i]
                 for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
-                    x = ops.gather.concat_cols([x, skips.pop()])
+                    x = ops.gather.concat_cols([x, handed.pop()])
                     x = res(x, g, u_emb)
                     if attn != None:
                         x = attn(x, g, kvs, stage_grids[n_stages - 1 - i])

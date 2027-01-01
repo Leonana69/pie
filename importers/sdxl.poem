@@ -7,6 +7,7 @@
 
 load("./lib/clip_text.poem", "read_clip", "read_open_clip")
 load("./lib/codec.poem", "read_conv", "read_conv_head")
+load("./lib/control.poem", "controls")
 load("./lib/staged.poem", "via")
 load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
 
@@ -159,6 +160,9 @@ def precisions(target, _c):
         "te2.**": target,
         "unet.**": target,
     }
+
+# What is laid in its slots (`models/sdxl.poem`).
+slots = {"control": controls}
 
 # The file that answers for it.
 serves = "latent.wasm"

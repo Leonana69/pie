@@ -1,0 +1,193 @@
+# ControlNets of the latent U-Net (`./unet.poem`): each a copy of its way down
+# and middle that reads a picture of lines, a pose or a depth beside the
+# latents, and whose values are added to what the way down hands to the way up
+# (Zhang et al., arXiv 2302.05543; diffusers' `ControlNetModel`). A union
+# (`_union`) reads many kinds of picture, told of each which it is.
+#
+# A program holds none of their weights: each is a slot (`control_slots`), laid
+# from a file of its own while the program is served.
+
+load("//lib/elemwise.poem", "sinusoid")
+load("//lib/mlp.poem", "quick_gelu")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/unet.poem", "embedded", "embedder", "on_voxels", "skips", "text_kvs", "walk_down", "way_down")
+
+# The channels of the convolutions that read a picture, from its pixels to its
+# latents' grid, each side halved where the channels change.
+_HINT = [16, 32, 96, 256]
+
+# The kinds of picture a union reads, each by the name a request gives it, and
+# its place among those its makers count (xinsir's, in which lines drawn by
+# hand, a line art and Canny's edges are one). A file holds the first so many of
+# `_UNION_ROWS`; the last two, a blurred picture and one with a hole, are no
+# picture to draw by, and are read by nothing here.
+UNION_KINDS = {"pose": 0, "depth": 1, "scribble": 2, "lines": 3, "edges": 3, "normal": 4, "segment": 5}
+_UNION_ROWS = 8
+
+# The width of the sinusoids that say which kinds are given.
+_UNION_IDS = 256
+
+def _union(c):
+    """What a union holds beside a plain ControlNet's weights (diffusers'
+    `ControlNetUnionModel`): an embedding of which kind its picture is
+    (`given`), added to the timestep's, and a shift of that picture's hint
+    (`shift`), which one transformer layer makes of the hint's mean, told its
+    kind (`kinds`). That layer attends over the pictures drawn at once, not
+    over what is read of one (its makers' `nn.MultiheadAttention` takes its
+    first axis, theirs, for the rows), and those of a guided pair are one: a
+    picture attends to itself, and what it reads is its own value (`v`)."""
+    ch = c.channels[0]
+    one = lambda a, b: linear(a, b, dtype.f32, bias = True)
+    return struct(
+        given = embedder(_UNION_ROWS * _UNION_IDS, c.time_dim),
+        kinds = weight([_UNION_ROWS, ch], dtype.f32),
+        norm1 = layernorm(ch, dtype.f32),
+        v = one(ch, ch),
+        out = one(ch, ch),
+        norm2 = layernorm(ch, dtype.f32),
+        ff_in = one(ch, 4 * ch),
+        ff_out = one(4 * ch, ch),
+        shift = one(ch, ch),
+    )
+
+def _union_given(u, kind):
+    """Each lane's embedding of the one kind `kind` its picture is."""
+    given = lambda at: kind.eq(float(at)).select(fill_like(kind, 1.0), fill_like(kind, 0.0))
+    return u.given(ops.gather.concat_cols([sinusoid(given(at), _UNION_IDS, 10000.0, True, 1.0).cast() for at in range(_UNION_ROWS)]))
+
+def _union_shift(u, kind, mean):
+    """The shift of each lane's hint, of the hint's `mean`."""
+    x = mean + ops.gather.embed(kind.cast(dtype.i32), u.kinds, _UNION_ROWS)
+    x = x + u.out(u.v(u.norm1(x)))
+    x = x + u.ff_out(quick_gelu(u.ff_in(u.norm2(x))))
+    return u.shift(x)
+
+def control_switch(n):
+    """The switch that says whether a lane is drawn under the control `n`."""
+    return "control_{}".format(n + 1)
+
+def control_net(c, head_dims, mid_depth, n, add_embed_in = None, union = False):
+    """The ControlNet `n` of the U-Net of the dimensions `c`: that U-Net's way
+    down and middle with weights of its own, the convolutions that read a
+    picture (`hint_*`), and a projection of each value it hands over
+    (`zero_*`). One that may be a `union` has a part (`union`, `_union`) that
+    the file of a plain one leaves out.
+
+    It is called with what its U-Net reads, and a lane whose `control_N` is `on`
+    is drawn under it: by the `control_N_hint` it made of the lane's picture
+    (`control_hints`), as strongly as `control_N_strength`. What that returns
+    adds to the values the way down of the latents it is given made."""
+    one = lambda ch: linear(ch, ch, bias = True)
+    cv = lambda a, b: conv3d(a, b, 9, bias = dtype.f32)
+    chs = c.channels
+    fields = dict(time_embed = embedder(chs[0], c.time_dim))
+    if add_embed_in != None:
+        fields["add_embed"] = embedder(add_embed_in, c.time_dim)
+    fields.update(
+        conv_in = cv(c.latent_ch, chs[0]),
+        hint_in = cv(3, _HINT[0]),
+        hint_keep = [cv(ch, ch) for ch in _HINT[:-1]],
+        hint_halve = [cv(a, b) for a, b in zip(_HINT[:-1], _HINT[1:])],
+        hint_out = cv(_HINT[-1], chs[0]),
+        zero_down = [one(ch) for ch in skips(c)],
+        zero_mid = one(chs[-1]),
+        **way_down(c, head_dims, mid_depth)
+    )
+    if union:
+        fields["union"] = _union(c)
+    s = struct(**fields)
+    name = control_switch(n)
+
+    def forward(s, img_in, ctx, t, sized):
+        on = fact.switch(name, "on")
+        img_in, ctx, t = img_in.on(on), ctx.on(on), t.on(on)
+        down_kvs = [[text_kvs(st, ctx) for st in stage] for stage in s.down_attn]
+        mid_kvs = text_kvs(s.mid_attn, ctx)
+        grid = img_in.grid()
+        temb = embedded(s, t, chs[0], [x.on(on) for x in sized] if sized else None)
+        if union:
+            # (zeros under a plain one)
+            temb = ops.elemwise.add(temb, img_in.input(name + "_given", "lane", c.time_dim))
+        strength = img_in.input(name + "_strength", "lane", 1, dtype.f32)
+        cells = on_voxels(img_in, grid, [ops.elemwise.silu(temb), strength])
+
+        def add(lat, mid, handed):
+            emb, by = ops.gather.split_cols(cells, c.time_dim)
+            hint = img_in.input(name + "_hint", "voxel", chs[0])
+            x = s.conv_in(lat.on(on).cast(), grid, conv([3, 3], [1, 1], [1, 1]))[0]
+            own_mid, _, own, embs, _ = walk_down(s, ops.elemwise.add(x, hint), grid, emb, down_kvs, mid_kvs)
+            # (how strongly, on the voxels of each stage's grid)
+            bys, g = [by], grid
+            for _ in embs[1:]:
+                by, g = ops.conv.avg_down(by, g, [1, 2, 2], 4)
+                bys.append(by)
+
+            def added(value, own, zero, stage):
+                more = zero(own).cast(dtype.f32) * bys[stage].cast(dtype.f32)
+                return merge([(value.on(on).cast(dtype.f32) + more).cast(value.dtype), value.on(~on)])
+
+            # (a stage's downsampler hands over at the next one's grid)
+            stages = [i for i, _ in enumerate(chs) for _ in range(c.layers_per_block + 1)]
+            handed = [added(*of) for of in zip(handed, own, s.zero_down, stages)]
+            return added(mid, own_mid, s.zero_mid, len(chs) - 1), handed
+
+        return add
+
+    return module(s, forward)
+
+def control_slots(count, union = False):
+    """Where a program of `count` ControlNets keeps each (`s.control`) and,
+    where each may be a `union`, the part of it only a union's file holds."""
+    slots = ["control.{}".format(n) for n in range(count)]
+    return slots + ([slot + ".union" for slot in slots] if union else [])
+
+def control_meta(c, count, union = False):
+    """What a program of `count` ControlNets publishes of them
+    (`meta["control"]`): the slot each is laid in, one a picture of a drawing,
+    and what each makes of a picture's pixels (`hint`): how many channels, and
+    the pixels a side of one of its cells. Where each may be a `union`, the
+    `kinds` of picture one reads, by name, and the place of each, and how wide
+    what it is `given` beside its hint is (`control_N_given`)."""
+    stated = {"slots": control_slots(count), "hint": {"channels": c.channels[0], "compression": 1 << (len(_HINT) - 1)}}
+    if union:
+        stated["kinds"] = UNION_KINDS
+        stated["given"] = c.time_dim
+    return stated
+
+def control_hints(controls, arm):
+    """The reading `control`: what each control reads of its picture, the
+    `control_N_hint` a `denoise` lane under it is given at every step. A lane
+    names the control by its switch."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    # (the far pad is never read on an even side)
+    halve = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
+    silu = ops.elemwise.silu
+    for n, net in enumerate(controls):
+        at = arm.on(fact.switch(control_switch(n), "on"))
+        g = at.grid()
+        # (a picture comes in [-1, 1], and a control reads one in [0, 1])
+        x = at.input("pixels", "voxel", 3)
+        x = (x.cast(dtype.f32) * 0.5 + 0.5).cast(x.dtype)
+        x = silu(net.hint_in(x, g, shape3)[0])
+        for keep, down in zip(net.hint_keep, net.hint_halve):
+            x = silu(keep(x, g, shape3)[0])
+            x, g = down(x, g, halve)
+            x = silu(x)
+        output(control_switch(n) + "_hint", net.hint_out(x, g, shape3)[0], grid = g)
+
+def control_unions(controls, arm):
+    """The reading `control_union`: what a union, told the kind of its picture
+    (`control_N_kind`, a place among `UNION_KINDS`), makes of the
+    `control_N_hint` it read of it, given its mean over the hint's cells
+    (`control_N_mean`): `control_N_shift`, added to each cell of the hint a
+    `denoise` lane under it is given; and `control_N_given`, what that lane
+    adds to its timestep's embedding. (A hint is large: whoever runs the lane
+    takes the mean and adds the shift, and no second one is held here.)"""
+    for n, net in enumerate(controls):
+        name = control_switch(n)
+        at = arm.on(fact.switch(name, "on"))
+        # (the lane's one row)
+        kind = at.input(name + "_kind", "row", 1, dtype.i32).cast(dtype.f32).pool("last")
+        mean = at.input(name + "_mean", "lane", net.union.kinds.shape[1], dtype.f32)
+        output(name + "_shift", _union_shift(net.union, kind, mean).cast())
+        output(name + "_given", _union_given(net.union, kind))

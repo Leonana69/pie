@@ -1484,3 +1484,47 @@ fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
          {cured:?}"
     );
 }
+
+/// A program of ControlNets states the slot of each and what it reads a picture into,
+/// and turns each on by a switch that is off where a lane names none; a program
+/// of none holds none of it.
+#[test]
+fn a_program_of_controls_is_told_what_to_draw_by_a_picture() {
+    for size in ["sdxl(size=base_1p0", "sd15(size=base"] {
+        let (alone, two) = (format!("{size})"), format!("{size}, control=2)"));
+        let traced = |entry: &str| {
+            (opened(entry).trace(entry, Platform::Metal, &Knobs::default()))
+                .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+        };
+        let (plain, controlled) = (traced(&alone).facts, traced(&two));
+        // (the denoiser's: a hint is large, and no other reading holds one)
+        let hints = controlled
+            .inputs
+            .iter()
+            .filter(|i| i.name == "control_1_hint");
+        assert_eq!(hints.count(), 1, "{two}");
+        let controlled = controlled.facts;
+        for (switch, case) in [
+            ("reading", "control"),
+            ("control_1", "on"),
+            ("control_2", "off"),
+        ] {
+            assert!(plain.check(switch, case).is_err(), "{alone}: {switch}");
+            (controlled.check(switch, case)).unwrap_or_else(|e| panic!("{two}: {e}"));
+        }
+        assert!(controlled.check("control_3", "on").is_err(), "{two}");
+        assert_eq!(meta(&opened(&alone)).get("control"), None);
+        let control = &meta(&opened(&two))["control"];
+        let slots = ["control.0", "control.1"];
+        assert_eq!(control["slots"], serde_json::json!(slots));
+        // (SDXL's may be a union, whose file holds a part no other does)
+        let sdxl = size.starts_with("sdxl");
+        let parts = ["control.0.union", "control.1.union"];
+        let laid = [&slots[..], if sdxl { &parts } else { &[] }].concat();
+        assert_eq!(opened(&two).slots(), laid);
+        assert_eq!(controlled.check("reading", "control_union").is_ok(), sdxl);
+        assert_eq!(control.get("kinds").is_some(), sdxl);
+        assert_eq!(control["hint"]["channels"], 320);
+        assert_eq!(control["hint"]["compression"], 8);
+    }
+}
