@@ -1,5 +1,5 @@
 //! What a model holds in a slot (`program(..., slots = ...)`), imported by
-//! itself: a ControlNet of a diffusion model. The release its makers wrote is
+//! itself: a ControlNet of a diffusion model, or a VAE beside its own. The release its makers wrote is
 //! landed as the weights of the slot, each by its name within it, in a file a
 //! server lays there (`[slots] folder`). The family's importer reads it
 //! (`slots = {"control": controls}`), so what is laid while the model is served
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use checkpoint::contract::ModelContract;
+use checkpoint::contract::{ModelContract, Visibility};
 use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::Metadata;
 use checkpoint::file::emit::{self, Object};
@@ -46,7 +46,7 @@ pub struct Kind {
     pub reads: fn(&Program, &Metadata) -> Result<Vec<String>>,
 }
 
-const KINDS: &[Kind] = &[crate::control::KIND];
+const KINDS: &[Kind] = &[crate::control::KIND, crate::vae::KIND];
 
 /// The kind of slot what `metadata` describes is laid in; `None` for a model.
 pub fn of(metadata: &Metadata) -> Option<&'static Kind> {
@@ -102,7 +102,8 @@ fn read_by(
 }
 
 /// The program `source`, one of `kind`, is laid in, and how it is read: the one
-/// `spec` names, else the one installed that reads all of it.
+/// `spec` names, else the one installed that reads it. Where several do, and it
+/// says nothing that tells them apart, which is for whoever imports it to say.
 fn read(
     kind: &Kind,
     spec: Option<&SpecTarget>,
@@ -122,14 +123,16 @@ fn read(
         };
         return read.ok_or_else(|| {
             anyhow!(
-                "it is {}, and `{}` is laid none: {} is",
+                "it is {}, and `{}` holds none: it is laid in one of {}",
                 kind.one,
                 arch.file,
-                entries.join(", ")
+                (entries.iter().map(|entry| format!("`{entry}.poem`")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         });
     }
-    let mut misread = Vec::new();
+    let (mut found, mut misread) = (Vec::new(), Vec::new());
     for entry in &entries {
         let program = opened(
             kind,
@@ -138,13 +141,24 @@ fn read(
         )?;
         let read = program.map(|program| read_by(kind, &program, source, metadata));
         match read.transpose() {
-            Ok(read) => {
-                if let Some(read) = read.flatten() {
-                    return Ok(read);
-                }
-            }
+            Ok(read) => found.extend(read.flatten()),
             Err(why) => misread.push(format!("`{entry}`: {why:#}")),
         }
+    }
+    if found.len() > 1 {
+        let readers: Vec<_> = found
+            .iter()
+            .map(|read| format!("`{}`", read.entry))
+            .collect();
+        bail!(
+            "it is {}, and nothing in it says which model it was made for: name one by `--arch`, \
+             of {}",
+            kind.one,
+            readers.join(", ")
+        );
+    }
+    if let Some(read) = found.pop() {
+        return Ok(read);
     }
     bail!(
         "it is {} made for {made_for}, and no model installed reads it: {}",
@@ -243,8 +257,10 @@ fn write(
         .sink(&mut landed)
         .run()
         .map_err(|why| anyhow!("decoding failed: {why}"))?;
-    let mut objects = BTreeMap::new();
-    for tensor in &contract.tensors {
+    let (mut objects, mut written) = (BTreeMap::new(), 0);
+    // (what a weight is computed through is none itself)
+    let weights = (contract.tensors.iter()).filter(|held| held.visibility == Visibility::Public);
+    for tensor in weights {
         let name = &tensor.name;
         let within = (name.strip_prefix(slot.as_str()))
             .and_then(|name| name.strip_prefix('.'))
@@ -259,6 +275,7 @@ fn write(
         let shape = (tensor.shape.iter().flatten())
             .map(|&side| u64::try_from(side))
             .collect::<Result<Vec<_>, _>>()?;
+        written += bytes.len() as u64;
         objects.insert(within, Object::leaf(within, shape, leaf, bytes));
     }
     let objects: Vec<Object<'_>> = objects.into_values().collect();
@@ -279,5 +296,5 @@ fn write(
         |_, _, _| Ok(()),
     )
     .map_err(|why| anyhow!("cannot write {}: {why}", crate::ui::short_path(out)))?;
-    Ok(landed.tensors.values().map(|held| held.len() as u64).sum())
+    Ok(written)
 }

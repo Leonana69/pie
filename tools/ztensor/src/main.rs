@@ -12,6 +12,7 @@ mod left_out;
 mod misnamed;
 mod runs;
 mod slot;
+mod vae;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
