@@ -15,6 +15,7 @@ load("./lib/codec.poem", "read_tensor", "read_wb")
 load("./lib/comfyui.poem", "read_rows")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "at_least_8_bits", "text_encoder")
+load("./lib/upscale.poem", "upscalers")
 load("./qwen35.poem", "read_safetensors")
 
 # What stands before the names of a DiT ComfyUI saves.
@@ -82,6 +83,9 @@ def precisions(target, _c):
         "dit.refiner.**": compute(target),
         "te.**": text_encoder(target),
     }
+
+# What is laid in its slots (`models/moss_image.poem`).
+slots = {"upscaler": upscalers}
 
 # The file that answers for it.
 serves = "latent.wasm"

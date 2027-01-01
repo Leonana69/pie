@@ -11,6 +11,7 @@
 load("../models/anima.poem", "PATCH")
 load("./krea2.poem", "read_te", "read_vae")
 load("./lib/staged.poem", "via")
+load("./lib/upscale.poem", "upscalers")
 
 # What stands before the DiT's names: its trainer's `net.`, ComfyUI's, or
 # nothing.
@@ -103,6 +104,9 @@ def precisions(target, _c):
     # adapter, easily degraded as its makers say.
     wide = ["dit.x_embed.**", "dit.t_embed_*.**", "dit.blocks.*.*_mod.**", "dit.final_mod.**", "dit.proj_out.**", "adapter.**"]
     return {path: compute(target) for path in wide} | {"te.**": compute(target)}
+
+# What is laid in its slots (`models/anima.poem`).
+slots = {"upscaler": upscalers}
 
 def serves(_c):
     """The file that answers for it, and how it reads its VAE."""

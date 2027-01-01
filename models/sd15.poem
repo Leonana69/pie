@@ -21,6 +21,9 @@
 #
 # Of `vaes` (`-a vaes=1`) it holds that many VAEs beside its own, laid the same
 # way: a `vae.decode` or `vae.encode` lane names one by its switch `vae`.
+#
+# Of `upscaler` (`-a upscaler=1`) it holds room for an upscaler, laid the same way:
+# its reading `upscale` makes a picture larger.
 
 load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch")
 load("./lib/look.poem", "look", "look_kvs", "look_meta", "look_of", "look_slots")
@@ -30,6 +33,7 @@ load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
+load("./lib/upscale.poem", "upscale", "upscaler_meta", "upscaler_readings", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "chosen_vae", "vae", "vae_slots")
 
 def sd15(c, kv = None):
@@ -73,6 +77,7 @@ def sd15(c, kv = None):
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
         vae = autoencoder(),
         vaes = [autoencoder() for _ in range(c.vaes)],
+        upscaler = upscalers(c.upscaler),
         tokenizer = CLIP_L_TOKENIZER,
     )
 
@@ -80,7 +85,7 @@ def sd15(c, kv = None):
         # Capture-unit ordering: Tokens (`schedule`, `text`, then the UNet's
         # context K/V projection and its lanes' embeddings) run contiguously
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + look_slots(seen) + (["control"] if c.control else []))
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + upscaler_readings(c.upscaler) + look_slots(seen) + (["control"] if c.control else []))
         switch("stream", ["context", "latents"] + look_slots(seen))
         clip_skip_switch(clip_skips("hidden"))
         for n in range(c.control):
@@ -95,16 +100,19 @@ def sd15(c, kv = None):
         if c.control:
             control_hints(s.control, reading("control"))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     beside = {"control": control_meta(c, c.control)} if c.control else {}
     if seen:
         beside["look"] = look_meta(c, seen, c.mid_transformer_depth, lambda block: not block.startswith(("down_blocks.2.", "mid_block.")))
     if c.vaes:
         beside["vaes"] = {"slots": vae_slots(c.vaes)}
+    beside.update(upscaler_meta(c.upscaler))
     return program(
         s,
         forward,
-        slots = control_slots(c.control) + look_slots(seen) + vae_slots(c.vaes),
+        slots = control_slots(c.control) + look_slots(seen) + vae_slots(c.vaes) + upscaler_slots(c.upscaler),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -182,6 +190,8 @@ SIZES = {
         look = "",
         # The VAEs held beside its own, of which a picture names one (`-a vaes=1`).
         vaes = 0,
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
         # `leading` from step 1.
         beta_start = 0.00085,

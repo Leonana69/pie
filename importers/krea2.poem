@@ -5,6 +5,7 @@
 load("./lib/codec.poem", "read_conv", "read_conv_head", "weight")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "text_encoder")
+load("./lib/upscale.poem", "upscalers")
 
 # The tensors of one weight in the two layouts its releases come in: the
 # makers' own names, which a DiT ComfyUI saves alone has too, and those of its
@@ -229,6 +230,9 @@ def precisions(target, _c):
         "dit.txtfusion.**": compute(target),
         "te.**": text_encoder(target),
     }
+
+# What is laid in its slots (`models/krea2.poem`).
+slots = {"upscaler": upscalers}
 
 def serves(_c):
     """The file that answers for it, and how it reads its VAE."""

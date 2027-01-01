@@ -7,6 +7,10 @@
 # schedule it samples under (shifted by the latent's size and the step count).
 # How a diffusers pipeline (`dit.`, `te.`, `vae.`) is read onto it is
 # `importers/flux2.poem`.
+#
+# Of `upscaler` (`-a upscaler=1`) it holds room for an upscaler, laid while it is
+# served from a file of its own (`ztensor import` of one): its reading `upscale`
+# makes a picture larger.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -16,6 +20,7 @@ load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
+load("./lib/upscale.poem", "upscale", "upscaler_meta", "upscaler_readings", "upscaler_slots", "upscalers")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
 def embedder(dim):
@@ -429,10 +434,11 @@ def flux2(c):
         dit = denoiser(c),
         te = text_encoder(c),
         vae = vae(c),
+        upscaler = upscalers(c.upscaler),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + upscaler_readings(c.upscaler))
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -440,6 +446,8 @@ def flux2(c):
         empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     meta = {
         # The largest picture it serves, in pixels, and the documentation
@@ -470,7 +478,8 @@ def flux2(c):
     }
     if c.text:
         meta["text"] = c.text
-    return program(s, forward, meta = published(c, meta))
+    meta.update(upscaler_meta(c.upscaler))
+    return program(s, forward, slots = upscaler_slots(c.upscaler), meta = published(c, meta))
 
 # How each release reads a prompt: padded out to 512 rows on the right,
 # each pad its tokenizer's `pad` token, the pads' keys masked in its text
@@ -520,6 +529,8 @@ SIZES = {
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
         largest = 2048 * 2048,
         largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 27,
         vocab = 151936,
         dim = 3072,
@@ -579,6 +590,8 @@ SIZES = {
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
         largest = 2048 * 2048,
         largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 27,
         vocab = 151936,
         dim = 4096,
@@ -625,6 +638,8 @@ SIZES = {
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
         largest = 2048 * 2048,
         largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         layers = 30,
         vocab = 131072,
         dim = 6144,

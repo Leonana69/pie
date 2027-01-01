@@ -10,6 +10,7 @@
 load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "text_encoder")
+load("./lib/upscale.poem", "upscalers")
 
 def read_biased(reads, proj, stem):
     reads.read(proj.w, stem + ".weight")
@@ -239,6 +240,9 @@ def precisions(target, c):
     if not c.te_qk_norm:
         return {"te.proj.**": compute(target), "dit.double.*.txt.attn.**": compute(target)}
     return {"te.**": text_encoder(target), "te.proj.**": compute(target)}
+
+# What is laid in its slots (`models/flux2.poem`).
+slots = {"upscaler": upscalers}
 
 # The file that answers for it.
 serves = "latent.wasm"

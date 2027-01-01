@@ -7,6 +7,10 @@
 # (its trained sigmas at a shift of 5). Its unconditional lanes skip a block.
 # `importers/moss_image.poem` reads a release onto it: Base's and SFT's, which
 # differ in their weights alone.
+#
+# Of `upscaler` (`-a upscaler=1`) it holds room for an upscaler, laid while it is
+# served from a file of its own (`ztensor import` of one): its reading `upscale`
+# makes a picture larger.
 
 load("./flux2.poem", "PACK", flux2_vae = "vae")
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
@@ -17,6 +21,7 @@ load("./lib/schedules.poem", "TRAIN_STEPS", "snapped_flow_sigmas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/skips.poem", "skipped", "skipping", "unless")
 load("./lib/text_tokenizers.poem", "MOSS_IMAGE_TOKENIZER")
+load("./lib/upscale.poem", "upscale", "upscaler_meta", "upscaler_readings", "upscaler_slots", "upscalers")
 load("./qwen35.poem", "decoder_layer", qwen35 = "config")
 
 # The channels a token reads: the VAE's 32, a 2x2 square of them.
@@ -176,21 +181,25 @@ def moss_image(c):
         dit = denoiser(c),
         te = text_encoder(encoder_of(c)),
         vae = flux2_vae(c),
+        upscaler = upscalers(c.upscaler),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + upscaler_readings(c.upscaler))
         switch("stream", ["context", "latents"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         snapped_flow_sigmas(reading("schedule"), WIDTH, c.shift, TRAIN_STEPS)
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
+        if c.upscaler:
+            upscale(s.upscaler, reading("upscale"))
 
     return program(
         s,
         forward,
-        meta = published(c, {
+        slots = upscaler_slots(c.upscaler),
+        meta = published(c, upscaler_meta(c.upscaler) | {
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "text": c.text,
             "latent": {
@@ -223,6 +232,8 @@ SIZES = {
         sampling = {"steps": 50, "guidance": 3.0, "size": {"width": 1024, "height": 1024}, "from_picture": {"strength": 0.6, "steps": "exact"}},
         largest = 2048 * 2048,
         largest_source = "OpenMOSS/MOSS-Image USERGUIDE.md: from 0.25M (512x512) to 4M pixels, 1M to 2M advised; its code bounds none",
+        # Whether it holds an upscaler (`-a upscaler=1`).
+        upscaler = 0,
         # The chat template strips a prompt; the tokenizer cuts the whole chat
         # at its end (`encode_prompt`).
         text = {"reading": "text", "clean": ["strip"], "max_tokens": 4096, "cut": "end", "pad": "none"},
