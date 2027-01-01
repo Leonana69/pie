@@ -1209,6 +1209,146 @@ fn a_union_control_holds_the_part_of_a_slot_others_leave_out() {
     }
 }
 
+/// An IP-Adapter and the image encoder it reads a picture by, read together onto the one
+/// slot of a program of that encoder: an attention's keys and values numbered as
+/// diffusers lists a U-Net's.
+#[test]
+fn a_look_and_its_encoder_are_what_a_slot_holds() {
+    // (how many layers each one's attentions have, on the way down and on the way up; and the width of the keys of some, by their numbers)
+    let sdxl = (vec![2, 2, 10, 10], vec![10, 10, 10, 2, 2, 2]);
+    let sd15 = (vec![1; 6], vec![1; 9]);
+    for (entry, encoder, (down, up), keys) in [
+        (
+            "sdxl.poem",
+            "look=bigg",
+            sdxl.clone(),
+            vec![(1, 640), (9, 1280), (121, 1280)],
+        ),
+        (
+            "sdxl.poem",
+            "look=vit_h",
+            sdxl,
+            vec![(109, 640), (139, 1280)],
+        ),
+        (
+            "sd15.poem",
+            "look=vit_h",
+            sd15,
+            vec![(1, 320), (13, 1280), (31, 1280)],
+        ),
+    ] {
+        let held = look_spelled(entry, encoder, &down, &up);
+        for (n, width) in keys {
+            let numbered = format!("ip_adapter.{n}.to_k_ip.weight");
+            let held = held.0.iter().find(|(name, ..)| *name == numbered);
+            let context = if entry == "sdxl.poem" { 2048 } else { 768 };
+            let held = &held.expect("an attention's keys").1;
+            assert_eq!(held, &[width, context], "{entry}: {n}");
+        }
+        reads_slot(entry, &[encoder], &held.written(), "look", "look", true);
+    }
+}
+
+/// The adapter and the encoder of the program `entry` of the look `encoder`, whose
+/// attentions of the ways down and up have so many layers each.
+fn look_spelled(entry: &str, encoder: &str, down: &[u32], up: &[u32]) -> Tensors {
+    let own: Params = (crate::common::slotted(entry, &[encoder]).into_iter())
+        .map(|param| (param.name, (param.shape, param.dtype)))
+        .collect();
+    // (the cross-attentions before each block's first, in their order: the middle's
+    // are the last)
+    let (downs, ups): (u32, u32) = (down.iter().sum(), up.iter().sum());
+    let before = |block: usize| match block.cmp(&down.len()) {
+        std::cmp::Ordering::Less => down[..block].iter().sum::<u32>(),
+        std::cmp::Ordering::Equal => downs + ups,
+        std::cmp::Ordering::Greater => downs + up[..block - down.len() - 1].iter().sum::<u32>(),
+    };
+    let plain = look_stems();
+    release(&own, |_, path, shape| {
+        let path = path.strip_prefix("look.").expect("a weight of the look");
+        let stem = path.strip_suffix(".w").unwrap_or(path);
+        if let Some(read) = stem.strip_prefix("reads.") {
+            let parts: Vec<&str> = read.split('.').collect();
+            let (block, layer): (usize, u32) =
+                (parts[0].parse().unwrap(), parts[1].parse().unwrap());
+            let n = 2 * (before(block) + layer) + 1;
+            let name = format!("ip_adapter.{n}.to_{}_ip.weight", parts[2]);
+            return vec![(name, shape.to_vec())];
+        }
+        let shape = match stem {
+            "vision.stem.proj" => vec![shape[0], 3, 14, 14],
+            _ => shape.to_vec(),
+        };
+        let (stem, leaf) = match stem.strip_suffix(".bias") {
+            Some(stem) => (stem, ".bias"),
+            None => (stem, ".weight"),
+        };
+        if stem == "vision.class_embed" {
+            return vec![("vision_model.embeddings.class_embedding".into(), shape)];
+        }
+        let name = plain.iter().find_map(|(field, name)| {
+            let Some((before, after)) = field.split_once("{}") else {
+                return (*field == stem).then(|| name.to_string());
+            };
+            let layer = stem.strip_prefix(before)?.strip_suffix(after)?;
+            Some(name.replace("{}", layer))
+        });
+        let name = name.unwrap_or_else(|| panic!("nothing is called `{stem}`"));
+        vec![(format!("{name}{leaf}"), shape)]
+    })
+}
+
+/// The weights of a look beside its keys and values, each by what its two files call it.
+fn look_stems() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("proj", "image_proj.proj"),
+        ("norm", "image_proj.norm"),
+        (
+            "vision.stem.proj",
+            "vision_model.embeddings.patch_embedding",
+        ),
+        (
+            "vision.pos_embed",
+            "vision_model.embeddings.position_embedding",
+        ),
+        ("vision.pre_ln", "vision_model.pre_layrnorm"),
+        ("vision.post_ln", "vision_model.post_layernorm"),
+        ("vision.visual_proj", "visual_projection"),
+        (
+            "vision.layers.{}.ln1",
+            "vision_model.encoder.layers.{}.layer_norm1",
+        ),
+        (
+            "vision.layers.{}.ln2",
+            "vision_model.encoder.layers.{}.layer_norm2",
+        ),
+        (
+            "vision.layers.{}.q",
+            "vision_model.encoder.layers.{}.self_attn.q_proj",
+        ),
+        (
+            "vision.layers.{}.k",
+            "vision_model.encoder.layers.{}.self_attn.k_proj",
+        ),
+        (
+            "vision.layers.{}.v",
+            "vision_model.encoder.layers.{}.self_attn.v_proj",
+        ),
+        (
+            "vision.layers.{}.o",
+            "vision_model.encoder.layers.{}.self_attn.out_proj",
+        ),
+        (
+            "vision.layers.{}.fc1",
+            "vision_model.encoder.layers.{}.mlp.fc1",
+        ),
+        (
+            "vision.layers.{}.fc2",
+            "vision_model.encoder.layers.{}.mlp.fc2",
+        ),
+    ]
+}
+
 /// A VAE by itself, which a slot holds beside the model's own: as diffusers and as
 /// Stability's code name its weights, under nothing or where a model's file keeps its own.
 #[test]

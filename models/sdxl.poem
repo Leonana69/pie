@@ -17,10 +17,15 @@
 # reading `control` makes a hint of a picture, and a `denoise` lane under one
 # reads it.
 #
+# Of a `look` (`-a look=bigg`) it reads the look of pictures beside its prompt, by
+# an IP-Adapter laid the same way: its reading `look` makes rows of a picture, and a
+# `denoise` lane of the stream `look` binds them beside each group's prompt.
+#
 # Of `vaes` (`-a vaes=1`) it holds that many VAEs beside its own, laid the same
 # way: a `vae.decode` or `vae.encode` lane names one by its switch `vae`.
 
 load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "control_unions")
+load("./lib/look.poem", "look", "look_kvs", "look_meta", "look_of", "look_slots")
 load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_size", "dtype_named", "published", "sized")
@@ -60,10 +65,12 @@ def sdxl(c, kv = dtype.bf16):
     at_default = default_size(struct(sampling = sampling), 8)
     head_dims = [c.head_dim] * len(c.channels)
     mid_depth = c.transformer_depths[-1]
+    seen = look_of(c.look)
     autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default)
     s = struct(
         unet = unet(c, head_dims, mid_depth, betas, add_embed_in = c.add_embed_in, context = c.te1_max_pos, latents_default = at_default),
         control = [control_net(c, head_dims, mid_depth, n, add_embed_in = c.add_embed_in, union = True) for n in range(c.control)],
+        look = look(c, seen, mid_depth) if seen else None,
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,
@@ -99,8 +106,8 @@ def sdxl(c, kv = dtype.bf16):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + (["control", "control_union"] if c.control else []))
-        switch("stream", ["context", "latents"])
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"] + look_slots(seen) + (["control", "control_union"] if c.control else []))
+        switch("stream", ["context", "latents"] + look_slots(seen))
         clip_skip_switch(clip_skips("split"))
         for n in range(c.control):
             switch(control_switch(n), ["off", "on"])
@@ -108,19 +115,24 @@ def sdxl(c, kv = dtype.bf16):
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te1(reading("text"))
         s.te2(reading("text_2"))
-        s.unet(reading("denoise"), s.control)
+        looks = look_kvs(s.look, c, seen, reading("denoise")) if seen else None
+        s.unet(reading("denoise"), s.control, looks)
+        if seen:
+            s.look(reading("look"))
         if c.control:
             control_hints(s.control, reading("control"))
             control_unions(s.control, reading("control_union"))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     beside = {"control": control_meta(c, c.control, union = True)} if c.control else {}
+    if seen:
+        beside["look"] = look_meta(c, seen, mid_depth, lambda block: block == "up_blocks.0.attentions.1")
     if c.vaes:
         beside["vaes"] = {"slots": vae_slots(c.vaes)}
     return program(
         s,
         forward,
-        slots = control_slots(c.control, union = True) + vae_slots(c.vaes),
+        slots = control_slots(c.control, union = True) + look_slots(seen) + vae_slots(c.vaes),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -209,6 +221,9 @@ SIZES = {
         vae_scale = 0.13025,
         # The most ControlNets a picture is drawn under (`-a control=1`).
         control = 0,
+        # The image encoder of the adapter it reads a picture's look by (`lib/look.poem`'s
+        # `LOOKS`, `-a look=bigg`); none where empty.
+        look = "",
         # The VAEs held beside its own, of which a picture names one (`-a vaes=1`).
         vaes = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled

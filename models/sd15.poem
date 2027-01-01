@@ -15,10 +15,15 @@
 # reading `control` makes a hint of a picture, and a `denoise` lane under one
 # reads it.
 #
+# Of a `look` (`-a look=vit_h`) it reads the look of pictures beside its prompt, by
+# an IP-Adapter laid the same way: its reading `look` makes rows of a picture, and a
+# `denoise` lane of the stream `look` binds them beside each group's prompt.
+#
 # Of `vaes` (`-a vaes=1`) it holds that many VAEs beside its own, laid the same
 # way: a `vae.decode` or `vae.encode` lane names one by its switch `vae`.
 
 load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch")
+load("./lib/look.poem", "look", "look_kvs", "look_meta", "look_of", "look_slots")
 load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
@@ -59,10 +64,12 @@ def sd15(c, kv = None):
     sampling = dict({"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}, **epsilon_solvers(betas))
     at_default = default_size(struct(sampling = sampling), 8)
     head_dims = [ch // heads for ch, heads in zip(c.channels, c.unet_heads)]
+    seen = look_of(c.look)
     autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default)
     s = struct(
         unet = unet(c, head_dims, c.mid_transformer_depth, betas, context = c.te_max_pos, latents_default = at_default),
         control = [control_net(c, head_dims, c.mid_transformer_depth, n) for n in range(c.control)],
+        look = look(c, seen, c.mid_transformer_depth) if seen else None,
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
         vae = autoencoder(),
         vaes = [autoencoder() for _ in range(c.vaes)],
@@ -73,26 +80,31 @@ def sd15(c, kv = None):
         # Capture-unit ordering: Tokens (`schedule`, `text`, then the UNet's
         # context K/V projection and its lanes' embeddings) run contiguously
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + (["control"] if c.control else []))
-        switch("stream", ["context", "latents"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + look_slots(seen) + (["control"] if c.control else []))
+        switch("stream", ["context", "latents"] + look_slots(seen))
         clip_skip_switch(clip_skips("hidden"))
         for n in range(c.control):
             switch(control_switch(n), ["off", "on"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
-        s.unet(reading("denoise"), s.control)
+        looks = look_kvs(s.look, c, seen, reading("denoise")) if seen else None
+        s.unet(reading("denoise"), s.control, looks)
+        if seen:
+            s.look(reading("look"))
         if c.control:
             control_hints(s.control, reading("control"))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
 
     beside = {"control": control_meta(c, c.control)} if c.control else {}
+    if seen:
+        beside["look"] = look_meta(c, seen, c.mid_transformer_depth, lambda block: not block.startswith(("down_blocks.2.", "mid_block.")))
     if c.vaes:
         beside["vaes"] = {"slots": vae_slots(c.vaes)}
     return program(
         s,
         forward,
-        slots = control_slots(c.control) + vae_slots(c.vaes),
+        slots = control_slots(c.control) + look_slots(seen) + vae_slots(c.vaes),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -165,6 +177,9 @@ SIZES = {
         vae_scale = 0.18215,
         # The most ControlNets a picture is drawn under (`-a control=1`).
         control = 0,
+        # The image encoder of the adapter it reads a picture's look by (`lib/look.poem`'s
+        # `LOOKS`, `-a look=vit_h`); none where empty.
+        look = "",
         # The VAEs held beside its own, of which a picture names one (`-a vaes=1`).
         vaes = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled

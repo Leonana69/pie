@@ -1485,6 +1485,58 @@ fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
     );
 }
 
+/// A program of a look reads a picture into rows as wide as its text's, which its denoiser reads
+/// beside the prompt, each at a strength an attention, by keys of a slot. One of none declares
+/// none of it.
+#[test]
+fn a_program_of_a_look_reads_a_picture_beside_its_prompt() {
+    // (the style: SDXL's in the second attention of its first stage up, SD 1.5's in all but
+    // the deepest two down and the middle's)
+    let sdxl = [0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.];
+    let sd15 = [
+        1., 1., 1., 1., 0., 0., 0., 1., 1., 1., 1., 1., 1., 1., 1., 1.,
+    ];
+    for (family, look, width, style, keys) in [
+        ("sdxl(size=base_1p0", "bigg", 2048, sdxl.to_vec(), 70),
+        ("sd15(size=base", "vit_h", 768, sd15.to_vec(), 16),
+    ] {
+        let traced = |entry: &str| {
+            (opened(entry).trace(entry, Platform::Metal, &Knobs::default()))
+                .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+        };
+        let (alone, beside) = (format!("{family})"), format!("{family}, look={look})"));
+        let (plain, looked) = (traced(&alone), traced(&beside));
+        for switch in ["reading", "stream"] {
+            assert!(plain.facts.check(switch, "look").is_err(), "{alone}");
+            (looked.facts.check(switch, "look")).unwrap_or_else(|e| panic!("{beside}: {e}"));
+        }
+        assert_eq!(opened(&beside).slots(), ["look"]);
+        let stated = &meta(&opened(&beside))["look"];
+        assert_eq!(meta(&opened(&alone)).get("look"), None);
+        assert_eq!(stated["slot"], "look");
+        assert_eq!(
+            (&stated["rows"], &stated["width"]),
+            (&4.into(), &width.into())
+        );
+        let of = |name: &str| -> Vec<f64> {
+            (stated["reads"][name].as_array().expect("strengths").iter())
+                .map(|s| s.as_f64().expect("a strength"))
+                .collect()
+        };
+        assert_eq!(of("all"), vec![1.0; style.len()]);
+        assert_eq!(of("style"), style);
+
+        // (a key projection for each cross-attention)
+        let held = (looked.params.iter()).filter(|w| w.name.starts_with("look.reads."));
+        assert_eq!(
+            held.filter(|w| w.name.trim_end_matches(".w").ends_with(".k"))
+                .count(),
+            keys
+        );
+        assert!((plain.params.iter()).all(|w| !w.name.starts_with("look.")));
+    }
+}
+
 /// A program of a VAE beside its own takes one by its `vae` switch, its own where a lane
 /// names none: another of its own's very weights, in a slot its meta states. One of none
 /// declares no such switch.

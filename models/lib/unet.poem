@@ -6,7 +6,8 @@
 # an added micro-conditioning embedding.
 #
 # What may add to what the way down hands to the way up is called with it: a
-# ControlNet (`./control.poem`), which is made of the same way down.
+# ControlNet (`./control.poem`), which is made of the same way down. So is what
+# its cross-attentions read beside the text: a picture's look (`./look.poem`).
 #
 # Each field is named as the importers read it.
 
@@ -52,7 +53,9 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps):
 
 def transformer_block(ch, head_dim, context_dim, eps):
     """BasicTransformerBlock: self-attention, text cross-attention and a
-    GeGLU FFN."""
+    GeGLU FFN. Where it is given the keys and values of a look beside the
+    text's, its cross-attention's query reads those too, and what the two read
+    is added."""
     inter = 4 * ch
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
@@ -76,8 +79,11 @@ def transformer_block(ch, head_dim, context_dim, eps):
         o1 = ops.attention(s.attn1_q(h1), s.attn1_k(h1), s.attn1_v(h1), head_dim, sm_scale, grid = at)
         x = residual_add(s.attn1_out(o1), x)
 
-        h2 = s.norm2(x)
-        o2 = ops.attention(s.attn2_q(h2), kv_ctx[0], kv_ctx[1], head_dim, sm_scale, grid = at)
+        q = s.attn2_q(s.norm2(x))
+        o2 = ops.attention(q, kv_ctx[0], kv_ctx[1], head_dim, sm_scale, grid = at)
+        if len(kv_ctx) > 2:
+            # (a group of no look has no such rows, and reads zeros)
+            o2 = residual_add(ops.attention(q, kv_ctx[2], kv_ctx[3], head_dim, sm_scale, grid = at), o2)
         x = residual_add(s.attn2_out(o2), x)
 
         val, gate = ops.gather.split_cols(s.ff_in(s.norm3(x)), inter)
@@ -109,6 +115,16 @@ def unet_grid(channels):
     reads its groups' bounds at each stage's grid, which only a side that
     many halvings divide reaches exactly."""
     return 1 << (len(channels) - 1)
+
+def attention_blocks(c, mid_depth):
+    """The attention blocks of the UNet of the dimensions `c`, in the order it
+    reads its text (down, middle, up): each one's name in diffusers, its
+    channels and its depth."""
+    n = len(c.channels)
+    down = [("down_blocks.{}.attentions.{}".format(i, r), c.channels[i], c.transformer_depths[i]) for i in range(n) if c.transformer_depths[i] > 0 for r in range(c.layers_per_block)]
+    rev = lambda i: n - 1 - i
+    up = [("up_blocks.{}.attentions.{}".format(i, r), c.channels[rev(i)], c.transformer_depths[rev(i)]) for i in range(n) if c.transformer_depths[rev(i)] > 0 for r in range(c.layers_per_block + 1)]
+    return down + [("mid_block.attentions.0", c.channels[-1], mid_depth)] + up
 
 def skips(c):
     """The channels of each of the values the way down of the dimensions `c`
@@ -222,7 +238,9 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, la
     given, it is what a lane reads at the program's default size; where
     `context`, its prompt is that many rows (`rows = n`). It is called with the
     ControlNets it is drawn under (`./control.poem`), each of which adds to what
-    its way down hands over."""
+    its way down hands over, and with the keys and values its cross-attentions
+    read of a picture's look (`./look.poem`), those of each block of each of its
+    `attention_blocks`."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     chs = c.channels
     depths = c.transformer_depths
@@ -265,16 +283,24 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, la
     )
     s = struct(**fields)
 
-    def forward(s, arm, controls = []):
+    def forward(s, arm, controls = [], looks = None):
         ctx_in = arm.on(fact.switch("stream", "context"))
-        img_in = arm.on(~fact.switch("stream", "context"))
+        img_in = arm.on(fact.switch("stream", "latents"))
 
         # Project all text cross-attention K/V on the Tokens unit before entering the Voxel UNet.
         ctx = ctx_in.input("context", "row", c.context_dim, rows = context)
 
-        down_kvs = [[text_kvs(a, ctx) for a in stage_a] for stage_a in s.down_attn]
-        mid_kvs = text_kvs(s.mid_attn, ctx)
-        up_kvs = [[text_kvs(a, ctx) for a in stage_a] for stage_a in s.up_attn]
+        seen = list(looks or [])
+
+        def read_by(st):
+            kvs = text_kvs(st, ctx)
+            if kvs == None or looks == None:
+                return kvs
+            return [text + look for text, look in zip(kvs, seen.pop(0))]
+
+        down_kvs = [[read_by(a) for a in stage_a] for stage_a in s.down_attn]
+        mid_kvs = read_by(s.mid_attn)
+        up_kvs = [[read_by(a) for a in stage_a] for stage_a in s.up_attn]
 
         grid = img_in.grid()
         t = img_in.input("timestep", "lane", 1, dtype.f32)
