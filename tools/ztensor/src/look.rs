@@ -15,6 +15,7 @@ pub const KIND: Kind = Kind {
     one: "an IP-Adapter",
     none: "no IP-Adapter",
     with: Some("the image encoder it reads a picture by"),
+    alike: false,
     opens: |metadata| Arg::Str(encoder_of(metadata).map_or("", |it| it.argument).into()),
     is: is_adapter,
     plain,

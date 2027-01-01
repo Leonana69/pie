@@ -1,6 +1,6 @@
 //! What a model holds in a slot (`program(..., slots = ...)`), imported by
-//! itself: a ControlNet of a diffusion model, an IP-Adapter, or a VAE beside
-//! its own. The release its makers wrote is
+//! itself: a ControlNet of a diffusion model, an IP-Adapter, a VAE beside its
+//! own, or an upscaler. The release its makers wrote is
 //! landed as the weights of the slot, each by its name within it, in a file a
 //! server lays there (`[slots] folder`). The family's importer reads it
 //! (`slots = {"control": controls}`), so what is laid while the model is served
@@ -38,6 +38,9 @@ pub struct Kind {
     /// What a release of one is read together with, another file that `--parts`
     /// names; `None` where it is whole by itself.
     pub with: Option<&'static str>,
+    /// Whether every program that holds one holds the same, so that a file of it
+    /// is laid in any.
+    pub alike: bool,
     /// The value of that argument that opens one for a release.
     pub opens: fn(&Metadata) -> Arg,
     /// Whether a release is one by itself, or something of its kind: no model
@@ -52,7 +55,12 @@ pub struct Kind {
     pub reads: fn(&Program, &Metadata) -> Result<Vec<String>>,
 }
 
-const KINDS: &[Kind] = &[crate::control::KIND, crate::look::KIND, crate::vae::KIND];
+const KINDS: &[Kind] = &[
+    crate::control::KIND,
+    crate::look::KIND,
+    crate::upscaler::KIND,
+    crate::vae::KIND,
+];
 
 /// The kind of slot what `metadata` describes is laid in; `None` for a model.
 pub fn of(metadata: &Metadata) -> Option<&'static Kind> {
@@ -145,6 +153,9 @@ fn read(
     }
     let (mut found, mut misread) = (Vec::new(), Vec::new());
     for entry in &entries {
+        if kind.alike && !found.is_empty() {
+            break;
+        }
         let program = opened(
             kind,
             metadata,
@@ -238,7 +249,11 @@ pub fn import(
         true => String::new(),
         false => format!(" (its `kind` {})", read.reads.join(", ")),
     };
-    let what = format!("{}, {} of `{}`{many}", source.name, kind.one, read.entry);
+    let of = match kind.alike {
+        true => String::new(),
+        false => format!(" of `{}`", read.entry),
+    };
+    let what = format!("{}, {}{of}{many}", source.name, kind.one);
     if args.dry_run {
         return Ok(Outcome::noop(format!(
             "dry run: would import {what} to {to}"
@@ -292,7 +307,7 @@ fn write(
     }
     let objects: Vec<Object<'_>> = objects.into_values().collect();
     let pointers = Pointers {
-        poem: Some(Arch::new(&read.entry, Args::new()).pointer()),
+        poem: (!kind.alike).then(|| Arch::new(&read.entry, Args::new()).pointer()),
         driver: None,
         slot: Some(SlotPointer {
             kind: kind.name.to_string(),

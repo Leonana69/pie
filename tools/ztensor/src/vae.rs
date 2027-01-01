@@ -14,6 +14,7 @@ pub const KIND: Kind = Kind {
     one: "a VAE",
     none: "no VAE",
     with: None,
+    alike: false,
     opens: |_| Arg::Int(1),
     is: is_vae,
     plain,

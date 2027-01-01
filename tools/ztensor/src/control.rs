@@ -17,6 +17,7 @@ pub const KIND: Kind = Kind {
     one: "a ControlNet",
     none: "no ControlNet",
     with: None,
+    alike: false,
     opens: |_| Arg::Int(1),
     is: is_control,
     plain,

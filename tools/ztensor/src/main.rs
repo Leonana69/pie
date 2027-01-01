@@ -13,6 +13,7 @@ mod look;
 mod misnamed;
 mod runs;
 mod slot;
+mod upscaler;
 mod vae;
 
 use std::io::{BufRead, Write};
