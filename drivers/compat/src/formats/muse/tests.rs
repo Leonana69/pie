@@ -123,7 +123,12 @@ fn a_spark_reply_is_read_by_its_recipients() {
             format!(" to=self<|message|>The time. to=now{call}"),
             said(&format!("The time. to=now{call}"), ""),
         ),
-    ] as [(String, _); 4]
+        (
+            " to=self<|message|>Think. to=developer<|message|>Hidden. to=user<|message|>Done."
+                .into(),
+            said("Think. ", "Done."),
+        ),
+    ] as [(String, _); 5]
     {
         assert_eq!(read_reply(&reply, true, vec!["{}".into()]), want, "{reply}");
     }

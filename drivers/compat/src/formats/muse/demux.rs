@@ -145,10 +145,9 @@ impl Demux {
 
     /// Whether the text held back is an unmarked non-tool header.
     fn headed(&self) -> bool {
-        matches!(
-            self.held.trim_end(),
-            "to=self" | "to=user" | "to=commentary"
-        )
+        let header = self.held.trim_end();
+        matches!(header, "to=self" | "to=user" | "to=commentary")
+            || self.spark && header == "to=developer"
     }
 
     /// What a message is, by its header (`assistant to=user`).
