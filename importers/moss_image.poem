@@ -3,17 +3,27 @@
 # FLUX.2 VAE under `dit.`, `te.` and `vae.`, recognized by the modulation its
 # blocks share. Its text encoder's vision tower, which reads no prompt, is
 # passed over, and so are the rotary bands, which the program works out.
+# A DiT ComfyUI saves is read too, under `dit.model.diffusion_model.`: its
+# blocks' q, k and v are one tensor, and its blocks' projections may be
+# ComfyUI's rotated int8. Alone in its file, it comes with a text encoder as
+# transformers saves the whole model (`te.model.language_model.`).
 # Read against, by its configs and every tensor's name and shape:
 #   5b  OpenMOSS-Team/MOSS-Image-SFT@f972bd4b, OpenMOSS-Team/MOSS-Image-Base@85975793
 
 load("./flux2.poem", "read_vae")
 load("./lib/codec.poem", "read_tensor", "read_wb")
+load("./lib/comfyui.poem", "read_rows")
 load("./lib/staged.poem", "via")
 load("./lib/stored.poem", "at_least_8_bits", "text_encoder")
 load("./qwen35.poem", "read_safetensors")
 
-def read_dit(b, d):
-    at = lambda leaf: "dit." + leaf
+# What stands before the names of a DiT ComfyUI saves.
+COMFY = "dit.model.diffusion_model."
+
+def read_dit(b, d, p, comfy):
+    """The DiT `d`, its tensors under `p`, as ComfyUI saves them where
+    `comfy`."""
+    at = lambda leaf: p + leaf
     for x, stem in [
         (d.x_embed, "video_embedder"),
         (d.context_embed, "text_embedder.proj"),
@@ -32,29 +42,36 @@ def read_dit(b, d):
         read_norms(b, w, n)
     for l, w in enumerate(d.blocks):
         n = lambda leaf: at("layers.{}.{}".format(l, leaf))
-        for x, leaf in [(w.q, "q"), (w.k, "k"), (w.v, "v"), (w.o, "o"), (w.up_gate, "ffn_up_gate"), (w.down, "ffn_down")]:
-            read_tensor(b, x, n("proj.{}.weight".format(leaf)))
+        attends = [([w.q, w.k, w.v], "qkv")] if comfy else [([w.q], "q"), ([w.k], "k"), ([w.v], "v")]
+        for legs, leaf in attends + [([w.o], "o"), ([w.up_gate], "ffn_up_gate"), ([w.down], "ffn_down")]:
+            read_rows(b, legs, n("proj.{}.weight".format(leaf)))
         read_norms(b, w, n)
 
 def read_norms(b, w, n):
     for x in ["norm1", "norm2", "q_norm", "k_norm"]:
         read_tensor(b, getattr(w, x).w, n(x + ".weight"))
 
-def read(b, s):
-    read_dit(b, s.dit)
-    read_safetensors(b, s.te, "te.language_model.", None, False)
-    via(lambda reads, s: read_vae(reads, s.vae))(b, s)
+def layout(p, comfy):
+    def read(b, s):
+        read_dit(b, s.dit, p, comfy)
+        whole = "te.model.language_model."
+        read_safetensors(b, s.te, whole if has(whole + "embed_tokens.weight") else "te.language_model.", None, False)
+        via(lambda reads, s: read_vae(reads, s.vae))(b, s)
+
+    return checkpoint(
+        "hf",
+        recognizes = lambda checkpoint: has(p + "shared_block_modulation.weight"),
+        extra = read,
+    )
 
 def checkpoints(b, s, _c):
-    """The format a release is read in."""
-    b.passes_over("te.visual.")
-    b.passes_over("dit.rope.")
-    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
-    return [checkpoint(
-        "hf",
-        recognizes = lambda checkpoint: has("dit.shared_block_modulation.weight"),
-        extra = read,
-    )]
+    """The formats a release is read in."""
+    for passed in ["te.visual.", "te.model.visual.", "dit.rope.", COMFY + "rope."]:
+        b.passes_over(passed)
+    # A DiT saved alone comes with no tokenizer; its text encoder reads Qwen
+    # 3.5's, which pie ships (`importers/tokenizers/qwen35`).
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen35/tokenizer.json"])
+    return [layout("dit.", False), layout(COMFY, True)]
 
 def precisions(target, _c):
     """What of the family is stored otherwise than an import stores it."""

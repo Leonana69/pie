@@ -2,7 +2,7 @@
 //! makers' names and after ComfyUI's prefix, with its text encoder and its VAE each a file near it
 //! (`checkpoint::file::pieces`). Each is read whole, as its diffusers pipeline is.
 
-use crate::common::{Dtype, Release, reads_whole_but};
+use crate::common::{Dtype, Release, lands, reads_whole, reads_whole_but};
 
 /// Krea 2 as ComfyUI's three files store it: its denoiser one file, under ComfyUI's own prefix or
 /// none. The last layer of its text encoder, and the norm after it, are past what it reads.
@@ -456,4 +456,187 @@ fn flux2_vae_of_its_makers(t: &mut crate::common::Tensors, stages: [usize; 4]) {
             conv(t, &format!("decoder.up.{i}.upsample.conv"), to, to, 3);
         }
     }
+}
+
+/// MOSS-Image as OpenMOSS' diffusers pipeline stores it, narrow and few blocks deep: its blocks'
+/// up and gate sides one tensor, its text encoder a `Qwen3_5Model`, its VAE's decoder narrower
+/// than its encoder.
+#[test]
+fn moss_image() {
+    reads_whole(
+        "moss_image.poem",
+        &MOSS_IMAGE,
+        &moss_image_release(false, false),
+    );
+}
+
+/// Its denoiser as ComfyUI saves it, in the pipeline's place: q, k and v one tensor, and the
+/// blocks' projections its rotated int8, how each is quantized noted beside it.
+#[test]
+fn moss_image_saved_by_comfyui() {
+    let note = |name: &str| name.ends_with(".comfy_quant") || name.ends_with("attention.config");
+    let release = moss_image_release(true, false);
+    reads_whole_but("moss_image.poem", &MOSS_IMAGE, &release, note);
+}
+
+/// A tune ComfyUI saves, alone in its file, with the text encoder of a whole Qwen 3.5 in a file
+/// of its own.
+#[test]
+fn moss_image_in_files_of_their_own() {
+    let note = |name: &str| name.ends_with(".comfy_quant") || name.ends_with("attention.config");
+    let release = moss_image_release(true, true);
+    reads_whole_but("moss_image.poem", &MOSS_IMAGE, &release, note);
+}
+
+/// ComfyUI's rotated int8 lands turned back: a row of one code lands as that row of the turn,
+/// which is +-1/16, minus once for each base-4 digit the row's place and the column's sum to 3
+/// in (comfy-kitchen's `_build_hadamard`), times the code and the row's scale.
+#[test]
+fn comfyui_s_rotated_int8_lands_turned_back() {
+    let (rows, turn) = (3 * 256usize, 256usize);
+    let place = |row: usize| (row * 37 + 5) % turn;
+    let scale = |row: usize| if row.is_multiple_of(2) { 0.5f32 } else { 0.25 };
+    let mut codes = vec![0u8; rows * turn];
+    for row in 0..rows {
+        codes[row * turn + place(row)] = if row.is_multiple_of(3) {
+            64
+        } else {
+            -64i8 as u8
+        };
+    }
+    let stem = "dit.model.diffusion_model.layers.0.proj.qkv.weight";
+    let scales: Vec<u8> = (0..rows).flat_map(|row| scale(row).to_le_bytes()).collect();
+    let release = moss_image_release(true, false)
+        .holding(stem, &codes)
+        .holding(&format!("{stem}_scale"), &scales);
+    let legs = ["dit.blocks.0.q", "dit.blocks.0.k", "dit.blocks.0.v"];
+    let landed = lands("moss_image.poem", &MOSS_IMAGE, &release, &legs).concat();
+    let got: Vec<f32> = (landed.as_chunks::<2>().0.iter())
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+        .collect();
+    assert_eq!(got.len(), rows * turn);
+    for (at, &got) in got.iter().enumerate() {
+        let (row, col) = (at / turn, at % turn);
+        let threes = (0..4).filter(|d| (place(row) >> (2 * d) & 3) + (col >> (2 * d) & 3) == 3);
+        let sign = if threes.count().is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        let code = if row.is_multiple_of(3) { 64.0 } else { -64.0 };
+        let want = sign * code * scale(row) / 16.0;
+        assert!(got == want, "row {row} column {col}: {got}, not {want}");
+    }
+}
+
+const MOSS_IMAGE: [&str; 8] = [
+    "size=5b",
+    "blocks=2",
+    "dim=256",
+    "heads=2",
+    "inter=512",
+    "context_in=1024",
+    "encoder=d0p8b",
+    "encoder_layers=4",
+];
+
+/// A release of [`MOSS_IMAGE`], its denoiser as its pipeline stores it or, `comfy`, as ComfyUI
+/// saves it, its text encoder the pipeline's or, `alone`, that of a whole model.
+fn moss_image_release(comfy: bool, alone: bool) -> Release {
+    let (dim, inter, head, te, te_inter) = (256, 512, 128, 1024, 3584);
+    let mut t = crate::common::Tensors::new(if comfy {
+        "dit.model.diffusion_model."
+    } else {
+        "dit."
+    });
+    t.biased("video_embedder", dim, 128);
+    t.biased("text_embedder.proj", dim, te);
+    for i in 0..2 {
+        let s = format!("text_embedder.blocks.{i}.");
+        for (norm, width) in [
+            ("norm1", dim),
+            ("norm2", dim),
+            ("q_norm", head),
+            ("k_norm", head),
+        ] {
+            t.put(format!("{s}{norm}.weight"), &[width]);
+            t.put(format!("layers.{i}.{norm}.weight"), &[width]);
+        }
+        t.biased(format!("{s}qkv"), 3 * dim, dim);
+        t.biased(format!("{s}proj"), dim, dim);
+        t.biased(format!("{s}ffn_gate"), inter, dim);
+        t.biased(format!("{s}ffn_up"), inter, dim);
+        t.biased(format!("{s}ffn_down"), dim, inter);
+        if comfy {
+            for (leg, out, inp) in [
+                ("qkv", 3 * dim, dim),
+                ("o", dim, dim),
+                ("ffn_up_gate", 2 * inter, dim),
+                ("ffn_down", dim, inter),
+            ] {
+                let s = format!("layers.{i}.proj.{leg}");
+                t.put_as(format!("{s}.weight"), &[out, inp], Dtype::I8);
+                t.put_as(format!("{s}.weight_scale"), &[out, 1], Dtype::F32);
+                t.put_as(format!("{s}.comfy_quant"), &[72], Dtype::U8);
+            }
+            t.put_as(
+                format!("layers.{i}.comfy_attention.config"),
+                &[35],
+                Dtype::U8,
+            );
+        } else {
+            for leg in ["q", "k", "v", "o"] {
+                t.linear(format!("layers.{i}.proj.{leg}"), dim, dim);
+            }
+            t.linear(format!("layers.{i}.proj.ffn_up_gate"), 2 * inter, dim);
+            t.linear(format!("layers.{i}.proj.ffn_down"), dim, inter);
+        }
+    }
+    t.biased("time_embedding.0", dim, 256);
+    t.biased("time_embedding.2", dim, dim);
+    t.biased("shared_block_modulation", 6 * dim, dim);
+    t.put("final_norm_video.weight", &[dim]);
+    t.biased("video_head_modulation", 2 * dim, dim);
+    t.linear("final_linear_video", 128, dim);
+
+    t.under(if alone {
+        "te.model.language_model."
+    } else {
+        "te.language_model."
+    });
+    t.linear("embed_tokens", 248_320, te);
+    t.put("norm.weight", &[te]);
+    for l in 0..4 {
+        let s = format!("layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[te]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[te]);
+        t.linear(format!("{s}mlp.gate_proj"), te_inter, te);
+        t.linear(format!("{s}mlp.up_proj"), te_inter, te);
+        t.linear(format!("{s}mlp.down_proj"), te, te_inter);
+        if l == 3 {
+            t.linear(format!("{s}self_attn.q_proj"), 2 * 8 * 256, te);
+            t.linear(format!("{s}self_attn.k_proj"), 2 * 256, te);
+            t.linear(format!("{s}self_attn.v_proj"), 2 * 256, te);
+            t.linear(format!("{s}self_attn.o_proj"), te, 8 * 256);
+            t.put(format!("{s}self_attn.q_norm.weight"), &[256]);
+            t.put(format!("{s}self_attn.k_norm.weight"), &[256]);
+        } else {
+            let g = format!("{s}linear_attn.");
+            t.linear(format!("{g}in_proj_qkv"), 6144, te);
+            t.linear(format!("{g}in_proj_z"), 2048, te);
+            t.linear(format!("{g}in_proj_b"), 16, te);
+            t.linear(format!("{g}in_proj_a"), 16, te);
+            t.conv1d(format!("{g}conv1d"), 6144, 1, 4, false);
+            t.put(format!("{g}dt_bias"), &[16]);
+            t.put_as(format!("{g}A_log"), &[16], Dtype::F32);
+            let kept = if alone { Dtype::F32 } else { Dtype::BF16 };
+            t.put_as(format!("{g}norm.weight"), &[128], kept);
+            t.linear(format!("{g}out_proj"), te, 2048);
+        }
+    }
+
+    let mut t = t.at(Dtype::F32);
+    t.under("vae.");
+    flux2_vae(&mut t, [128, 256, 512, 512], [96, 192, 384, 384]);
+    t.release()
 }
