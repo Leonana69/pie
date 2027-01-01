@@ -5,11 +5,13 @@ use daemon::ui;
 mod bands;
 mod beside;
 mod check;
+mod control;
 mod facts;
 mod import;
 mod left_out;
 mod misnamed;
 mod runs;
+mod slot;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};

@@ -389,6 +389,15 @@ fn run_as(mut args: ImportOptions, observer: &mut dyn Observer, how: &str) -> Re
             return run_as(args, observer, crate::beside::BY_FILES);
         }
     };
+    // What a model's slot is laid from is no checkpoint of a model: it is read
+    // for the one it is laid in.
+    if (metadata.files.iter()).all(|file| file.format != CheckpointFormat::Zt)
+        && let Some(kind) = crate::slot::of(&metadata)
+    {
+        let opened = source.open(files.as_deref())?;
+        let spec = as_stored.as_ref();
+        return crate::slot::import(kind, &args, spec, &source, &opened, &metadata);
+    }
     if files.is_none()
         && metadata
             .files

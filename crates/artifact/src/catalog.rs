@@ -330,6 +330,25 @@ pub fn entries() -> Vec<String> {
     stems
 }
 
+/// The entries whose importer reads what a slot of `kind` is laid from
+/// (`slots = {"control": controls}`, [`poem::star::Program::import_slot`]).
+#[must_use]
+pub fn entries_laying(kind: &str) -> Vec<String> {
+    let dirs = importers();
+    let quoted = format!("\"{kind}\":");
+    let mut stems = entries();
+    stems.retain(|stem| {
+        let file = (dirs.iter())
+            .map(|dir| dir.join(format!("{stem}.poem")))
+            .find(|file| file.is_file());
+        let text = file.and_then(|file| std::fs::read_to_string(file).ok());
+        text.is_some_and(|text| {
+            (text.lines()).any(|line| line.starts_with("slots = {") && line.contains(&quoted))
+        })
+    });
+    stems
+}
+
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
 /// GGUF, `source` opened and `metadata` described), serving it as stored, of
 /// those shipped or overlaid: told by its tensors' names and shapes, and, among
