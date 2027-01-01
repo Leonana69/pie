@@ -3,6 +3,8 @@ pub mod diffusers;
 pub mod emit;
 pub mod formats;
 mod lanes;
+#[cfg(feature = "import")]
+pub mod pieces;
 pub mod read;
 pub mod serve;
 pub mod snapshot;

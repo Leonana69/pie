@@ -1,9 +1,10 @@
 //! Local checkpoint, `.zt` artifact, or adapter compatibility checking (`ztensor families`, `ztensor check`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use checkpoint::file::pieces::Pieces;
 use runtime::engine::load::Platform;
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,9 @@ pub struct Checked {
     pub base: Option<String>,
     /// An adapter's facts.
     pub adapter: Option<Adapter>,
+    /// What the model is read with, where the source is only what draws in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
 }
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
@@ -223,9 +227,18 @@ pub fn check(source: &str, engine: Engine, arch: Option<&runtime::arch::Arch>) -
     if runtime::adapters::Adapter::is_one(path) {
         return Ok(adapter(source, path, engine, arch));
     }
+    let checkpoint = |ext: &std::ffi::OsStr| {
+        ["safetensors", "gguf"]
+            .iter()
+            .any(|held| ext.eq_ignore_ascii_case(held))
+    };
+    if path.is_file() && path.extension().is_some_and(checkpoint) {
+        return Ok(model(source, path, engine, arch));
+    }
     if !path.is_dir() {
         bail!(
-            "{source}: expected a local checkpoint/adapter directory, `.zt` artifact or LoRA file"
+            "{source}: expected a local checkpoint/adapter directory, `.zt` artifact, \
+             checkpoint file or LoRA file"
         );
     }
     Ok(of_folder(source, path, engine, arch))
@@ -401,6 +414,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         quant: None,
         base: None,
         adapter: None,
+        parts: Vec::new(),
     }
 }
 
@@ -536,7 +550,17 @@ fn model(
     arch: Option<&runtime::arch::Arch>,
 ) -> Checked {
     let platform = engine.platform;
-    let checked = blank(source_name, Kind::Model);
+    let mut checked = blank(source_name, Kind::Model);
+    let pieces = match Pieces::find(dir, &[], &[dir.to_path_buf()]) {
+        Ok(pieces) => pieces,
+        Err(lacking) => return unsupported(checked, &format!("{lacking} beside it")),
+    };
+    if let Some(pieces) = &pieces {
+        let named = |path: PathBuf| path.display().to_string();
+        checked.parts = pieces.rest().into_iter().map(named).collect();
+    }
+    // (the release the rest of it is of states what is no weight)
+    let home = pieces.as_ref().and_then(Pieces::release).unwrap_or(dir);
     // As an import reads it: the files its entry names, wherever they lie.
     let by_files =
         |why: String| match arch.map_or_else(|| crate::beside::named_by_files(dir), |_| None) {
@@ -561,10 +585,17 @@ fn model(
         }
         Some(Err(why)) => return unsupported(checked, &format!("{why:#}")),
     };
-    let opened = runtime::engine::load::open_source(dir, files.as_deref()).and_then(|source| {
+    let opened = match &pieces {
+        Some(pieces) => pieces.open().map_err(anyhow::Error::from),
+        None => runtime::engine::load::open_source(dir, files.as_deref()),
+    };
+    let opened = opened.and_then(|source| {
         let metadata = match &files {
             Some(files) => checkpoint::file::read::parse_metadata_files(dir, files)?,
-            None => crate::import::checkpoint_metadata(dir)?,
+            None => match &pieces {
+                Some(pieces) => pieces.metadata()?,
+                None => crate::import::checkpoint_metadata(dir)?,
+            },
         };
         Ok((source, metadata))
     });
@@ -575,7 +606,7 @@ fn model(
     // The one named, or a model entry that reads it as it is stored, or
     // several alike: one is then the import's to name (`--arch`).
     if let Some(arch) = arch {
-        return match crate::import::read_as(arch, dir, source, metadata) {
+        return match crate::import::read_as(arch, home, source, metadata) {
             Ok(served) => {
                 let checked = Checked {
                     package: Some(served.origin_name().to_string()),
@@ -587,7 +618,7 @@ fn model(
         };
     }
     use runtime::catalog::Unidentified;
-    match runtime::catalog::identify_entry(dir, source, metadata) {
+    match runtime::catalog::identify_entry(home, source, metadata) {
         Ok(served) => {
             let program = &served.program().program;
             if program.files_read_at(dir).is_some() {
@@ -616,6 +647,9 @@ fn model(
 /// What an import by `arch` reads of the release at `dir`; none where some of
 /// it is still to be fetched.
 fn read_of(arch: &runtime::arch::Arch, dir: &Path) -> Result<Option<crate::beside::Beside>> {
+    if dir.is_file() {
+        return Ok(Some(crate::beside::Beside::default()));
+    }
     let program = arch.open().map_err(|why| anyhow::anyhow!("{}", why.0))?;
     crate::beside::gather(&program, dir, crate::beside::Fetch::Unasked)
 }

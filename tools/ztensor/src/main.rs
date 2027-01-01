@@ -101,6 +101,13 @@ pub struct ImportArgs {
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
 
+    /// Where the rest of a model is, for a source that is only what draws in it, as ComfyUI saves a
+    /// tune: its text encoder's and VAE's files, a folder they are in, or that of the full release
+    /// it is a tune of. It is looked for beside the source too, in the folders there and where
+    /// ComfyUI keeps it, so it is named where it is elsewhere. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    pub parts: Vec<String>,
+
     /// The architecture the checkpoint is imported for: a model file
     /// (`qwen35.poem`, one of those `ztensor families` lists) or a path to
     /// one. None named, the entry that reads the checkpoint as it is stored;
@@ -300,6 +307,7 @@ impl ui::Report for CheckedReport {
             Verdict::Unsupported => "unsupported",
         };
         println!("{}: {verdict}", self.0.source);
+        let read_with = (!self.0.parts.is_empty()).then(|| self.0.parts.join(", "));
         let models = (self.0.adapter.iter()).flat_map(|adapter| &adapter.models);
         let models: Vec<&str> = models.map(String::as_str).collect();
         let taken_by = (!models.is_empty()).then(|| models.join(", "));
@@ -311,6 +319,7 @@ impl ui::Report for CheckedReport {
             ("package", self.0.package.clone()),
             ("base", self.0.base.clone()),
             ("taken by", taken_by),
+            ("with", read_with),
             ("reason", self.0.reason.clone()),
             ("unchecked", self.0.unchecked.clone()),
         ] {
@@ -540,6 +549,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Import(args) => {
             let opts = ImportOptions {
                 source: args.source,
+                parts: args.parts,
                 aux: args.aux,
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 precision: args.precision,

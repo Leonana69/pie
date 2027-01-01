@@ -87,21 +87,7 @@ fn opened_all(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
 pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
     #[cfg(feature = "import")]
     if diffusers::is_pipeline(path) {
-        let components = diffusers::components(path)?;
-        let source = diffusers::open_from(&components, path)?;
-        let mut configs = Vec::new();
-        for component in &components {
-            let Some(config) = &component.config else {
-                continue;
-            };
-            let key = component.prefix.trim_end_matches('.').to_string();
-            configs.push((Value::Text(key), json_file(config)?));
-        }
-        return Ok(if configs.is_empty() {
-            source
-        } else {
-            source.with_attribute(CONFIG, Value::Map(configs))
-        });
+        return open_components(&diffusers::components(path)?, path);
     }
     let containers = containers(path)?;
     let source = if let [container] = containers.as_slice() {
@@ -126,6 +112,29 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
     } else {
         Ok(source)
     }
+}
+
+/// The components of a pipeline as one source, each one's configuration
+/// attached under its prefix; `at` is what an error names it by.
+#[cfg(feature = "import")]
+pub(crate) fn open_components(
+    components: &[diffusers::Component],
+    at: &Path,
+) -> Result<ztensor::Source, Error> {
+    let source = diffusers::open_from(components, at)?;
+    let mut configs = Vec::new();
+    for component in components {
+        let Some(config) = &component.config else {
+            continue;
+        };
+        let key = component.prefix.trim_end_matches('.').to_string();
+        configs.push((Value::Text(key), json_file(config)?));
+    }
+    Ok(if configs.is_empty() {
+        source
+    } else {
+        source.with_attribute(CONFIG, Value::Map(configs))
+    })
 }
 
 /// `source`, of the files `containers`, refused where they are some of the
