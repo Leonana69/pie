@@ -36,6 +36,7 @@ mod a_yarn_ramp_ends_between_pairs;
 mod an_adapter_corrects_each_expert_by_its_own_page;
 mod an_arctangent_answers_the_host_s;
 mod an_embedding_pools_each_lane_as_its_spec_says;
+mod an_epsilon_sigma_is_read_between_its_timesteps;
 mod an_expert_parallel_group_answers_what_one_rank_answers;
 mod an_f16_conv_adds_its_f16_bias_after_it_lands;
 mod an_f16_product_lands_its_f32_sum_rounded_to_f16;

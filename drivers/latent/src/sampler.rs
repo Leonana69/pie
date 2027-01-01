@@ -14,7 +14,8 @@
 //! prompt makes. Each sample steps by its lane's velocity, under
 //! classifier-free guidance where asked, with the solver its release's
 //! scheduler states ([`model::solver`]), or the one a request names in its
-//! place: Euler over a flow, or its ancestral steps ([`Ancestral`]),
+//! place: Euler over a flow, or its ancestral steps ([`Ancestral`]), the
+//! stochastic and ancestral DPM-Solver++ over one ([`KSteps`]),
 //! DPM-Solver++ 2M over a v model's sigmas ([`KDpm2m`]) or a flow's
 //! ([`Dpm2m`]), UniPC over a flow ([`UniPc`]), or the midpoint rule over
 //! one, two evaluations a step.
@@ -369,6 +370,9 @@ enum Tables {
     /// `c_in`, `c_skip`, `c_out`, `ratio`, `gain`, `mix` ([`KDpm2m`]), and
     /// the noise's scale.
     Dpm([Channel; 6], f32),
+    /// `x`, `start`, `now`, `before`, `older`, `fresh`, `held` ([`KSteps`]),
+    /// each but `x` and `now` where any of its steps takes it.
+    K([Option<Channel>; 7]),
     /// `keep`, `last`, `d1`, `d2`, `now`, `px`, `pnow`, `pd1` ([`UniPc`]).
     UniPc([Channel; 8]),
     /// `from`, the sigma each evaluation steps from, and `half`, 1 for one
@@ -377,10 +381,26 @@ enum Tables {
 }
 
 impl Tables {
-    fn of(solver: Solver, sigmas: &[f32]) -> std::result::Result<Tables, String> {
+    /// `solver`'s over `sigmas`, an entry a step of them; `steps` those its
+    /// evaluations are cut from, where it makes more than one a step.
+    fn of(solver: Solver, sigmas: &[f32], steps: &[f32]) -> std::result::Result<Tables, String> {
         let fact = model::schedule()?;
         let kind = fact.as_ref().map_or(ScheduleKind::Flow, |f| f.kind);
         let table = |v: &[f32]| Channel::from(v.to_vec());
+        if kind == ScheduleKind::Flow
+            && let Some(s) = KSteps::of(solver, steps)?
+        {
+            let taken = |v: &[f32]| v.iter().any(|&x| x != 0.0).then(|| table(v));
+            return Ok(Tables::K([
+                Some(table(&s.x)),
+                taken(&s.start),
+                Some(table(&s.now)),
+                taken(&s.before),
+                taken(&s.older),
+                taken(&s.fresh),
+                taken(&s.held),
+            ]));
+        }
         match (solver, kind) {
             (Solver::Euler, ScheduleKind::Flow) => Ok(Tables::Euler),
             (Solver::EulerAncestral, ScheduleKind::Flow) => {
@@ -443,7 +463,7 @@ impl Tables {
 /// to step: the input the model reads of it where that is scaled (DPM's
 /// `c_in · x`), and the last corrected sample and denoised latents (UniPC's,
 /// either DPM's last denoised in `last`, and the sample a midpoint's step
-/// began at).
+/// began at; the last sample read and denoised latents of [`KSteps`]).
 #[derive(Clone, Copy)]
 struct Seeded {
     item: u32,
@@ -837,8 +857,9 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let solver = d.solver.map_or_else(model::solver, Ok)?;
     let start = model::start()?;
     let causal_context = model::latent()?.is_some_and(|space| space.causal_context);
-    // A two-stage solver evaluates each step at its start and its middle.
-    let stages = matches!(solver, Solver::Midpoint).then(|| d.sched.halved());
+    // A two-stage solver evaluates each step at its start and half way along.
+    let trained = TrainedSigmas::of(&inferlet::model::meta_value()?)?;
+    let stages = inferlet::latent::evaluations(solver, d.sched, trained.as_ref())?;
     let sched = stages.as_ref().unwrap_or(d.sched);
     let num_steps = sched.steps();
     let mut ts = sched.timesteps();
@@ -867,7 +888,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         first: start.scale(sched.sigmas.first().copied().unwrap_or(1.0)),
         sigmas: Channel::from(sched.sigmas.clone()),
         ts: Channel::from(ts),
-        tables: Tables::of(solver, &sched.sigmas)?,
+        tables: Tables::of(solver, &sched.sigmas, &d.sched.sigmas)?,
         t: None,
     }];
     let mut grid_of = vec![0usize; d.streams.len()];
@@ -878,6 +899,14 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         if let Some(mut read) =
             inferlet::latent::stream_schedule_sigmas(&stream.name, d.sched.steps(), d.cells).await?
         {
+            if stages.is_some() && solver != Solver::Midpoint {
+                return Err(format!(
+                    "{solver:?} steps one schedule, and this model's `{}` stream steps its own",
+                    stream.name
+                )
+                .into());
+            }
+            let steps = read.sigmas.clone();
             if stages.is_some() {
                 read.sigmas = inferlet::latent::halved(&read.sigmas);
                 read.timesteps = inferlet::latent::halved(&read.timesteps);
@@ -889,7 +918,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 first: start.scale(read.sigmas.first().copied().unwrap_or(1.0)),
                 sigmas: Channel::from(read.sigmas.clone()),
                 ts: Channel::from(own_ts),
-                tables: Tables::of(solver, &read.sigmas)?,
+                tables: Tables::of(solver, &read.sigmas, &steps)?,
                 t: Some(Scalar::new(true)),
             });
         }
@@ -909,6 +938,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             let (x_in, last, d1, d2) = match grids[grid].tables {
                 Tables::Euler | Tables::Ancestral(_) => (None, None, None, None),
                 Tables::FlowDpm(_) => (None, state(), None, None),
+                Tables::K([_, start, _, before, older, ..]) => (
+                    None,
+                    start.and_then(|_| state()),
+                    before.or(older).and_then(|_| state()),
+                    older.and_then(|_| state()),
+                ),
                 Tables::Dpm(..) => (state(), state(), None, None),
                 Tables::UniPc(_) => (None, state(), state(), state()),
                 Tables::Midpoint(_) => (None, state(), None, None),
@@ -943,7 +978,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let seeds: Vec<Channel> = (0..d.items)
         .map(|item| Channel::from([d.seed + item, 0u32]))
         .collect();
-    // An ancestral step's noise is keyed past every sample's own.
+    // A step's own noise is keyed past every sample's.
     let samples_each = (samples.len() as u32).checked_div(d.items).unwrap_or(0);
     let model_ts = grids[0].ts;
 
@@ -1004,6 +1039,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 Tables::Euler | Tables::Ancestral(_) => sample.x.put(&noise * grid.first),
                 Tables::FlowDpm(_) => {
                     sample.last.expect("a DPM sample's last").put(&noise * 0.0);
+                    sample.x.put(&noise * grid.first);
+                }
+                Tables::K(_) => {
+                    for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
+                        state.put(&noise * 0.0);
+                    }
                     sample.x.put(&noise * grid.first);
                 }
                 Tables::Dpm(tables, init) => {
@@ -1131,20 +1172,54 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 let sig = grid.sigmas.read();
                 let xs = reshape(sample.x.take(), [rows, ch]);
                 let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
+                // The unit noise of the evaluation that lands at `i`.
+                let noise_at = |i: &Tensor| {
+                    let key = scatter_set(
+                        seeds[sample.item as usize].read(),
+                        Tensor::constant([1u32]),
+                        &(i * samples_each) + sample.j,
+                    );
+                    reshape(sample.shape.noise(key), [rows, ch])
+                };
                 let x1 = match grid.tables {
                     Tables::Euler => {
                         let dt = &at(&sig, &next) - &at(&sig, &step);
                         euler_step(&xs, &v, &dt)
                     }
                     Tables::Ancestral([keep, toward, noise]) => {
-                        let key = scatter_set(
-                            seeds[sample.item as usize].read(),
-                            Tensor::constant([1u32]),
-                            &(&next * samples_each) + sample.j,
-                        );
-                        let fresh = reshape(sample.shape.noise(key), [rows, ch]);
                         &(&(&by(&keep, &step) * &xs) + &(&by(&toward, &step) * &v))
-                            + &(&by(&noise, &step) * &fresh)
+                            + &(&by(&noise, &step) * &noise_at(&next))
+                    }
+                    Tables::K([x, start, now, before, older, fresh, held]) => {
+                        let denoised = &xs - &(&broadcast(at(&sig, &step), [rows, ch]) * &v);
+                        let taken = |state: Option<Channel>| {
+                            state.map(|state| reshape(state.take(), [rows, ch]))
+                        };
+                        let (began, last, oldest) =
+                            (taken(sample.last), taken(sample.d1), taken(sample.d2));
+                        let terms = [
+                            (x, Some(xs.clone())),
+                            (start, began),
+                            (now, Some(denoised.clone())),
+                            (before, last.clone()),
+                            (older, oldest),
+                            (fresh, fresh.map(|_| noise_at(&next))),
+                            (held, held.map(|_| noise_at(&step))),
+                        ];
+                        let x1 = (terms.into_iter())
+                            .filter_map(|(table, of)| Some(&by(&table?, &step) * &of?))
+                            .reduce(|sum, term| &sum + &term)
+                            .expect("a step takes its sample");
+                        if let Some(state) = sample.last {
+                            state.put(sample.shape.reshaped(&xs * 1.0f32));
+                        }
+                        if let (Some(state), Some(last)) = (sample.d2, last) {
+                            state.put(sample.shape.reshaped(last));
+                        }
+                        if let Some(state) = sample.d1 {
+                            state.put(sample.shape.reshaped(denoised));
+                        }
+                        x1
                     }
                     Tables::FlowDpm([ratio, gain, mix]) => {
                         let denoised = &xs - &(&broadcast(at(&sig, &step), [rows, ch]) * &v);

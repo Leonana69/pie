@@ -45,7 +45,7 @@ use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet::media;
-use inferlet::model::{InputAxis, Solver};
+use inferlet::model::{InputAxis, Sampler, Solver};
 
 use compat::formats::latent as template;
 
@@ -1139,9 +1139,9 @@ pub(crate) fn one_asked(n: Option<u32>, what: &str) -> std::result::Result<(), A
     }
 }
 
-/// The solver a request's `sampler` names, one the bound model samples with
+/// What a request's `sampler` names, one the bound model samples with
 /// ([`Solver::offered`]); `None`, the release's own, where it names none.
-fn asked_solver(name: Option<&str>) -> std::result::Result<Option<Solver>, ApiError> {
+fn asked_sampler(name: Option<&str>) -> std::result::Result<Option<Sampler>, ApiError> {
     let Some(name) = name else {
         return Ok(None);
     };
@@ -1149,12 +1149,32 @@ fn asked_solver(name: Option<&str>) -> std::result::Result<Option<Solver>, ApiEr
         .and_then(|meta| Solver::offered(&meta))
         .map_err(ApiError::openai_server)?;
     match offered.iter().find(|(held, _)| held == name) {
-        Some(&(_, solver)) => Ok(Some(solver)),
+        Some(&(_, sampler)) => Ok(Some(sampler)),
         None => {
             let names: Vec<&str> = offered.iter().map(|(name, _)| name.as_str()).collect();
             Err(images::sampler_refused(name, &names))
         }
     }
+}
+
+/// The schedule a picture of `cells` latents is stepped over: the model's
+/// own, or Karras's over the sigmas it was trained at where its sampler
+/// (`asked`) names it.
+async fn schedule_of(
+    asked: Option<Sampler>,
+    steps: u32,
+    cells: u32,
+) -> std::result::Result<SamplingSchedule, String> {
+    if !asked.is_some_and(|sampler| sampler.karras) {
+        return SamplingSchedule::of_model(steps, cells).await;
+    }
+    TrainedSigmas::of(&inferlet::model::meta_value()?)?
+        .map(|trained| trained.karras(steps))
+        .ok_or_else(|| {
+            "a Karras schedule spaces the sigmas a model was trained at, and this one states none \
+             (`sampling.betas`)"
+                .into()
+        })
 }
 
 /// The 400 for a guidance asked of a model whose release samples without
@@ -1830,7 +1850,8 @@ async fn generate(
     steps: u32,
     guidance: f32,
 ) -> std::result::Result<Drawn, Failed> {
-    let solver = asked_solver(req.sampler.as_deref())?;
+    let asked_sampler = asked_sampler(req.sampler.as_deref())?;
+    let solver = asked_sampler.map(|sampler| sampler.solver);
     // An edit that names no size makes its lone picture's canvas and
     // answers the picture's window of it.
     let reference::Pictures {
@@ -2022,7 +2043,7 @@ async fn generate(
     let (mut width, mut height) = (lw * sc, lh * sc);
     let mut lat = [1, lh, lw, c];
     let mut n = lh * lw;
-    let mut sched = SamplingSchedule::of_model(steps, n).await?;
+    let mut sched = schedule_of(asked_sampler, steps, n).await?;
     if (context.iter()).any(|lane| !lane.inputs.iter().any(|i| i.name == "context")) {
         return Err("`denoise` reads no `context`".into());
     }
@@ -2404,7 +2425,7 @@ async fn generate(
         (width, height) = (lw * sc, lh * sc);
         lat = [1, lh, lw, c];
         n = lh * lw;
-        sched = SamplingSchedule::of_model(steps, n).await?;
+        sched = schedule_of(asked_sampler, steps, n).await?;
         let size = Channel::from_shaped([2], [height as f32, width as f32]);
         for inputs in &mut made {
             inputs.insert("image_size".into(), size);
