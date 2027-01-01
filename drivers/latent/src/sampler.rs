@@ -142,7 +142,14 @@ pub fn prompted(
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
     let mut fires = Fires::default();
-    let made = prompt_fires((pipe, &mut fires), streams, template, texts, seen, trace)?;
+    let made = prompt_fires(
+        (pipe, &mut fires),
+        streams,
+        template,
+        texts,
+        (seen, None),
+        trace,
+    )?;
     fires.submit(pipe)?;
     Ok(made)
 }
@@ -165,13 +172,14 @@ impl Fires {
 }
 
 /// [`prompted`], its `text` reading's passes left in `fires` for the caller
-/// to send; the model's `conditions` are encoded on `pipe`.
+/// to send; the model's `conditions` are encoded on `pipe`, a CLIP of theirs
+/// read at its layer `clip_skip` ([`model::ClipSkip`]) where given.
 pub fn prompt_fires(
     (pipe, fires): (&Pipeline, &mut Fires),
     streams: &[Stream],
     template: &PromptTemplate,
     texts: &[&str],
-    seen: Option<&Sights>,
+    (seen, clip_skip): (Option<&Sights>, Option<u32>),
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
     let steps = compat::clean::stated(&model::meta_value()?)?;
@@ -179,7 +187,10 @@ pub fn prompt_fires(
         .map(|text| compat::clean::clean(text, &steps))
         .collect();
     let texts: &[&str] = &cleaned.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-    let stated = model::conditions()?;
+    let mut stated = model::conditions()?;
+    if let Some(at) = clip_skip {
+        model::ClipSkip::read(&mut stated, at);
+    }
     let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
     let mut made = if stated.is_empty() {
         texts.iter().map(|_| BTreeMap::new()).collect()

@@ -6,11 +6,13 @@
 # schedule (scaled-linear betas, timesteps spaced `leading`) as a flow the
 # guest steps (`epsilon_sigmas`; its `denoise` reads out the velocity of the
 # noise it predicts). A prompt is CLIP-L's final rows, padded to its 77 tokens
-# (`meta["conditions"]`). Read from a diffusers pipeline or a bare UNet.
+# (`meta["conditions"]`), or an earlier layer's under the same final norm where
+# a request skips some (`clip_skip`). Read from a diffusers pipeline or a bare
+# UNet.
 
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
 load("./lib/sizes.poem", "default_size", "published", "sized")
-load("./lib/text_encoders.poem", "clip_encoder", "encoding")
+load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
 load("./lib/vae.poem", "vae")
@@ -48,7 +50,7 @@ def sd15(c, kv = None):
     at_default = default_size(struct(sampling = sampling), 8)
     s = struct(
         unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, context = c.te_max_pos, latents_default = at_default),
-        te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
+        te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
         vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default),
         tokenizer = CLIP_L_TOKENIZER,
     )
@@ -59,6 +61,7 @@ def sd15(c, kv = None):
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
+        clip_skip_switch(clip_skips("hidden"))
         reading = lambda name: inputs.on(fact.switch("reading", name))
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
@@ -96,7 +99,7 @@ def sd15(c, kv = None):
             # tokenization_clip.py:312).
             "text": {"clean": ["ftfy", "spaces", "strip"]},
             "conditions": [
-                {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
+                {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos, clip_skip = clip_skips("hidden"))]]},
             ],
         }),
     )

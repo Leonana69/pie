@@ -366,7 +366,10 @@ pub fn start() -> Result<Start, String> {
 /// token where `end_row` (where a CLIP pools), else every row. Where not
 /// `padded` it is read as many ids as it has, one pad where it has none, and
 /// the rows past them are zeros. `beside` is the encoding whose lane the
-/// reading's own reads, in its group.
+/// reading's own reads, in its group. `clip_skip` lists the layers a request
+/// may have the reading's CLIP read at ([`ClipSkip`]), its own first: the
+/// words of the model's switch of that name. `skip` is the one it is read at,
+/// `None` its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoding {
     pub reading: String,
@@ -376,6 +379,18 @@ pub struct Encoding {
     pub end_row: bool,
     pub padded: bool,
     pub beside: Option<Box<Encoding>>,
+    pub clip_skip: Vec<u32>,
+    pub skip: Option<u32>,
+}
+
+/// The layer a CLIP's rows are read at, counted from its last, 1, as those who
+/// share models count it: the one read where a request names none, and the
+/// least and the most one may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ClipSkip {
+    pub own: u32,
+    pub least: u32,
+    pub most: u32,
 }
 
 /// What the denoiser's input `input` is made of from a prompt: `blocks` of
@@ -563,7 +578,44 @@ impl Encoding {
                 None => None,
                 Some(other) => Some(Box::new(Encoding::of(other)?)),
             },
+            clip_skip: match e.get("clip_skip") {
+                None => Vec::new(),
+                Some(layers) => (layers.as_array()?.iter())
+                    .map(|layer| layer.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect::<Option<_>>()?,
+            },
+            skip: None,
         })
+    }
+}
+
+impl ClipSkip {
+    /// What `conditions` offer of it: `None` where no encoding of theirs
+    /// states its `clip_skip`, or two state other ones.
+    #[must_use]
+    pub fn of(conditions: &[Condition]) -> Option<ClipSkip> {
+        let mut offers = (conditions.iter())
+            .flat_map(|c| c.blocks.iter().flatten())
+            .map(|e| &e.clip_skip)
+            .filter(|layers| !layers.is_empty());
+        let layers = offers.next()?;
+        if offers.any(|other| other != layers) {
+            return None;
+        }
+        Some(ClipSkip {
+            own: *layers.first()?,
+            least: *layers.iter().min()?,
+            most: *layers.iter().max()?,
+        })
+    }
+
+    /// Reads each encoding of `conditions` that offers it at the layer `at`
+    /// of its CLIP.
+    pub fn read(conditions: &mut [Condition], at: u32) {
+        let encodings = (conditions.iter_mut()).flat_map(|c| c.blocks.iter_mut().flatten());
+        for e in encodings.filter(|e| e.clip_skip.contains(&at)) {
+            e.skip = Some(at);
+        }
     }
 }
 
@@ -864,7 +916,46 @@ pub fn conditions() -> Result<Vec<Condition>, String> {
 
 #[cfg(test)]
 mod meta_tests {
-    use super::{Guidance, LatentSpace, meta_of};
+    use super::{ClipSkip, Condition, Guidance, LatentSpace, meta_of};
+
+    #[test]
+    fn a_prompt_is_read_at_the_layer_a_request_skips_to() {
+        let clip = |reading: &str, layers: &[u32]| {
+            serde_json::json!({
+                "reading": reading, "tokenizer": "tokenizer", "output": "penultimate",
+                "tokens": 77, "clip_skip": layers,
+            })
+        };
+        let stated = |beside: serde_json::Value| {
+            Condition::all_of(&serde_json::json!({"conditions": [
+                {"input": "context", "blocks": [[clip("text", &[2, 3, 4]), beside]]},
+            ]}))
+        };
+        let mut conditions = stated(clip("text_2", &[2, 3, 4]));
+        let offered = ClipSkip {
+            own: 2,
+            least: 2,
+            most: 4,
+        };
+        assert_eq!(ClipSkip::of(&conditions), Some(offered));
+        let read = |conditions: &[Condition]| -> Vec<Option<u32>> {
+            let of = conditions.iter().flat_map(|c| c.blocks.iter().flatten());
+            of.map(|e| e.skip).collect()
+        };
+        ClipSkip::read(&mut conditions, 1);
+        assert_eq!(read(&conditions), [None, None]);
+        ClipSkip::read(&mut conditions, 3);
+        assert_eq!(read(&conditions), [Some(3), Some(3)]);
+        // two CLIPs offering other layers offer none together
+        assert_eq!(ClipSkip::of(&stated(clip("text_2", &[1, 2]))), None);
+        // one beside a T5 is read where it is asked, the T5 as it is
+        let mut t5 = clip("text_2", &[]);
+        t5.as_object_mut().unwrap().remove("clip_skip");
+        let mut conditions = stated(t5);
+        assert_eq!(ClipSkip::of(&conditions), Some(offered));
+        ClipSkip::read(&mut conditions, 4);
+        assert_eq!(read(&conditions), [Some(4), None]);
+    }
 
     #[test]
     fn a_latent_space_states_how_it_is_guided_or_is_refused() {
