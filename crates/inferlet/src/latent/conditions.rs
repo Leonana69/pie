@@ -2,7 +2,10 @@
 //! ([`crate::model::conditions`]): each encoding a text reading's output
 //! over the prompt as one of the model's tokenizers spells it, cut or padded
 //! to its tokens, every row or the last token's; an input's encodings side
-//! by side in blocks, its blocks one after another. An encoding reads the
+//! by side in blocks, its blocks one after another. An encoding stated
+//! unpadded is read as many ids as the prompt has, its rows past them zeros,
+//! and one stated beside another is read in a group with that one's lane, for
+//! the model to read the two together. An encoding reads the
 //! prompt as given: a model's format's template is its `text` reading's
 //! alone ([`crate::latent::PromptTemplate`]), where that reading makes what
 //! no condition states.
@@ -88,16 +91,25 @@ pub(crate) fn layout(
     Ok(((row, width), placed))
 }
 
-/// `ids` cut or padded to `tokens` ids, as a release's pipeline does: a cut
-/// keeps the `eos` the ids ended with, padding is `pad`'s. With the index of
-/// the last id before padding: the end of text.
+/// `ids` cut or, where `padded`, padded to `tokens` ids, as a release's
+/// pipeline does: a cut keeps the `eos` the ids ended with, padding is
+/// `pad`'s. With the index of the last id before padding: the end of text.
+/// Unpadded, a prompt of no ids is one `pad`.
 pub(crate) fn fitted(
     ids: Vec<u32>,
     tokens: u32,
+    padded: bool,
     eos: Option<u32>,
     pad: Option<u32>,
 ) -> Result<(Vec<u32>, u32), String> {
     let mut ids = super::cut(ids, tokens, eos);
+    if !padded {
+        if ids.is_empty() {
+            ids.push(pad.ok_or("its tokenizer gives no token the role `pad`, to read none by")?);
+        }
+        let last = ids.len() as u32 - 1;
+        return Ok((ids, last));
+    }
     let tokens = tokens as usize;
     let Some(last) = ids.len().checked_sub(1) else {
         return Err("the prompt spells no token".into());
@@ -109,10 +121,30 @@ pub(crate) fn fitted(
     Ok((ids, last as u32))
 }
 
-/// One text lane's prompt: as one tokenizer spells it at one length.
+/// One text lane's prompt: as one tokenizer spells it at one length, and the
+/// lane it is read beside, where it is.
 struct Spelled {
     tokens: Vec<u32>,
     last: u32,
+    beside: Option<(String, Vec<u32>)>,
+}
+
+/// Whether two encodings of a prompt are one lane, read out twice.
+fn one_lane(a: &Encoding, b: &Encoding) -> bool {
+    (&a.reading, &a.tokenizer, a.tokens, a.padded, &a.beside)
+        == (&b.reading, &b.tokenizer, b.tokens, b.padded, &b.beside)
+}
+
+/// A prompt as the encoding `e` hands it to its reading: its ids, cut and
+/// padded, and the last before its padding.
+fn spelled(e: &Encoding, prompt: &str) -> Result<(Vec<u32>, u32), String> {
+    let tok = crate::tokenizer::get(&e.tokenizer)
+        .ok_or_else(|| format!("this model has no tokenizer `{}`", e.tokenizer))?;
+    let roles = (tok.role("bos"), tok.role("eos"));
+    let ids = PromptTemplate::default()
+        .tokens(prompt, roles, |run| Ok::<_, String>(encode(&tok, run)))?;
+    fitted(ids, e.tokens, e.padded, roles.1, tok.role("pad"))
+        .map_err(|why| format!("`{}`: {why}", e.tokenizer))
 }
 
 /// One encoding written into one prompt's input.
@@ -149,7 +181,6 @@ pub fn conditioned(
     prompts: &[&str],
     trace: &mut Option<Trace>,
 ) -> Result<Vec<BTreeMap<String, Channel>>, String> {
-    let template = PromptTemplate::default();
     let mut widths: BTreeMap<(String, String), u32> = BTreeMap::new();
     let width_of = |e: &Encoding| Lane::of(&e.reading)?.width(&e.output);
     let mut layouts = Vec::with_capacity(conditions.len());
@@ -201,8 +232,7 @@ pub fn conditioned(
 
     // The lanes, a prompt each tokenizer and length, by the reading reading them.
     let mut lanes: Vec<(String, Spelled)> = Vec::new();
-    let mut lane_of: BTreeMap<(usize, String, String, u32), usize> = BTreeMap::new();
-    let mut handles = BTreeMap::new();
+    let mut lane_of: Vec<(usize, &Encoding)> = Vec::new();
     let mut writes: Vec<Vec<Write>> = Vec::new();
     let mut made: Vec<Vec<Made>> = Vec::with_capacity(prompts.len());
     for (p, prompt) in prompts.iter().enumerate() {
@@ -223,29 +253,32 @@ pub fn conditioned(
             });
             for (block, at) in condition.blocks.iter().zip(placed) {
                 for (e, &at) in block.iter().zip(at) {
-                    let key = (p, e.reading.clone(), e.tokenizer.clone(), e.tokens);
-                    let lane = match lane_of.get(&key) {
-                        Some(&lane) => lane,
+                    let held =
+                        (lane_of.iter()).position(|&(of, held)| of == p && one_lane(held, e));
+                    let lane = match held {
+                        Some(lane) => lane,
                         None => {
-                            if !handles.contains_key(&e.tokenizer) {
-                                let handle =
-                                    crate::tokenizer::get(&e.tokenizer).ok_or_else(|| {
-                                        format!("this model has no tokenizer `{}`", e.tokenizer)
-                                    })?;
-                                handles.insert(e.tokenizer.clone(), handle);
-                            }
-                            let tok = &handles[&e.tokenizer];
-                            let roles = (tok.role("bos"), tok.role("eos"));
-                            let ids = template
-                                .tokens(prompt, roles, |run| Ok::<_, String>(encode(tok, run)))?;
-                            let (tokens, last) = fitted(ids, e.tokens, roles.1, tok.role("pad"))
-                                .map_err(|why| format!("`{}`: {why}", e.tokenizer))?;
+                            let (tokens, last) = spelled(e, prompt)?;
+                            let beside = match &e.beside {
+                                Some(other) => {
+                                    Some((other.reading.clone(), spelled(other, prompt)?.0))
+                                }
+                                None => None,
+                            };
                             if let Some(trace) = trace {
+                                trace
+                                    .prompts
+                                    .extend(beside.iter().map(|(_, ids)| ids.clone()));
                                 trace.prompts.push(tokens.clone());
                             }
-                            lanes.push((e.reading.clone(), Spelled { tokens, last }));
+                            let spelled = Spelled {
+                                tokens,
+                                last,
+                                beside,
+                            };
+                            lanes.push((e.reading.clone(), spelled));
                             writes.push(Vec::new());
-                            lane_of.insert(key, lanes.len() - 1);
+                            lane_of.push((p, e));
                             lanes.len() - 1
                         }
                     };
@@ -269,11 +302,7 @@ pub fn conditioned(
             readings.push(reading);
         }
     }
-    let prompt_of: Vec<usize> =
-        (lane_of.iter()).fold(vec![0; lanes.len()], |mut of, (&(p, ..), &lane)| {
-            of[lane] = p;
-            of
-        });
+    let prompt_of: Vec<usize> = lane_of.iter().map(|&(p, _)| p).collect();
     for (pass_at, reading) in readings.iter().enumerate() {
         let here: Vec<usize> = (0..lanes.len())
             .filter(|&l| lanes[l].0 == *reading)
@@ -284,28 +313,38 @@ pub fn conditioned(
                 input.first = input.first.min(pass_at);
             }
         }
-        let lane = Lane::of(reading)?;
+        // Its lanes, each after the one it is read beside, the two a group.
         let pass = ForwardPass::new();
         let (mut tokens, mut indptr) = (Vec::new(), vec![0u32]);
-        for (i, &l) in here.iter().enumerate() {
-            lane.switch(&pass, i as u32)?;
-            if here.len() > 1 {
-                pass.group(i as u32, i as u32)?;
+        let (mut at, mut state) = (Vec::with_capacity(here.len()), false);
+        let grouped = here.len() > 1 || here.iter().any(|&l| lanes[l].1.beside.is_some());
+        for (group, &l) in here.iter().enumerate() {
+            let own = &lanes[l].1;
+            let beside = (own.beside.iter()).map(|(reading, ids)| (reading.as_str(), ids));
+            for (reading, ids) in beside.chain([(*reading, &own.tokens)]) {
+                let lane = Lane::of(reading)?;
+                let i = indptr.len() as u32 - 1;
+                lane.switch(&pass, i)?;
+                if grouped {
+                    pass.group(i, group as u32)?;
+                }
+                state |= lane.decl.state;
+                tokens.extend(ids.iter().map(|&id| id as i32));
+                indptr.push(indptr[i as usize] + ids.len() as u32);
             }
-            tokens.extend(lanes[l].1.tokens.iter().map(|&id| id as i32));
-            indptr.push(indptr[i] + lanes[l].1.tokens.len() as u32);
+            at.push(indptr.len() as u32 - 2);
         }
-        let all = indptr[here.len()];
-        pass.embed(&Channel::from(tokens), &Channel::from(indptr.clone()))?;
+        let (count, all) = (indptr.len() - 1, indptr[indptr.len() - 1]);
+        pass.embed(&Channel::from(tokens), &Channel::from(indptr))?;
         pass.readout(&Channel::from_iter(0..all))?;
-        if lane.decl.state {
-            let sets: Vec<WorkingSet> = here.iter().map(|_| WorkingSet::new()).collect();
+        if state {
+            let sets: Vec<WorkingSet> = (0..count).map(|_| WorkingSet::new()).collect();
             pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
         }
 
         // What this pass writes, by the input it goes to.
         let mut into: BTreeMap<(usize, usize), Written> = BTreeMap::new();
-        for (i, &l) in here.iter().enumerate() {
+        for (&lane, &l) in at.iter().zip(&here) {
             let p = prompt_of[l];
             for write in std::mem::take(&mut writes[l]) {
                 let input = &made[p][write.input];
@@ -318,14 +357,9 @@ pub fn conditioned(
                     )
                 });
                 let total = lanes[l].1.tokens.len() as u32;
-                entry.3.push((
-                    Write {
-                        lane: i as u32,
-                        ..write
-                    },
-                    total,
-                    lanes[l].1.last,
-                ));
+                entry
+                    .3
+                    .push((Write { lane, ..write }, total, lanes[l].1.last));
             }
         }
         pass.epilogue(move || {
@@ -342,7 +376,10 @@ pub fn conditioned(
                     } else {
                         out
                     };
-                    base = placed(base, cast(part, dtype::f32), write.at, *width);
+                    // (an unpadded prompt's own rows, over zeros)
+                    let rows = write.at.rows.min(*total);
+                    let at = Placed { rows, ..write.at };
+                    base = placed(base, cast(part, dtype::f32), at, *width);
                 }
                 channel.put(reshape(base, channel.shape()));
             }
@@ -505,11 +542,11 @@ mod tests {
         let t5 = vec![71, 1131, 3, 20400, 16, 8, 2983, 1];
         let mut want = clip.clone();
         want.resize(77, 49407);
-        assert_eq!(fitted(clip, 77, clip_eos, clip_eos), Ok((want, 7)));
+        assert_eq!(fitted(clip, 77, true, clip_eos, clip_eos), Ok((want, 7)));
         for n in [256, 512] {
             let mut want = t5.clone();
             want.resize(n as usize, 0);
-            assert_eq!(fitted(t5.clone(), n, t5_eos, t5_pad), Ok((want, 7)));
+            assert_eq!(fitted(t5.clone(), n, true, t5_eos, t5_pad), Ok((want, 7)));
         }
         // 78 CLIP-L ids, cut to 77 keeping the end of text, where it pools.
         let long = vec![
@@ -528,6 +565,24 @@ mod tests {
             694, 267, 537, 2384, 1520, 320, 14178, 593, 6664, 5448, 633, 902, 26821, 1798, 320,
             7557, 2541, 49407,
         ];
-        assert_eq!(fitted(long, 77, clip_eos, clip_eos), Ok((handed, 76)));
+        assert_eq!(fitted(long, 77, true, clip_eos, clip_eos), Ok((handed, 76)));
+    }
+
+    #[test]
+    fn an_unpadded_prompt_is_its_own_ids_and_an_empty_one_a_pad() {
+        // ComfyUI's Anima tokenizers: Qwen 3 wraps with nothing, T5 with its
+        // end of text; `pad_to_max_length` False, `min_length` 1.
+        let (qwen_pad, t5_eos, t5_pad) = (Some(151_643), Some(1), Some(0));
+        let own = |ids: &[u32], eos, pad| fitted(ids.to_vec(), 4, false, eos, pad);
+        assert_eq!(
+            own(&[71, 1131, 1], t5_eos, t5_pad),
+            Ok((vec![71, 1131, 1], 2))
+        );
+        assert_eq!(own(&[1], t5_eos, t5_pad), Ok((vec![1], 0)));
+        assert_eq!(own(&[], None, qwen_pad), Ok((vec![151_643], 0)));
+        assert_eq!(
+            own(&[5, 6, 7, 8, 1], t5_eos, t5_pad),
+            Ok((vec![5, 6, 7, 1], 3))
+        );
     }
 }
