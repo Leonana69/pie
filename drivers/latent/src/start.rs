@@ -8,8 +8,8 @@
 //! fraction of them comes to round `up` or `down`, as its release's pipeline
 //! counts them. Where the model reads references too, an edit's pictures are
 //! those unless it names a `strength`; one whose release does both at once
-//! states `reference`: under a `mask`, and only there, the first picture is
-//! drawn over and read, beside any others.
+//! states `reference`: under a `mask` the first picture is drawn over and
+//! read, beside any others; a `strength` alone draws over its one picture.
 
 use compat::error::ApiError;
 use compat::images::ImageRequest;
@@ -64,7 +64,7 @@ pub async fn asked(
         picture,
         over,
         mask,
-        read: stated.is_some_and(both),
+        read: req.mask.is_some() && stated.is_some_and(both),
     }))
 }
 
@@ -105,16 +105,8 @@ fn chosen(
             false => Ok(None),
         };
     };
-    if both(stated) {
-        return match (&req.mask, req.strength) {
-            (Some(_), strength) => Ok(Some(Over::of(stated, strength)?)),
-            (None, Some(_)) => refused(
-                "this model draws over a picture under a `mask`: send one, or name no \
-                 `strength` for it to read the picture whole",
-                "strength",
-            ),
-            (None, None) => Ok(None),
-        };
+    if both(stated) && req.mask.is_some() {
+        return Ok(Some(Over::of(stated, req.strength)?));
     }
     if reads && req.strength.is_none() {
         return match asks {
@@ -583,10 +575,11 @@ mod tests {
         assert_eq!(chosen(half, None, true), None);
         let masked = json!({"mask": {"image_url": "data:image/png;base64,AA=="}});
         assert_eq!(chosen(masked.clone(), Some(&stated), true), None);
-        // one that reads what it draws over does so under a mask alone
+        // one that reads what it draws over does so under a mask
         let both = json!({"strength": 0.8, "steps": "up", "reference": true});
         assert_eq!(chosen(masked, Some(&both), true), Some(Some(at(0.8))));
         assert_eq!(chosen(json!({}), Some(&both), true), Some(None));
-        assert_eq!(chosen(json!({"strength": 0.5}), Some(&both), true), None);
+        let over = json!({"strength": 0.5});
+        assert_eq!(chosen(over, Some(&both), true), Some(Some(at(0.5))));
     }
 }
