@@ -54,6 +54,7 @@ mod audio;
 mod compose;
 mod control;
 mod ends;
+mod look;
 mod opened;
 mod opening;
 mod preview;
@@ -1583,8 +1584,12 @@ async fn serve_image(
         .await
         .map_err(Failed::into_error)?;
     let controls = (control::open(&req, &form, &meta).await).map_err(Failed::into_error)?;
+    let looks = look::open(&req, &form, &meta)
+        .await
+        .map_err(Failed::into_error)?;
     let mut fills: Vec<_> = vae::open(req.vae.as_deref(), &meta)?.into_iter().collect();
     fills.extend(controls.iter().flat_map(control::Opened::fills));
+    fills.extend(looks.iter().map(look::Opened::fill));
     slots::lay(&fills)?;
     if let Some(controls) = &controls {
         // (one naming no size, and no picture to draw over, is its first's)
@@ -1634,7 +1639,7 @@ async fn serve_image(
         generate(
             &req,
             pictures,
-            (from, controls),
+            (from, controls, looks),
             opened,
             template,
             said,
@@ -1906,7 +1911,11 @@ fn unsized_latents(
 async fn generate(
     req: &images::ImageRequest,
     pictures: reference::Pictures,
-    (from, controls): (Option<&start::From>, Option<control::Opened>),
+    (from, controls, looks): (
+        Option<&start::From>,
+        Option<control::Opened>,
+        Option<look::Opened>,
+    ),
     opened: Option<opened::Opened>,
     template: &PromptTemplate,
     (steps, guidance): (u32, f32),
@@ -2288,6 +2297,15 @@ async fn generate(
     for inputs in &mut made {
         inputs.insert("image_size".into(), size);
         inputs.insert("references".into(), references);
+    }
+
+    // The pictures it is drawn in the look of, their rows a lane beside the
+    // prompt's in every group.
+    if let Some(looks) = &looks {
+        looks.read(&pipe, &mut streams, &mut made, cfg).await?;
+        if let Some(trace) = &mut trace {
+            (trace.passes).extend((0..looks.pictures()).map(|_| "look".into()));
+        }
     }
 
     // Each reference picture's latent and its place, read in its own lane of

@@ -37,6 +37,12 @@ endpoints.
   { vaes = 1 }`), `"vae": "soft"` decodes a request's pictures, and encodes
   those it reads, by that VAE of the server's folder (`[slots] folder`) in place
   of the model's own.
+- **The look of a picture**: Where the model is served with an image encoder to
+  see one by (`[model] args = { look = "bigg" }`), `"look": [{"name": "anime",
+  "image_url": ..., "strength": 0.6, "reads": "all"}]` draws in the look of up to
+  four pictures, by an IP-Adapter of the server's folder (`[slots] folder`),
+  imported with its encoder (`ztensor import ADAPTER --parts ENCODER`). `reads`
+  is `all` of a picture, or its `style`.
 - **Streaming**: With `stream: true` the reply is OpenAI's events. `partial_images`
   asks for up to three small previews (a pixel a latent), or `partial_every`
   for one every so many seconds (0: each step). A model shows previews if it

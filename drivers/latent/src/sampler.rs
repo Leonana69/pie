@@ -630,7 +630,9 @@ fn bind_part(
                     let dims = shape.dims();
                     dims[..dims.len().saturating_sub(1)].iter().product()
                 }
-                (None, None) => made.get("context").map_or(0, |ctx| ctx.shape().dims()[0]),
+                (None, None) => (made.get(stream.name.as_str()))
+                    .or_else(|| made.get("context"))
+                    .map_or(0, |rows| rows.shape().dims()[0]),
             };
             placed.push(Placed {
                 lane: at,

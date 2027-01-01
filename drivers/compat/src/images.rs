@@ -9,7 +9,8 @@
 //! anew. `loras` names adapters of the server's folder of them to draw with,
 //! all together, each `{"name": ..., "weight": ...}` ([`Lora`]), and `control`
 //! the pictures it is told what to draw by, each beside the ControlNet that
-//! reads it ([`Control`]); a form states either as the same JSON in a field. `vae`
+//! reads it ([`Control`]); `look` those it is drawn in the look of ([`Look`]); a form states each as
+//! the same JSON in a field. `vae`
 //! names the VAE its pictures are decoded by in place of the model's own. Beyond the API's own fields a request may name the sampler's `seed` (0 by default, or, of
 //! one that sends pictures, one made of them ([`seed_of`]); the reply states
 //! it; picture `i` is seeded `seed + i`), its `steps` and `guidance`, the `sampler` that steps it (one the model states it samples with), `clip_skip`, the layer its CLIP is read at, counted from the last, 1, a `negative_prompt` (the model's
@@ -91,6 +92,8 @@ pub struct ImageRequest {
     pub mask: Option<Reference>,
     /// The pictures it is told what to draw by.
     pub controls: Vec<Control>,
+    /// The pictures it is drawn in the look of (`look`).
+    pub looks: Vec<Look>,
     /// The VAE that decodes its pictures (`vae`), by its file's name in the
     /// server's folder; `None`, the model's own.
     pub vae: Option<String>,
@@ -125,6 +128,44 @@ pub struct Control {
     pub start: f32,
     pub end: f32,
 }
+
+/// What of a picture a drawing takes the look of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reads {
+    /// All the model reads in it: its style, and something of what it shows and
+    /// how that is laid out.
+    #[default]
+    All,
+    /// Its style, and little of what it shows.
+    Style,
+}
+
+impl Reads {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reads::All => "all",
+            Reads::Style => "style",
+        }
+    }
+}
+
+/// A picture a request is drawn in the look of, and how strongly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    /// The IP-Adapter that reads it, by its file's name in the server's folder.
+    pub name: String,
+    pub picture: Reference,
+    pub strength: f32,
+    pub reads: Reads,
+}
+
+/// The strength of a look that states none: past it a picture's subject starts to
+/// stand in for the prompt's.
+pub const DEFAULT_LOOK: f32 = 0.6;
+/// The most a look's strength is.
+pub const MOST_LOOK: f32 = 2.0;
 
 /// The most a control's strength is.
 pub const MOST_CONTROL: f32 = 2.0;
@@ -225,6 +266,48 @@ fn controls(body: &Map<String, Value>) -> Result<Vec<Control>, ApiError> {
         .collect()
 }
 
+/// The pictures a request names to be drawn in the look of, in order.
+fn looks(body: &Map<String, Value>) -> Result<Vec<Look>, ApiError> {
+    const KEY: &str = "look";
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Named {
+        name: String,
+        image_url: String,
+        #[serde(default = "default_look")]
+        strength: f32,
+        #[serde(default)]
+        reads: Reads,
+    }
+    fn default_look() -> f32 {
+        DEFAULT_LOOK
+    }
+    let what = "a list of `{\"name\", \"image_url\", \"strength\", \"reads\"}`";
+    let read: Vec<Named> = read_as(body, KEY, what)?.unwrap_or_default();
+    let one = read.first().map(|look| look.name.clone());
+    (read.into_iter())
+        .map(|look| {
+            let why = if look.name.is_empty() {
+                "each `name` is the IP-Adapter that reads the picture".to_string()
+            } else if Some(&look.name) != one.as_ref() {
+                "one IP-Adapter reads all of a request's pictures: each `name` is the same"
+                    .to_string()
+            } else if !(look.strength > 0.0 && look.strength <= MOST_LOOK) {
+                format!("each `strength` is a number past 0, {MOST_LOOK} at most")
+            } else {
+                let named = json!({"image_url": look.image_url});
+                return Ok(Look {
+                    name: look.name,
+                    picture: named_picture(&named, "each of `look`", KEY)?,
+                    strength: look.strength,
+                    reads: look.reads,
+                });
+            };
+            Err(invalid(format!("`{KEY}`: {why}"), KEY))
+        })
+        .collect()
+}
+
 fn skip_layer_guidance(body: &Map<String, Value>) -> Result<Option<SkipLayerGuidance>, ApiError> {
     const KEY: &str = "skip_layer_guidance";
     let what = "`{\"layers\", \"scale\", \"start\", \"stop\"}`";
@@ -261,9 +344,10 @@ impl ImageRequest {
 
 /// The keys of a request the route reads, or passes as nothing to do
 /// (`user`, `moderation`); any other is unread, and logged by name.
-const KEYS: [&str; 33] = [
+const KEYS: [&str; 34] = [
     "loras",
     "control",
+    "look",
     "vae",
     "negative_skip_layers",
     "skip_layer_guidance",
@@ -601,6 +685,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         references,
         loras: loras(body)?,
         controls: controls(body)?,
+        looks: looks(body)?,
         vae,
         strength: strength(body)?,
         mask,
@@ -1083,6 +1168,43 @@ mod tests {
         );
         assert_eq!(param(json!({"prompt": "x", "sampler": 1})), "sampler");
         assert_eq!(param(json!({"prompt": "x", "clip_skip": "2"})), "clip_skip");
+    }
+
+    #[test]
+    fn a_look_is_read_with_its_strength_and_what_of_it_is_read() {
+        const URL: &str = "data:image/png;base64,AAEC";
+        let look = |strength, reads| Look {
+            name: "plain".into(),
+            picture: Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
+            strength,
+            reads,
+        };
+        let asked = json!([
+            {"name": "plain", "image_url": URL},
+            {"name": "plain", "image_url": URL, "strength": 1.5, "reads": "style"},
+        ]);
+        let want = [look(DEFAULT_LOOK, Reads::All), look(1.5, Reads::Style)];
+        let req = parse(&json!({"prompt": "x", "look": asked})).unwrap();
+        assert!(req.unread.is_empty() && req.references.is_empty());
+        assert_eq!(req.looks, want);
+        assert_eq!(parse(&json!({"prompt": "x"})).unwrap().looks, []);
+        let form = parse(&json!({"prompt": "x", "look": asked.to_string()}));
+        assert_eq!(form.unwrap().looks, want);
+
+        for wrong in [
+            json!({"name": "plain", "image_url": URL}),
+            json!([{"image_url": URL}]),
+            json!([{"name": "plain"}]),
+            json!([{"name": "", "image_url": URL}]),
+            json!([{"name": "plain", "image_url": URL, "strength": 0}]),
+            json!([{"name": "plain", "image_url": URL, "strength": 2.5}]),
+            json!([{"name": "plain", "image_url": URL, "reads": "colour"}]),
+            json!([{"name": "plain", "image_url": URL, "weight": 0.5}]),
+            json!([{"name": "a", "image_url": URL}, {"name": "b", "image_url": URL}]),
+        ] {
+            let refused = parse(&json!({"prompt": "x", "look": wrong})).unwrap_err();
+            assert_eq!(refused.body["error"]["param"], "look", "{wrong}");
+        }
     }
 
     #[test]
