@@ -1,4 +1,4 @@
-//! A model guards on no more fact bits than the class sweep takes: past them no
+//! A model tells no more fact words apart than the class sweep takes: past them no
 //! engine loads it, whatever its budget.
 
 use poem::Platform;
@@ -16,12 +16,19 @@ fn every_model_s_guards_are_few_enough_to_sweep() {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
-/// Nor those of a size with a part its family's default has not.
+/// Nor those of a size with a part its family's default has not, or of a model
+/// with every slot it can hold.
 #[test]
-fn the_size_that_holds_more_guards_on_few_enough() {
-    let entry = "qwen3_tts(size=0p6b_base)";
-    let trace = (crate::programs::program(entry))
-        .trace(entry, Platform::Cuda, &Knobs::default())
-        .unwrap_or_else(|why| panic!("{entry}: {why:#}"));
-    poem_compiler::swept_on(Platform::Cuda, trace).unwrap_or_else(|why| panic!("{entry}: {why}"));
+fn a_model_that_holds_more_guards_on_few_enough() {
+    for entry in [
+        "qwen3_tts(size=0p6b_base)",
+        "sdxl(control=2,look=bigg,upscaler=1,vaes=1)",
+        "sd15(control=2,look=vit_h,upscaler=1,vaes=1)",
+    ] {
+        let trace = (crate::programs::program(entry))
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|why| panic!("{entry}: {why:#}"));
+        poem_compiler::swept_on(Platform::Cuda, trace)
+            .unwrap_or_else(|why| panic!("{entry}: {why}"));
+    }
 }
