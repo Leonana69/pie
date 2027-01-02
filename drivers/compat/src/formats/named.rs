@@ -606,6 +606,12 @@ pub(crate) mod tests {
         serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
     }
 
+    #[test]
+    fn qwen4_and_harmony_programs_state_their_formats() {
+        assert_eq!(meta("qwen4(size=35b_a3b)")["format"], "qwen4");
+        assert_eq!(meta("gpt_oss")["format"], "harmony");
+    }
+
     /// A format whose template writes no system message refuses one to an
     /// inferlet too, by the format's name, not writing the prompt without it.
     #[test]

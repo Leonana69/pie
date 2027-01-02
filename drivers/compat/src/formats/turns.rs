@@ -356,6 +356,55 @@ impl Template {
 }
 
 impl Chat {
+    /// The opening of a text-only conversation without tools.
+    pub fn open(&self, p: &mut Pieces, system: Option<&str>) {
+        p.control(&self.open);
+        if let Some(text) = system {
+            self.turn(p, Role::System, text);
+        }
+        if let Some(close) = &self.close {
+            p.control(close);
+        }
+    }
+
+    /// A text-only message in the caller's conversation.
+    pub fn turn(&self, p: &mut Pieces, role: Role, text: &str) {
+        if let Some(pattern) = self.pattern(role) {
+            p.control(&pattern.before);
+            self.body(p, role, pattern, text);
+        }
+    }
+
+    pub fn cue(&self, p: &mut Pieces) {
+        p.control(&self.cue);
+    }
+
+    fn pattern(&self, role: Role) -> Option<&Pattern> {
+        match role {
+            Role::System => self.system.as_ref(),
+            Role::User => Some(&self.user),
+            Role::Assistant => Some(&self.assistant),
+            Role::Tool => None,
+        }
+    }
+
+    fn body(&self, p: &mut Pieces, role: Role, pattern: &Pattern, text: &str) {
+        let strip = self.strip && (role != Role::System || self.close.is_none());
+        let text = if strip { text.trim() } else { text };
+        let text = if self.squeeze && matches!(role, Role::User | Role::Assistant) {
+            std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        if role == Role::User {
+            let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
+            p.user(&text, &switches);
+        } else {
+            p.data(&text);
+        }
+        p.control(&pattern.after);
+    }
+
     /// The conversation and the cue, each picture by `picture`. A turn may
     /// open on plain text, so no message's end is marked ([`Pieces::close`]).
     /// The conversation's opening is written once, ahead of all else; a
@@ -376,10 +425,7 @@ impl Chat {
         if let Some(close) = &self.close {
             open(&mut pieces, &mut opening);
             for m in req.messages.iter().filter(|m| m.role == Role::System) {
-                if let Some(pattern) = &self.system {
-                    pieces.control(&pattern.before).data(&text(m));
-                    pieces.control(&pattern.after);
-                }
+                self.turn(&mut pieces, m.role, &text(m));
             }
             pieces.control(close);
         }
@@ -387,16 +433,10 @@ impl Chat {
             if self.close.is_some() && m.role == Role::System {
                 continue;
             }
-            let (pattern, squeeze) = match m.role {
-                Role::System => (self.system.as_ref(), false),
-                Role::User => (Some(&self.user), self.squeeze),
-                Role::Assistant => (Some(&self.assistant), self.squeeze),
-                Role::Tool => (None, false),
-            };
             // A role with no pattern was refused ([`Template::refuses`]).
-            let Some(pattern) = pattern else { continue };
-            let said = text(m);
-            let text = if self.strip { said.trim() } else { &said };
+            let Some(pattern) = self.pattern(m.role) else {
+                continue;
+            };
             if !pattern.before.is_empty() {
                 open(&mut pieces, &mut opening);
             }
@@ -406,21 +446,10 @@ impl Chat {
                 open(&mut pieces, &mut opening);
             }
             open(&mut pieces, &mut opening);
-            let text = if squeeze {
-                std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
-            } else {
-                std::borrow::Cow::Borrowed(text)
-            };
-            if m.role == Role::User {
-                let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
-                pieces.user(&text, &switches);
-            } else {
-                pieces.data(&text);
-            }
-            pieces.control(&pattern.after);
+            self.body(&mut pieces, m.role, pattern, &text(m));
         }
         open(&mut pieces, &mut opening);
-        pieces.control(&self.cue);
+        self.cue(&mut pieces);
         Ok(pieces)
     }
 }

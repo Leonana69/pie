@@ -198,6 +198,10 @@ impl Buffer {
         self.bytes
     }
 
+    pub(crate) fn private_bytes(&self) -> u64 {
+        if self.keep.is_some() { 0 } else { self.bytes }
+    }
+
     pub(crate) fn slab(&self) -> &Slab {
         &self.slab
     }

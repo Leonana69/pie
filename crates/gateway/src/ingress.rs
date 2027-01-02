@@ -7,7 +7,10 @@ pub mod ws;
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
     routing::{any, get, post},
 };
 
@@ -39,4 +42,22 @@ pub fn router(state: GatewayState) -> Router {
         // A request is as large here as over the socket.
         .layer(DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES))
         .with_state(state)
+}
+
+/// A request goes on only with Authorization: Bearer <token>, the scheme
+/// in any case. The hash comparison takes constant time.
+pub(super) async fn authorized(
+    State(token): State<blake3::Hash>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.as_bytes().split_at_checked(7))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"Bearer "));
+    if given.is_some_and(|(_, given)| blake3::hash(given) == token) {
+        return next.run(request).await;
+    }
+    StatusCode::UNAUTHORIZED.into_response()
 }

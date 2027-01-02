@@ -457,6 +457,7 @@ fn lower_window(
     });
     if !recurrent {
         lane.rs = engine::fire::RsVerb::Fold;
+        lane.replay_stated = None;
     }
 }
 
@@ -757,6 +758,9 @@ pub fn settle(store: &mut RsStore, txn: Option<RsTxn>) {
     };
     store.settle(published);
 }
+
+#[cfg(test)]
+mod replay_test;
 
 #[cfg(test)]
 mod tests {

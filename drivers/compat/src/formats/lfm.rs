@@ -96,12 +96,25 @@ impl Variant {
             return Err("this model takes no pictures".into());
         }
         let mut p = Pieces::new();
-        p.control(BOS);
         let (system, turns) = match req.messages.split_first() {
             Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
             _ => ("", req.messages.as_slice()),
         };
-        let tools = self.tools(&req.tools)?;
+        self.open(&mut p, system, &req.tools)?;
+        let last_user = turns.iter().rposition(|m| m.role == Role::User);
+        for (at, m) in turns.iter().enumerate() {
+            let kept =
+                req.preserve_thinking == Some(true) || last_user.is_none_or(|last| at > last);
+            self.turn(&mut p, m, kept, Splits::Always)?;
+        }
+        self.cue(&mut p, self.cue_opens(req));
+        Ok(p)
+    }
+
+    /// The beginning of a conversation, including its system text and tools.
+    pub fn open(&self, p: &mut Pieces, system: &str, tools: &[String]) -> Result<(), String> {
+        p.control(BOS);
+        let tools = self.tools(tools)?;
         if !system.is_empty() || tools.is_some() {
             p.control(TURN).control("system\n").data(system);
             if let Some([open, tools, close]) = &tools {
@@ -116,44 +129,54 @@ impl Variant {
             }
             p.control(TURN_END).close();
         }
-        let last_user = turns.iter().rposition(|m| m.role == Role::User);
-        for (at, m) in turns.iter().enumerate() {
-            let role = match m.role {
-                Role::System => "system\n",
-                Role::User => "user\n",
-                Role::Assistant => "assistant\n",
-                Role::Tool => "tool\n",
-            };
-            p.control(TURN).control(role);
-            match (m.role, self.format) {
-                (Role::Assistant, _) => {
-                    let kept = req.preserve_thinking == Some(true)
-                        || last_user.is_none_or(|last| at > last);
-                    self.assistant(&mut p, m, kept)?;
-                }
-                (Role::Tool, Format::Lfm2) => {
-                    p.control("<|tool_response_start|>")
-                        .data(&m.content)
-                        .control("<|tool_response_end|>");
-                }
-                (Role::Tool, Format::Lfm3) if !m.content.contains("<tool_response>") => {
-                    p.control("<tool_response>\n")
-                        .data(&m.content)
-                        .control("\n</tool_response>");
-                }
-                _ => {
-                    p.data(&m.content);
-                }
+        Ok(())
+    }
+
+    /// One message. `splits` applies when the assistant's reasoning is not kept.
+    pub fn turn(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        kept: bool,
+        splits: Splits,
+    ) -> Result<(), String> {
+        let role = match m.role {
+            Role::System => "system\n",
+            Role::User => "user\n",
+            Role::Assistant => "assistant\n",
+            Role::Tool => "tool\n",
+        };
+        p.control(TURN).control(role);
+        match (m.role, self.format) {
+            (Role::Assistant, _) => self.assistant(p, m, kept, splits)?,
+            (Role::Tool, Format::Lfm2) => {
+                p.control("<|tool_response_start|>")
+                    .data(&m.content)
+                    .control("<|tool_response_end|>");
             }
-            p.control(TURN_END).close();
+            (Role::Tool, Format::Lfm3) if !m.content.contains("<tool_response>") => {
+                p.control("<tool_response>\n")
+                    .data(&m.content)
+                    .control("\n</tool_response>");
+            }
+            _ => {
+                p.data(&m.content);
+            }
         }
+        p.control(TURN_END).close();
+        Ok(())
+    }
+
+    /// The generation cue; `thinking` chooses an open or empty thought block for reasoning variants.
+    pub fn cue(&self, p: &mut Pieces, thinking: bool) {
         p.control(TURN).control("assistant\n");
-        if self.cue_opens(req) {
+        if self.thinks() && thinking {
             p.control(THINK_OPEN);
-        } else if self.format == Format::Lfm3 {
+        } else if self.format == Format::Lfm25 {
+            p.control(THINK_OPEN).control("\n\n</think>\n\n");
+        } else if self.thinks() {
             p.control("<think></think>");
         }
-        Ok(p)
     }
 
     /// The tools between what opens and what closes them, if any is told.
@@ -194,10 +217,16 @@ impl Variant {
 
     /// An assistant's turn, its reasoning `kept` past the last user's, or
     /// wherever the request preserves thinking.
-    fn assistant(&self, p: &mut Pieces, m: &Message, kept: bool) -> Result<(), String> {
+    fn assistant(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        kept: bool,
+        splits: Splits,
+    ) -> Result<(), String> {
         // What a turn not kept writes, its reasoning cut whoever states it.
         let answer = m
-            .inline(Splits::Always, THINK_OPEN, THINK_CLOSE)
+            .inline(splits, THINK_OPEN, THINK_CLOSE)
             .map_or(m.content.as_str(), |(_, answer)| answer.trim());
         match self.format {
             Format::Lfm2 => {

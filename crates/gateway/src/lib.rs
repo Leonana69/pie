@@ -10,11 +10,12 @@ pub mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::Router;
+use axum::{Router, middleware};
 use fabric::control::GatewayInfo;
 use fabric::gateway::Request;
 use ids::{ReqId, SessionId, WorkerId};
@@ -46,6 +47,10 @@ pub struct Config {
     /// Unset, it is this host's address on the route to the controller.
     #[serde(default)]
     pub advertise: Option<IpAddr>,
+    /// A file holding the token client requests must carry as
+    /// Authorization: Bearer <token>. Unset, no token is asked for.
+    #[serde(default)]
+    pub auth_token_file: Option<PathBuf>,
     /// The most bytes of a request's body; a larger one is a 413.
     #[serde(default = "default_max_upload")]
     pub max_upload: usize,
@@ -90,6 +95,7 @@ impl Default for Config {
             worker_listen: default_worker_listen(),
             controller: default_controller(),
             advertise: None,
+            auth_token_file: None,
             max_upload: default_max_upload(),
             beat: Beat::default(),
         }
@@ -525,6 +531,19 @@ fn toward(controller: &str, unspecified: IpAddr) -> IpAddr {
 }
 
 pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gateway> {
+    let token = match &config.auth_token_file {
+        Some(path) => {
+            let token = std::fs::read_to_string(path)
+                .with_context(|| format!("read gateway auth token {}", path.display()))?;
+            anyhow::ensure!(
+                !token.trim().is_empty(),
+                "gateway auth token file {} is empty",
+                path.display()
+            );
+            Some(blake3::hash(token.trim().as_bytes()))
+        }
+        None => None,
+    };
     let routing_rx = control.routing_watch();
 
     let sink: Arc<dyn controller::DirectorySink> = Arc::new(control.clone());
@@ -618,9 +637,14 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         tokio::spawn(controller::heartbeat_loop(control, gateway_id, info, me)).abort_handle(),
     );
 
-    let app = Router::new()
-        .merge(ingress::router(state.clone()))
-        .merge(blob::router(blobs));
+    let ingress = ingress::router(state.clone());
+    // A route layer skips the relay fallback. Cover every client path.
+    let ingress = match token {
+        Some(token) => ingress.layer(middleware::from_fn_with_state(token, ingress::authorized)),
+        None => ingress,
+    };
+    // Workers fetch held bodies by hash without the client token.
+    let app = Router::new().merge(ingress).merge(blob::router(blobs));
     tracing::info!(%listen_addr, "pie-gateway client-facing edge up");
 
     Ok(Gateway {

@@ -207,6 +207,8 @@ fn continuing_prefix() -> String {
 pub enum Source<'a> {
     /// A Hugging Face `tokenizer.json`.
     HfJson(&'a [u8]),
+    /// A Hugging Face tokenizer whose one older split may be replaced by the spec's.
+    HfJsonResplit { json: &'a [u8], older: &'a str },
     /// A tiktoken rank file (`*.tiktoken`, `tiktoken.model`), and the
     /// `tokenizer_config.json` beside it when there is one: its
     /// `added_tokens_decoder` names the reserved ids and marks which are
@@ -264,6 +266,9 @@ pub const SHIFTED: &str = "shifted:";
 /// named after the release's own places so those are read where it has them.
 pub const SHIPPED: &str = "shipped:";
 
+/// The prefix of a candidate `resplit:<file>:<split>` ([`Candidate::Resplit`]).
+pub const RESPLIT: &str = "resplit:";
+
 /// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
 /// order: the first that exists is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +279,9 @@ pub enum Candidate<'a> {
     /// A file that spells the model's ids itself, the spec's offset already
     /// taken: `shifted:<file>` ([`SHIFTED`]).
     Shifted(&'a str),
+    /// A file stating the spec's split or exactly `split`, read with the
+    /// spec's ([`RESPLIT`]); the file ends at the first `:`, as a split may hold one.
+    Resplit { file: &'a str, split: &'a str },
     /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
     /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
     GgufMetadata,
@@ -331,6 +339,13 @@ impl<'a> Candidate<'a> {
                      `shipped:<file>` or `shipped:<vocab>+<merges>` names the files"
                 ),
             };
+        }
+        if let Some(rest) = text.strip_prefix(RESPLIT) {
+            let Some((file, split)) = rest.split_once(':').filter(|(_, s)| !s.is_empty()) else {
+                bail!("the tokenizer candidate {text:?} names no split: `{RESPLIT}<file>:<split>`");
+            };
+            let file = Self::relative(file, text)?;
+            return Ok(Self::Resplit { file, split });
         }
         ensure!(
             !text.starts_with("gguf:"),
@@ -840,8 +855,21 @@ impl Tokenizer {
     /// against the ids it states.
     fn from_source(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
         Ok(match source {
-            Source::HfJson(json) => {
-                let tokenizer = huggingface::from_slice(json)?;
+            Source::HfJson(json) | Source::HfJsonResplit { json, .. } => {
+                let mut tokenizer = huggingface::from_slice(json)?;
+                if let Source::HfJsonResplit { older, .. } = source
+                    && let Kind::ByteBpe {
+                        split: Some(want), ..
+                    } = &spec.kind
+                    && let Some(want) = want.one()
+                    && let Pipeline::ByteLevelRegex { splitters, .. } = &mut tokenizer.pipeline
+                    && let [splitter] = splitters.as_mut_slice()
+                    && (splitter.regex.as_str() == older
+                        || crate::loader::oniguruma::as_fancy(older) == splitter.regex.as_str())
+                {
+                    splitter.regex =
+                        fancy_regex::Regex::new(&crate::loader::oniguruma::as_fancy(want))?;
+                }
                 spec.kind.check(&tokenizer.pipeline)?;
                 tokenizer
             }

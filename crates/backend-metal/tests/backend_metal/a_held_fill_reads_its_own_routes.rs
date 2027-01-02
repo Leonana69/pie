@@ -119,8 +119,11 @@ fn a_held_fill_reads_its_own_routes() {
     .expect("the artifact writes");
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
+    let weight_status = dir.join("weight-memory");
+    let timing_status = weight_status.with_extension("timing");
     let boot = backend_metal::DeviceBoot {
         measure: engine::rates::Measuring::Skip,
+        weight_status: Some(weight_status),
         ..Default::default()
     };
     let load = |budget| {
@@ -155,6 +158,13 @@ fn a_held_fill_reads_its_own_routes() {
         });
         let loaded = loaded.expect("the miniature loads");
         let shell = engine.shell_mut().unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&timing_status).unwrap()).unwrap();
+        let mut untimed = shell.tuning().profile().tuned().skipped.clone();
+        untimed.sort_unstable();
+        untimed.dedup();
+        assert_eq!(report["untimed"], serde_json::json!(untimed));
+        assert!(report["device"].as_str().unwrap().starts_with("metal "));
         (shell.pipeline_cache_key(&loaded.caps.steps.shapes), engine)
     };
     let (key, mut engine) = load(BUDGET);

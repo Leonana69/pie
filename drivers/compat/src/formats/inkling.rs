@@ -134,13 +134,17 @@ impl Format {
             .messages
             .last()
             .is_some_and(|m| m.role == Role::Assistant);
+        self.cue_for(
+            req.thinking != Thinking::Disabled,
+            !answered && !req.forces_tool_call(),
+        )
+    }
+
+    /// The caller knows whether the conversation permits an answer at this cue.
+    pub fn cue_for(&self, thinking: bool, answer_allowed: bool) -> Cue {
         if self.form == Form::Inkling {
             Cue::Message
-        } else if self.opens_answer
-            && req.thinking == Thinking::Disabled
-            && !answered
-            && !req.forces_tool_call()
-        {
+        } else if self.opens_answer && !thinking && answer_allowed {
             Cue::Answer
         } else {
             Cue::Nothing
@@ -170,13 +174,7 @@ impl Format {
             }
         }
         let mut p = Pieces::new();
-        if !req.tools.is_empty() {
-            p.control(SYSTEM)
-                .control("tool_declare<|content_xml|>")
-                .data(&declared(&req.tools))
-                .control(END)
-                .close();
-        }
+        declare(&mut p, &req.tools);
         let mut identity = self.identity.as_deref();
         if !req.messages.iter().any(|m| m.role == Role::System)
             && let Some(line) = identity.take()
@@ -192,37 +190,21 @@ impl Format {
                 stated = true;
             }
             match m.role {
-                // A list of no parts is no message.
-                Role::System if m.listed && m.parts.is_empty() => {}
-                Role::System => match identity.take().filter(|_| !self.identified(&m.content)) {
-                    Some(line) if m.in_parts() => {
-                        message(&mut p, SYSTEM, "", TEXT, line);
-                        parts(&mut p, SYSTEM, "", m, &[], &[]);
-                    }
-                    Some(line) if m.content.trim().is_empty() => {
-                        message(&mut p, SYSTEM, "", TEXT, line);
-                    }
-                    Some(line) => {
-                        let body = format!("{line}\n\n{}", m.content);
-                        message(&mut p, SYSTEM, "", TEXT, &body);
-                    }
-                    None => parts(&mut p, SYSTEM, "", m, &[], &[]),
-                },
-                Role::User => parts(&mut p, USER, "", m, seen, heard),
-                Role::Tool => {
-                    let name = m.tool_name.as_deref().unwrap_or_default();
-                    match self.form {
-                        Form::Inkling => message(&mut p, TOOL, name, TEXT, &m.content),
-                        Form::Inkling2 => parts(&mut p, TOOL, name, m, seen, &[]),
-                    }
-                }
+                Role::System => self.system_turn(&mut p, m, &mut identity),
+                Role::User => user(&mut p, m, seen, heard),
+                Role::Tool => self.result(&mut p, m, seen),
                 Role::Assistant => self.assistant(&mut p, m)?,
             }
         }
         if !stated {
             self.effort(&mut p, req);
         }
-        match self.cue(req) {
+        Self::write_cue(&mut p, self.cue(req));
+        Ok(p)
+    }
+
+    pub fn write_cue(p: &mut Pieces, cue: Cue) {
+        match cue {
             Cue::Nothing => {}
             Cue::Message => {
                 p.control(MODEL);
@@ -231,7 +213,44 @@ impl Format {
                 p.control(MODEL).control(TEXT);
             }
         }
-        Ok(p)
+    }
+
+    /// The opening tools and first system message, before the effort.
+    pub fn open(&self, p: &mut Pieces, system: Option<&Message>, tools: &[String]) {
+        declare(p, tools);
+        let mut identity = self.identity.as_deref();
+        if let Some(m) = system {
+            self.system_turn(p, m, &mut identity);
+        } else if let Some(line) = identity {
+            message(p, SYSTEM, "", TEXT, line);
+        }
+    }
+
+    fn system_turn(&self, p: &mut Pieces, m: &Message, identity: &mut Option<&str>) {
+        // A list of no parts is no message.
+        if m.listed && m.parts.is_empty() {
+            return;
+        }
+        match identity.take().filter(|_| !self.identified(&m.content)) {
+            Some(line) if m.in_parts() => {
+                message(p, SYSTEM, "", TEXT, line);
+                parts(p, SYSTEM, "", m, &[], &[]);
+            }
+            Some(line) if m.content.trim().is_empty() => message(p, SYSTEM, "", TEXT, line),
+            Some(line) => {
+                let body = format!("{line}\n\n{}", m.content);
+                message(p, SYSTEM, "", TEXT, &body);
+            }
+            None => parts(p, SYSTEM, "", m, &[], &[]),
+        }
+    }
+
+    pub fn result(&self, p: &mut Pieces, m: &Message, seen: &[Span]) {
+        let name = m.tool_name.as_deref().unwrap_or_default();
+        match self.form {
+            Form::Inkling => message(p, TOOL, name, TEXT, &m.content),
+            Form::Inkling2 => parts(p, TOOL, name, m, seen, &[]),
+        }
     }
 
     /// Whether `system` says who the model is, by the word that tells.
@@ -243,7 +262,7 @@ impl Format {
     /// An assistant turn: its reasoning, text and calls, each a message. A
     /// turn of reasoning or calls alone has no text message (the request
     /// does not tell a null text from an empty one).
-    fn assistant(&self, p: &mut Pieces, m: &Message) -> Result<(), String> {
+    pub fn assistant(&self, p: &mut Pieces, m: &Message) -> Result<(), String> {
         if !m.thought().is_empty() {
             message(p, MODEL, "", THINKING, m.thought());
         }
@@ -270,15 +289,26 @@ impl Format {
 
     /// The effort as the number its name stands for.
     fn effort(&self, p: &mut Pieces, req: &ChatRequest) {
-        let place = match req.effort {
+        self.effort_for(p, req.effort, req.effort_minimal, req.thinking);
+    }
+
+    /// The caller supplies its chosen effort and thinking state.
+    pub fn effort_for(
+        &self,
+        p: &mut Pieces,
+        effort: Option<Effort>,
+        minimal: bool,
+        thinking: Thinking,
+    ) {
+        let place = match effort {
             None => self.default_effort,
-            Some(Effort::Low) if req.effort_minimal => 0,
+            Some(Effort::Low) if minimal => 0,
             Some(Effort::Low) => 1,
             Some(Effort::Medium) => 2,
             Some(Effort::High) => 3,
             Some(Effort::Xhigh) => 4,
         };
-        let level = match req.thinking {
+        let level = match thinking {
             Thinking::Disabled => "0",
             _ => &self.levels[place],
         };
@@ -289,6 +319,20 @@ impl Format {
             .control(END)
             .close();
     }
+}
+
+fn declare(p: &mut Pieces, tools: &[String]) {
+    if !tools.is_empty() {
+        p.control(SYSTEM)
+            .control("tool_declare<|content_xml|>")
+            .data(&declared(tools))
+            .control(END)
+            .close();
+    }
+}
+
+pub fn user(p: &mut Pieces, m: &Message, spans: &[Span], sounds: &[Span]) {
+    parts(p, USER, "", m, spans, sounds);
 }
 
 /// The text of `m`, each part of a list a message of its own, a picture the

@@ -143,8 +143,7 @@ fn write<P>(
             match m.role {
                 Role::System if !t.variant.later_systems => {}
                 Role::System => t.system(&mut p, &m.content),
-                Role::User => {
-                    p.control("<|im_start|>user\n");
+                Role::User => t.user(&mut p, |p| {
                     for run in runs(m, t.variant.trims) {
                         match run {
                             Run::Text(said) => {
@@ -165,8 +164,8 @@ fn write<P>(
                             }
                         }
                     }
-                    p.control("<|im_end|>\n").close();
-                }
+                    Ok(())
+                })?,
                 Role::Assistant => {
                     let current = last_query.is_some_and(|q| at > q);
                     let last = at + 1 == messages.len();
@@ -208,6 +207,24 @@ fn write<P>(
         thinking,
         prefix,
     })
+}
+
+impl Template {
+    /// A user turn around its body.
+    pub fn user(
+        &self,
+        p: &mut Pieces,
+        body: impl FnOnce(&mut Pieces) -> Result<(), String>,
+    ) -> Result<(), String> {
+        super::turn(p, "user", body)
+    }
+
+    /// A plain user turn, with the variant's outer spaces removed where required.
+    pub fn text_user(&self, p: &mut Pieces, text: &str) {
+        super::turn(p, "user", |p| {
+            p.data(self.outer(text));
+        });
+    }
 }
 
 /// What a user turn holds, in order: a picture's or a clip's bytes, the
@@ -440,5 +457,85 @@ mod tests {
         req.tools.clear();
         req.messages.push(Message::text(Role::Tool, "7"));
         assert!(build(&req, &t).is_err());
+    }
+
+    #[test]
+    fn whole_chat_and_shared_turns_agree() {
+        use crate::Splits;
+        use crate::formats::{gemma, lfm, muse, nemotron};
+        use serde_json::{Value, json};
+        let m = Message::text(Role::User, "  hello  ");
+        let mut req = ChatRequest::new(vec![m.clone()]);
+        req.thinking = Thinking::Enabled;
+        for format in [
+            "gemma4",
+            "gemma4_e",
+            "lfm25",
+            "lfm3",
+            "nano",
+            "glimmer",
+            "qwen35",
+            "nanbeige43",
+        ] {
+            let model = json!({"format":format});
+            let mut p = Pieces::new();
+            let whole = match format {
+                "gemma4" | "gemma4_e" => {
+                    let v = gemma::Variant::stated(&model, &Value::Null).unwrap();
+                    v.open(&mut p, None, &[], true).unwrap();
+                    v.start(&mut p, &m, false, true, None);
+                    v.content(&mut p, &m, &[], &[], Splits::Never);
+                    v.end(&mut p, false, false);
+                    v.cue(&mut p, true, false, false);
+                    v.write(&req, &[], &[]).unwrap().0
+                }
+                "lfm25" | "lfm3" => {
+                    let v = lfm::Variant::stated(&model, &Value::Null).unwrap();
+                    v.open(&mut p, "", &[]).unwrap();
+                    v.turn(&mut p, &m, true, Splits::Never).unwrap();
+                    v.cue(&mut p, true);
+                    v.write(&req).unwrap()
+                }
+                "nano" => {
+                    let v = nemotron::Variant::stated(&model, &Value::Null).unwrap();
+                    v.open(&mut p, "", &[]).unwrap();
+                    v.text(&mut p, &m, None);
+                    v.cue(&mut p, true);
+                    v.write(&req).unwrap()
+                }
+                "glimmer" => {
+                    let s = muse::first::System::of(&[], None, false, &crate::ResponseFormat::Text)
+                        .unwrap();
+                    let media = muse::Media::default();
+                    s.open(&mut p, true, 0);
+                    muse::first::user(&mut p, &m, &media, 0);
+                    muse::first::cue(&mut p);
+                    muse::first::write(&req, 0, &media).unwrap()
+                }
+                _ => {
+                    let t = of(format);
+                    t.open(&mut p, None, &[], Some(Effort::Xhigh));
+                    t.text_user(&mut p, &m.content);
+                    t.cue(&mut p, true);
+                    let whole =
+                        build_with(&req, &t, |_| -> Result<(_, ()), String> { unreachable!() })
+                            .unwrap();
+                    let written = t.encode(&p).unwrap();
+                    assert_eq!(
+                        (written.tokens, written.ends, written.media),
+                        (whole.tokens, whole.ends, whole.at),
+                        "{format}"
+                    );
+                    continue;
+                }
+            };
+            let a = p.try_encode(encode).unwrap();
+            let b = whole.try_encode(encode).unwrap();
+            assert_eq!(
+                (a.tokens, a.ends, a.media),
+                (b.tokens, b.ends, b.media),
+                "{format}"
+            );
+        }
     }
 }

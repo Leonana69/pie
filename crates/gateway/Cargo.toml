@@ -39,6 +39,8 @@ anyhow = "1"
 tracing = "0.1"
 
 [dev-dependencies]
+client = { package = "pie-client", path = "../client", default-features = false, features = ["net"] }
+tempfile = "3"
 policy-testing = { path = "../policy-testing" }
 controller = { path = "../controller" }
 tokio = { version = "1", features = ["test-util"] }

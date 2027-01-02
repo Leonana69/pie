@@ -7,9 +7,8 @@
 //! On native targets, user drop-ins under `<kernels_dir>/<target>/` are
 //! parsed once at startup and overlaid on top (restart-only activation; no file-watcher).
 
-#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use poem_ir::{KernelSpec, PatternSpec, SpecTable};
 
@@ -118,23 +117,21 @@ pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
     builtin(target).map_or(&[], |held| &held.specs)
 }
 
-/// Builds a [`CompiledCatalog`] from the built-in tables for `target` alone
-/// (no disk I/O, zero Starlark runtime): compiled once a process, which a
-/// load asks for several times over.
+/// Retains a compiled built-in catalog per target and returns a clone
+/// (no disk I/O, zero Starlark runtime).
 #[must_use]
 pub fn builtin_catalog(target: &str) -> CompiledCatalog {
-    static COMPILED: std::sync::Mutex<std::collections::BTreeMap<String, CompiledCatalog>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let mut compiled = COMPILED.lock().expect("the catalogs' lock is poisoned");
-    if let Some(catalog) = compiled.get(target) {
-        return catalog.clone();
-    }
-    let catalog = CompiledCatalog::compile(
-        builtin_patterns(target).to_vec(),
-        builtin_specs(target).to_vec(),
-    );
-    compiled.insert(target.to_string(), catalog.clone());
-    catalog
+    static CATALOGS: LazyLock<Mutex<BTreeMap<String, CompiledCatalog>>> =
+        LazyLock::new(Default::default);
+    let mut held = CATALOGS.lock().expect("kernel catalog lock poisoned");
+    held.entry(target.to_owned())
+        .or_insert_with(|| {
+            CompiledCatalog::compile(
+                builtin_patterns(target).to_vec(),
+                builtin_specs(target).to_vec(),
+            )
+        })
+        .clone()
 }
 
 /// Returns `true` when the `--no-kernels` Reference Floor mode is active via
@@ -171,7 +168,8 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
     load_catalog_with_overlay(target, configured.as_deref())
 }
 
-/// Builds a [`CompiledCatalog`] for `target` with an optional explicit `kernels_dir` overlay.
+/// Loads the retained built-in catalog for `target`, compiling afresh when
+/// a native Starlark build has a `kernels_dir` overlay.
 #[must_use]
 pub fn load_catalog_with_overlay(
     target: &str,
@@ -180,21 +178,16 @@ pub fn load_catalog_with_overlay(
     if reference_floor_enabled() {
         return empty_catalog();
     }
-    #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
-    {
-        let _ = kernels_dir;
-        builtin_catalog(target)
-    }
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
-    {
+    if let Some(root) = kernels_dir {
         let mut patterns = builtin_patterns(target).to_vec();
-        let specs_base = builtin_specs(target).to_vec();
-        let mut specs = specs_base;
-        if let Some(root) = kernels_dir {
-            overlay_user_dir(root, target, &mut patterns, &mut specs);
-        }
-        CompiledCatalog::compile(patterns, specs)
+        let mut specs = builtin_specs(target).to_vec();
+        overlay_user_dir(root, target, &mut patterns, &mut specs);
+        return CompiledCatalog::compile(patterns, specs);
     }
+    #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
+    let _ = kernels_dir;
+    builtin_catalog(target)
 }
 
 /// Builds a [`CompiledCatalog`] covering every built-in pattern.

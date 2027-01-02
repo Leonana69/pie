@@ -28,51 +28,59 @@ to=example_tool_name.example_function_name\n\n\
 
 /// The conversation and the cue, as [`super::write`] writes 1.5's.
 pub fn write(req: &ChatRequest, time: u64, media: &Media) -> Result<Pieces, String> {
-    let system = System::of(req)?;
+    let system = System::of(
+        &req.tools,
+        req.effort,
+        req.effort_none,
+        &req.response_format,
+    )?;
     let mut p = Pieces::new();
-    p.control(BOS);
-    if req.messages.iter().all(|m| m.role != Role::System) {
-        let (year, month, day) = ymd(time);
-        p.control(START).control("system").control(MESSAGE);
-        p.control(&format!(
-            "{SYSTEM}\nCurrent date: {year:04}-{month:02}-{day:02}."
-        ));
-        system.close(&mut p, "");
-    }
+    system.open(
+        &mut p,
+        req.messages.iter().all(|m| m.role != Role::System),
+        time,
+    );
     for (at, m) in req.messages.iter().enumerate() {
         match m.role {
-            Role::System => {
-                let text = instructions(&m.content);
-                p.control(START).control("system").control(MESSAGE);
-                p.data(&text);
-                system.close(&mut p, &text);
-            }
-            Role::User => {
-                p.control(START).control("user").control(MESSAGE);
-                content(&mut p, m, media, at);
-                p.control(EOT);
-            }
+            Role::System => system.message(&mut p, Some(&m.content), time),
+            Role::User => user(&mut p, m, media, at),
             Role::Tool => {
                 let name = tool_name(&req.messages, m)?;
-                p.control(START).control("tool ").data(&name);
-                p.control(MESSAGE).control("<tool_output name=\"");
-                p.data(&name).control("\">\n");
-                content(&mut p, m, media, at);
-                p.control("\n</tool_output>").control(EOT);
+                result(&mut p, &name, m, media, at);
             }
             Role::Assistant => {
                 let next = req.messages.get(at + 1);
                 assistant(&mut p, m, next.is_some_and(|next| next.role == m.role))?;
             }
         }
-        p.close();
     }
-    p.control(START).control("assistant");
+    cue(&mut p);
     Ok(p)
 }
 
+/// A user turn, with the message's media spans at `at`.
+pub fn user(p: &mut Pieces, m: &Message, media: &Media, at: usize) {
+    p.control(START).control("user").control(MESSAGE);
+    content(p, m, media, at);
+    p.control(EOT).close();
+}
+
+/// A result, with its caller's name and the message's media spans at `at`.
+pub fn result(p: &mut Pieces, name: &str, m: &Message, media: &Media, at: usize) {
+    p.control(START).control("tool ").data(name);
+    p.control(MESSAGE).control("<tool_output name=\"");
+    p.data(name).control("\">\n");
+    content(p, m, media, at);
+    p.control("\n</tool_output>").control(EOT).close();
+}
+
+/// The generation cue.
+pub fn cue(p: &mut Pieces) {
+    p.control(START).control("assistant");
+}
+
 /// What closes a system message.
-struct System {
+pub struct System {
     strength: &'static str,
     schema: Option<String>,
     /// The tools as listed, where there are any.
@@ -81,17 +89,22 @@ struct System {
 }
 
 impl System {
-    fn of(req: &ChatRequest) -> Result<Self, String> {
-        if req.effort_none {
+    pub fn of(
+        tools: &[String],
+        effort: Option<Effort>,
+        effort_none: bool,
+        response_format: &ResponseFormat,
+    ) -> Result<Self, String> {
+        if effort_none {
             return Err("this model reasons at a `low`, `medium`, `high` or `xhigh` effort".into());
         }
-        let strength = match req.effort {
+        let strength = match effort {
             Some(Effort::Low) => "low",
             Some(Effort::Medium) => "medium",
             None | Some(Effort::High) => "high",
             Some(Effort::Xhigh) => "xhigh",
         };
-        let schema = match &req.response_format {
+        let schema = match response_format {
             ResponseFormat::JsonSchema(schema) => serde_json::from_str::<Value>(schema)
                 .ok()
                 .map(|schema| tojson(&schema)),
@@ -99,7 +112,7 @@ impl System {
         };
         let mut spaces: Vec<String> = Vec::new();
         let mut functions = String::new();
-        for tool in &req.tools {
+        for tool in tools {
             let tool: Value = serde_json::from_str(tool).map_err(|e| format!("a tool: {e}"))?;
             if tool["type"] == "namespace" {
                 return Err("this model lists functions, no namespaces of them".into());
@@ -131,9 +144,32 @@ impl System {
         Ok(Self {
             strength,
             schema,
-            tools: (!req.tools.is_empty()).then_some(listed),
+            tools: (!tools.is_empty()).then_some(listed),
             recipients,
         })
+    }
+
+    /// The conversation's beginning. Supply a default system only if none is in the conversation.
+    pub fn open(&self, p: &mut Pieces, default: bool, time: u64) {
+        p.control(BOS);
+        if default {
+            self.message(p, None, time);
+        }
+    }
+
+    /// A system message, using the release's dated default if no text is supplied.
+    pub fn message(&self, p: &mut Pieces, system: Option<&str>, time: u64) {
+        p.control(START).control("system").control(MESSAGE);
+        let text = instructions(system.unwrap_or_default());
+        if system.is_some() {
+            p.data(&text);
+        } else {
+            let (year, month, day) = ymd(time);
+            p.control(&format!(
+                "{SYSTEM}\nCurrent date: {year:04}-{month:02}-{day:02}."
+            ));
+        }
+        self.close(p, &text);
     }
 
     /// After a system message's `text`: the strength where it states none,
@@ -173,8 +209,8 @@ fn content(p: &mut Pieces, m: &Message, media: &Media, at: usize) {
 }
 
 /// An assistant's turn: its reasoning to itself, then its calls, its text
-/// left out beside them, or its answer to the user.
-fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String> {
+/// left out beside them, or its answer to the user. `continues` means another assistant follows.
+pub fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String> {
     if !m.thought().is_empty() {
         p.control(START)
             .control("assistant to=self")
@@ -185,7 +221,7 @@ fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String>
         p.control(START)
             .control("assistant to=user")
             .control(MESSAGE);
-        p.data(&m.content).control(EOT);
+        p.data(&m.content).control(EOT).close();
         return Ok(());
     }
     let last = m.tool_calls.len() - 1;
@@ -207,6 +243,7 @@ fn assistant(p: &mut Pieces, m: &Message, continues: bool) -> Result<(), String>
         p.control("</atem:invoke>\n</atem:function_calls>");
         p.control(if at == last && !continues { EOT } else { EOM });
     }
+    p.close();
     Ok(())
 }
 

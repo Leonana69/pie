@@ -1070,8 +1070,13 @@ impl Weights {
 
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        self.store.bytes()
+        self.fixed_bytes()
             + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
+            + self.hosted_bytes()
+    }
+
+    fn fixed_bytes(&self) -> u64 {
+        self.store.bytes()
             + self
                 .decoded
                 .iter()
@@ -1080,6 +1085,12 @@ impl Weights {
             + self.adapter_bytes()
             + self.hosted_bytes()
             + self.slots.bytes()
+    }
+
+    /// [`Weights::bytes`] without the serving file's windows, among them
+    /// those `open_unclaimed` leaves in `hosted`.
+    pub(crate) fn private_bytes(&self) -> u64 {
+        self.fixed_bytes() + self.hosted.values().map(Buffer::private_bytes).sum::<u64>()
     }
 
     fn adapter_bytes(&self) -> u64 {

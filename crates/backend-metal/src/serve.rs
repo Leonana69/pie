@@ -797,7 +797,7 @@ impl Shell {
         // The device measures `kernel.dense` here over the model's shapes,
         // once: kept under the profiles and read back by later loads of the
         // same shapes on the same kernels, over the profile's own ladder.
-        let chip = crate::tune::dense::at_load(
+        let mut chip = crate::tune::dense::at_load(
             &device,
             chip,
             boot.profiles.as_deref(),
@@ -825,7 +825,7 @@ impl Shell {
         // laid), and kept under the profiles.
         let gdn_costs = crate::tune::gdn::at_load(
             &device,
-            &chip,
+            &mut chip,
             boot.profiles.as_deref(),
             &gdn_shapes(&boot.trace),
             boot.measure,
@@ -3177,6 +3177,12 @@ impl Shell {
         Ok(())
     }
 
+    pub(crate) fn private_weight_bytes(&self) -> u64 {
+        self.weights.private_bytes()
+            + self.pools.private_weight_bytes()
+            + self.ane.as_ref().map_or(0, |ane| ane.bytes().0)
+    }
+
     /// Puts the weights' own copies in the queue's residency set wherever a
     /// fire may read one in place: a cache whose atoms are not all in slots
     /// under a held set, and the load did not seat them all. A cache a held
@@ -3453,6 +3459,10 @@ impl Shell {
         self.device.cores()
     }
 
+    pub(crate) fn measured_on(&self) -> String {
+        crate::stored::measured_on(self.device.name(), self.device.cores())
+    }
+
     #[must_use]
     pub fn tuning(&self) -> &crate::kernels_metal::Tuning {
         &self.tuning
@@ -3470,7 +3480,9 @@ impl Shell {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn own_memory_in_use(&self) -> Option<u64> {
-        Some(self.device.allocated())
+        // At idle, 26 GiB allocated on a 36 GiB Mac plus 33% available
+        // hid a warning: only the in-use part can be credited as available.
+        Some(crate::device::iokit::gpu_system_in_use()?.min(self.device.allocated()))
     }
 
     /// The device's memory as one ledger, read off the owners that hold it

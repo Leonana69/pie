@@ -667,10 +667,11 @@ impl Template {
 /// A turn of `role`, its text what `write` writes. A turn is encoded whole,
 /// as the release encodes it: a newline may share a token with what is beside
 /// it.
-fn turn(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces)) {
+fn turn<T>(p: &mut Pieces, role: &str, write: impl FnOnce(&mut Pieces) -> T) -> T {
     p.control(TURN).control(role).control("\n");
-    write(p);
+    let result = write(p);
     p.control(TURN_END).close();
+    result
 }
 
 impl Template {

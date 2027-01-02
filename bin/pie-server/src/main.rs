@@ -191,6 +191,7 @@ async fn run_async(
             worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             controller: ctrl_addr.clone(),
             advertise: None,
+            auth_token_file: cfg.server.auth_token_file.clone(),
             max_upload: cfg.server.max_upload.as_bytes() as usize,
             beat: gateway::Beat::default(),
         },
