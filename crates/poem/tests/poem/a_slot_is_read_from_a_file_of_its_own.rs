@@ -9,7 +9,7 @@ use poem_ir::ParamPlacement;
 
 const MODEL: &str = r#"
 def forward(s, inputs):
-    x = s.e(inputs.tokens())
+    x = s.own(s.e(inputs.tokens()))
     output("y", s.aside.more(s.aside.w(x)))
 
 def config(width = 4, aside = 0):
@@ -17,7 +17,7 @@ def config(width = 4, aside = 0):
 
 def model(width = 4, aside = 0):
     return program(
-        struct(e = embed(8, width), aside = struct(w = linear(width, width, dtype.bf16), more = linear(width, width, dtype.bf16))),
+        struct(e = embed(8, width), own = linear(width, width, dtype.bf16), aside = struct(w = linear(width, width, dtype.bf16), more = linear(width, width, dtype.bf16))),
         forward,
         slots = ["aside", "aside.more"],
     )
@@ -25,6 +25,7 @@ def model(width = 4, aside = 0):
 const IMPORTER: &str = r#"
 def checkpoints(b, s, c):
     b.read(s.e, "e")
+    b.read(s.own, "own")
 
 def aside(b, s, c):
     b.read(s.aside.w, "w{}".format(c.width))
@@ -73,6 +74,14 @@ fn a_slot_is_read_from_a_file_of_its_own() {
     assert_eq!(placed("aside.w"), ParamPlacement::Slot);
     assert_eq!(placed("aside.more"), ParamPlacement::SlotPart);
     assert!(!placed("e").in_slot());
+    // An adapter corrects the model's own layers alone.
+    let linears = program.linears(Platform::Metal, &Knobs::default());
+    assert_eq!(Vec::from_iter(linears.unwrap()), ["own"]);
+    let read = program.read_linears().unwrap();
+    assert_eq!(
+        Vec::from_iter(read.iter().map(|linear| &*linear.path)),
+        ["own"]
+    );
 
     let read = |planes: &[&str], kind: &str| {
         let dir = tempfile::tempdir().unwrap();

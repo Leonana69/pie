@@ -2022,13 +2022,18 @@ impl Program {
     }
 
     /// The path of each `linear` the program holds under `knobs`: what
-    /// [`Knobs::adapters`] names it by.
+    /// [`Knobs::adapters`] names it by. Not those of a slot ([`Program::slots`]):
+    /// an adapter is of the model, not of what is laid beside it.
     pub fn linears(&self, platform: Platform, knobs: &Knobs) -> anyhow::Result<BTreeSet<String>> {
         use crate::star::paths::LINEARS;
         LINEARS.with(|l| *l.borrow_mut() = Some(BTreeSet::new()));
         let traced = self.trace("", platform, knobs);
         let linears = LINEARS.with(|l| l.borrow_mut().take());
-        traced.map(|_| linears.unwrap_or_default())
+        traced?;
+        let slots = self.slots();
+        let mut linears = linears.unwrap_or_default();
+        linears.retain(|path| !in_slot(&slots, path));
+        Ok(linears)
     }
 
     /// The head of a program that reads its embedding as one: the path an
@@ -2065,10 +2070,13 @@ impl Program {
         Ok(WITHIN.take())
     }
 
-    /// The `linear`s its importer reads of a release.
+    /// The `linear`s its importer reads of a release, as [`Program::linears`]
+    /// without those of a slot.
     pub fn read_linears(&self) -> anyhow::Result<Vec<Linear>> {
         let (mut leaves, adapting) = self.surveyed(BTreeMap::new(), false)?;
+        let slots = self.slots();
         Ok((adapting.linears.into_iter())
+            .filter(|(_, (path, ..))| !in_slot(&slots, path))
             .map(|(weight, (path, experts, shape))| Linear {
                 path,
                 experts,
