@@ -41,6 +41,8 @@
 mod anthropic;
 pub mod args;
 mod chat;
+pub mod clean;
+pub mod clips;
 pub mod demux;
 pub mod detect;
 pub mod embeddings;
@@ -56,6 +58,7 @@ pub mod incoming;
 pub mod look;
 pub mod models;
 pub mod multipart;
+pub mod numbers;
 mod openai;
 pub mod partial;
 pub mod peak;
@@ -65,7 +68,6 @@ pub mod request;
 pub mod rerank;
 pub mod seq2seq;
 pub mod sse;
-pub mod start;
 pub mod tagged;
 pub mod tools;
 pub mod turn;
@@ -82,7 +84,8 @@ pub use error::{ApiError, reply, served};
 pub use incoming::Incoming;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};
 pub use request::{
-    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, Part, ResponseFormat,
-    Role, Sampling, StructuralTag, Structure, Thinking, ToolCall, ToolChoice,
+    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, Pace, Part,
+    ResponseFormat, Role, Sampling, Splits, Still, StructuralTag, Structure, Thinking, ToolCall,
+    ToolChoice,
 };
 pub use sse::SseEvent;

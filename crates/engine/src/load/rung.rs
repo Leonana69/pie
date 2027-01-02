@@ -19,7 +19,7 @@
 //! Read and compute are the estimate's alone ([`FireEstimate::terms`]):
 //! work over the device's rates (the profile's `[rates]`), counted from what
 //! the load knows of the model and the compiled plan. No measured fire time
-//! is read at load; measured fire times only test the estimate (`pie tune
+//! is read at load; measured fire times only test the estimate (`pie-tune
 //! --check-estimate`), their crossover fitted from them
 //! ([`measured_effs`]).
 
@@ -142,7 +142,7 @@ impl RungFacts {
 /// prefill-shaped (one prompt, its last row sampled). A decode-shaped
 /// rung's lanes attend one key each (a fresh slot's own): its score is for
 /// picking the top, not a prediction of a long-context decode's time.
-/// Sources: the constants are the profile's `[rates]` (measured by `pie tune
+/// Sources: the constants are the profile's `[rates]` (measured by `pie-tune
 /// --rates` at `crate::rates`' shapes); the byte, flop, attention, state and
 /// elementwise counts are the trace's ([`super::Counts`]); `launches` are
 /// the backend's, from its compiled plan.
@@ -501,6 +501,9 @@ pub enum TopWhy {
     Argmax { eff: f64, live_share: f64 },
     /// One rung alone is feasible: no weighing to do.
     OnlyFeasible,
+    /// No rate weighs the rungs: the widest that leaves a working set
+    /// ([`widest`]).
+    Unweighed,
 }
 
 /// No rung offered is feasible: each rung, its span and why it is not.
@@ -593,6 +596,37 @@ pub fn fire_top(
         .copied()
         .collect();
     top_rung(&held, live_capacity_bytes, estimate)
+}
+
+/// Why a rung is no top of a load with no rates: what its span leaves of the
+/// room holds no working set.
+pub const PAST_THE_ROOM: &str = "its span leaves no room for one working set";
+
+/// The fire top where no rate weighs the rungs (a load that measures
+/// nothing, on a device whose profile states none): the widest feasible rung
+/// whose span leaves `kept` bytes of the `room` it shares with the state,
+/// one working set at the load's context. A working set past half the room
+/// is asked half of it: a load that shortens its context to what is left
+/// gives a fire no more than it keeps.
+pub fn widest(rungs: &[RungFacts], room: u64, kept: u64) -> Result<TopRung, NoRung> {
+    let spare = room - kept.min(room / 2);
+    let why = |rung: &RungFacts| {
+        rung.infeasible
+            .or((rung.span_bytes > spare).then_some(PAST_THE_ROOM))
+    };
+    (rungs.iter().filter(|rung| why(rung).is_none()))
+        .max_by_key(|rung| rung.tokens)
+        .map(|rung| TopRung {
+            tokens: rung.tokens,
+            lanes: rung.lanes,
+            span_bytes: rung.span_bytes,
+            why: TopWhy::Unweighed,
+        })
+        .ok_or_else(|| NoRung {
+            refused: (rungs.iter())
+                .map(|rung| (rung.tokens, rung.span_bytes, why(rung).unwrap_or("")))
+                .collect(),
+        })
 }
 
 /// The fire-top rule's argmax over `rungs` whose fires are `effs` efficient (one
@@ -720,20 +754,82 @@ fn share(span: u64, live: u64) -> f64 {
     span as f64 / live as f64
 }
 
+/// The rows a rung past the asked top is a multiple of.
+const PAST_TOP_STEP: u32 = 128;
+
+/// The next fire tried where one of `tokens` does not fit: half of it, and
+/// the `asked` top's own before any under it.
+#[must_use]
+pub fn halved(tokens: u32, asked: u32) -> u32 {
+    let half = tokens / 2;
+    if tokens > asked {
+        half.max(asked)
+    } else {
+        half
+    }
+}
+
+/// The rungs a ladder offers past the `asked` top, narrowest first: where
+/// the model states a pass its guests cannot cut past it, the narrowest that
+/// holds the widest such pass (`Facts::fire_rows`), then half of it, a
+/// quarter, down to the narrowest that holds the pass of its default sizes
+/// (`Facts::default_pass`), which a load must hold where it can. A load lays
+/// the widest its device holds ([`holding`]): the widest pass of a clip is
+/// its release's own length, its default one the shortest worth serving.
+/// None for a model that states no such pass, whose ladder is the asked one.
+/// The asked top is where the rates' tables end, not what a kernel takes:
+/// past it the estimate holds their last rate.
+#[must_use]
+pub fn past_top(asked: u32, facts: &Facts) -> Vec<u32> {
+    let must = facts.default_pass().unwrap_or(0);
+    let rung = |rows: u32| rows.div_ceil(PAST_TOP_STEP).saturating_mul(PAST_TOP_STEP);
+    let mut rows = facts.fire_rows.unwrap_or(0).max(must);
+    let mut past = Vec::new();
+    while rows > asked {
+        past.push(rung(rows));
+        if rows <= must {
+            break;
+        }
+        rows = halved(rows, asked).max(must);
+    }
+    past.reverse();
+    past.dedup();
+    past
+}
+
+/// The rung of the pass a latent model draws its default size in, a still's
+/// beside its longest text or a clip's at its whole length: its rows, rounded
+/// as [`past_top`] rounds them. Laid under the `asked` top where the device
+/// lays no wider one, so a default just past a power of two is not held to
+/// half of the next. None where a rung of the ladder is as wide, or no asked
+/// one holds it, or the model draws none.
+#[must_use]
+pub fn default_rung(asked: u32, facts: &Facts) -> Option<u32> {
+    let fire = facts.default_fire.filter(|fire| fire.decode.is_some())?;
+    let rows = if facts.cut_rows.is_empty() {
+        facts.default_pass()?
+    } else {
+        fire.lane()
+    };
+    let rung = (rows.div_ceil(PAST_TOP_STEP)).checked_mul(PAST_TOP_STEP)?;
+    (rung < asked && !rung.is_power_of_two()).then_some(rung)
+}
+
 /// The fire top a load holds: `top` rows, or where the model states a fire
 /// its guests cannot cut (`Facts::fire_rows`) past it, the narrowest feasible
 /// rung that holds it, the widest where none does (a guest refuses what is
 /// past it; a warning where that leaves its default sizes' fire unheld,
 /// `Facts::default_pass`). Where the model reads a still of more token rows
 /// in one fire (`Facts::picture_rows`), the narrowest feasible rung that
-/// holds the still: refused, naming the still's rows, where no rung does.
-pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, String> {
-    holding_parts(rungs, top, facts).map(|(_, top)| top)
+/// holds the still; where no rung does `top` stands.
+pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> u32 {
+    holding_still(rungs, holding_fire(rungs, top, facts), facts)
 }
 
-fn holding_parts(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<(u32, u32), String> {
+/// [`holding`] of the fire no guest cuts alone.
+fn holding_fire(rungs: &[RungFacts], top: u32, facts: &Facts) -> u32 {
     let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
-    let top = match facts.fire_rows.filter(|&rows| rows > top) {
+    match facts.fire_rows.filter(|&rows| rows > top) {
         Some(rows) => feasible()
             .map(|r| r.tokens)
             .filter(|&tokens| tokens >= rows)
@@ -749,6 +845,18 @@ fn holding_parts(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<(u32, u
                          default sizes, which its guests cannot cut: the load serves at its \
                          widest, {served}, and refuses that fire by name"
                     ),
+                    // (a clip's default pass is its shortest at that size:
+                    // one naming no length is cut to what is held)
+                    None if !facts.cut_rows.is_empty() => {
+                        let held = facts.cut_rows.iter().rev().find(|&&cut| cut <= served);
+                        tracing::warn!(
+                            "no feasible rung holds the model's default clip, a fire of {rows} \
+                             rows its guests cut in length alone: the load serves at its widest, \
+                             {served}, so a clip naming no length comes shorter than the default, \
+                             of {} rows at most, and one naming a longer is refused by name",
+                            held.unwrap_or(&served)
+                        );
+                    }
                     None => tracing::info!(
                         "no feasible rung holds the model's widest fire of {rows} rows its \
                          guests cannot cut: the load serves at its widest, {served}, which holds \
@@ -759,47 +867,50 @@ fn holding_parts(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<(u32, u
             })
             .map_or(top, |held| held.max(top)),
         None => top,
-    };
-    let Some(span) = facts.picture_rows.filter(|&span| span > top) else {
-        return Ok((top, top));
-    };
-    rungs
-        .iter()
-        .filter(|r| r.infeasible.is_none() && r.tokens >= span)
-        .map(|r| r.tokens)
-        .min()
-        .map(|tokens| (top, tokens))
-        .ok_or_else(|| {
-            format!(
-                "no rung of this load holds the model's largest still, {span} token rows in one \
-                 fire: the widest feasible is {}",
-                rungs
-                    .iter()
-                    .filter(|r| r.infeasible.is_none())
-                    .map(|r| r.tokens)
-                    .max()
-                    .unwrap_or(0)
-            )
-        })
+    }
 }
 
-/// [`holding`] of a chosen rung: the span is the held rung's own, before
-/// laying it out with the fewer lanes a still needs.
-pub fn holding_top(rungs: &[RungFacts], pick: TopRung, facts: &Facts) -> Result<TopRung, String> {
-    let (fire_tokens, tokens) = holding_parts(rungs, pick.tokens, facts)?;
-    let lanes = rungs
-        .iter()
-        .find(|r| r.tokens == fire_tokens && fire_tokens != pick.tokens)
-        .map_or(pick.lanes, |r| r.lanes);
-    Ok(rungs
-        .iter()
-        .find(|r| r.tokens == tokens && tokens != pick.tokens)
-        .map_or(pick, |r| TopRung {
-            tokens,
-            lanes: r.lanes.min(lanes),
-            span_bytes: r.span_bytes,
-            why: pick.why,
-        }))
+/// [`holding`] of the largest still alone.
+fn holding_still(rungs: &[RungFacts], top: u32, facts: &Facts) -> u32 {
+    let Some(still) = facts.picture_rows.filter(|&still| still > top) else {
+        return top;
+    };
+    let wide = || rungs.iter().filter(|r| r.tokens >= still);
+    if let Some(held) = (wide().filter(|r| r.infeasible.is_none())).min_by_key(|r| r.tokens) {
+        return held.tokens;
+    }
+    if let Some(least) = wide().min_by_key(|r| r.tokens) {
+        tracing::info!(
+            "the model's largest still is not held: a fire of {} rows takes {} MiB, more than \
+             there is room for",
+            least.tokens,
+            least.span_bytes.div_ceil(1 << 20)
+        );
+    }
+    top
+}
+
+/// How a load whose fires do not hold a picture comes to read it.
+pub const PICTURE_ROOM: &str = "shorten `[engine] max_context`, give the server more memory, or \
+                                serve the model without its pictures where it can be";
+
+/// [`holding`] of a chosen rung: `pick`, or the rung that holds the model's
+/// widest fire. A still is one lane's, so the rung it takes adds no lanes to
+/// the ones held without it; its span is stated at its own.
+pub fn holding_top(rungs: &[RungFacts], pick: TopRung, facts: &Facts) -> TopRung {
+    let fire = holding_fire(rungs, pick.tokens, facts);
+    let tokens = holding_still(rungs, fire, facts);
+    let at = |tokens: u32| {
+        (rungs.iter())
+            .find(|r| r.tokens == tokens && tokens != pick.tokens)
+            .map_or((pick.lanes, pick.span_bytes), |r| (r.lanes, r.span_bytes))
+    };
+    TopRung {
+        tokens,
+        lanes: at(fire).0,
+        span_bytes: at(tokens).1,
+        why: pick.why,
+    }
 }
 
 /// The key a model is named by on a device's checks: its deployment (the
@@ -832,6 +943,27 @@ mod tests {
             infeasible: None,
             fire_lanes: 4096,
         }
+    }
+
+    /// With no rate to weigh the rungs, the widest that leaves a working set:
+    /// never one that takes the whole room, and one the device cannot lay is
+    /// none.
+    #[test]
+    fn an_unweighed_top_leaves_one_working_set() {
+        let mut rungs = [(128, 65), (1024, 500), (4096, 1500), (8192, 1900)]
+            .map(|(tokens, span)| rung(tokens, span));
+        let top = |rungs: &[RungFacts], kept: u64| {
+            widest(rungs, 2000 * MIB, kept * MIB).map(|top| top.tokens)
+        };
+        assert_eq!(top(&rungs, 50), Ok(8192));
+        assert_eq!(top(&rungs, 400), Ok(4096));
+        assert_eq!(top(&rungs, 900), Ok(1024));
+        // A context the room cannot hold leaves it half.
+        assert_eq!(top(&rungs, 9000), Ok(1024));
+        rungs[1].infeasible = Some("past one buffer");
+        assert_eq!(top(&rungs, 900), Ok(128));
+        let none = widest(&rungs[2..], 2000 * MIB, 900 * MIB).unwrap_err();
+        assert!(none.to_string().contains(PAST_THE_ROOM), "{none}");
     }
 
     fn constants(launch_ns: f64, bytes_per_ns: f64) -> crate::roofline::Constants {
@@ -880,6 +1012,50 @@ mod tests {
         }
     }
 
+    /// A model stating a pass past the asked top is offered the rung that
+    /// holds it, its halves and the one holding its default sizes; one
+    /// stating none, or one the ladder holds, none.
+    #[test]
+    fn a_pass_past_the_asked_top_is_offered_its_rungs() {
+        let facts = |fire_rows: Option<u32>, default_rows: Option<u32>| Facts {
+            fire_rows,
+            default_rows,
+            ..Facts::default()
+        };
+        let past = |fire, default| past_top(10_240, &facts(fire, default));
+        assert!(past(None, None).is_empty(), "a text model");
+        assert!(past(Some(1374), None).is_empty(), "held by the ladder");
+        // one size alone; a widest pass over its default's; a default past
+        // the top, which ends the halving
+        assert_eq!(past(Some(16_461), None), [16_512]);
+        assert_eq!(past(Some(33_272), Some(8_312)), [16_640, 33_280]);
+        assert_eq!(past(Some(33_272), Some(12_000)), [12_032, 16_640, 33_280]);
+        assert_eq!(
+            past(Some(150_000), Some(4_429)),
+            [18_816, 37_504, 75_008, 150_016]
+        );
+        // What a load lays of them: the widest its device holds.
+        let rungs = |widest: u32| -> Vec<RungFacts> {
+            ([4096, 8192, 10_240].into_iter())
+                .chain(past(Some(150_000), Some(4_429)))
+                .map(|tokens| RungFacts {
+                    tokens,
+                    lanes: 1,
+                    keys: 0,
+                    launches: 0,
+                    padded_rows: tokens,
+                    span_bytes: u64::from(tokens),
+                    infeasible: (tokens > widest).then_some("past one binding"),
+                    fire_lanes: 1,
+                })
+                .collect()
+        };
+        let model = facts(Some(150_000), Some(4_429));
+        assert_eq!(holding(&rungs(20_000), 8192, &model), 18_816);
+        assert_eq!(holding(&rungs(u32::MAX), 8192, &model), 150_016);
+        assert_eq!(holding(&rungs(10_240), 8192, &model), 10_240);
+    }
+
     #[test]
     fn an_infeasible_rung_is_never_chosen() {
         let e = estimate(1_000_000_000, 1.0);
@@ -907,50 +1083,93 @@ mod tests {
     }
 
     #[test]
+    fn a_default_between_two_rungs_has_its_own() {
+        let drawn = |[patches, text, streams]: [u32; 3], default, cut_rows: &[u32]| Facts {
+            fire_rows: Some(20_000),
+            default_rows: Some(default),
+            cut_rows: cut_rows.to_vec(),
+            default_fire: Some(poem_ir::DefaultFire {
+                lanes: 1,
+                patches,
+                voxels: patches,
+                text,
+                streams,
+                decode: Some(poem_ir::Decode {
+                    frame: 1 << 20,
+                    latent: 0,
+                    beside: 0,
+                    frames: [1, 0],
+                }),
+            }),
+            ..Facts::default()
+        };
+        let still = drawn([4096, 546, 0], 4642, &[]);
+        assert_eq!(default_rung(10_240, &still), Some(4736));
+        // (the asked top holds it as narrowly, or none does)
+        assert_eq!(default_rung(4736, &still), None);
+        assert_eq!(default_rung(4096, &still), None);
+        assert_eq!(
+            default_rung(10_240, &drawn([3500, 500, 0], 4000, &[])),
+            None
+        );
+        // a clip's whole length, not its shortest
+        let clip = drawn([6144, 2048, 126], 4002, &[4002, 6356, 8318]);
+        assert_eq!(default_rung(10_240, &clip), Some(8320));
+        // a model that draws nothing keeps its ladder
+        let mut chat = still;
+        chat.default_fire = None;
+        assert_eq!(default_rung(10_240, &chat), None);
+    }
+
+    #[test]
     fn a_top_holds_the_model_s_largest_still() {
-        let mut rungs = [64, 128, 256, 512, 1024].map(|tokens| rung(tokens, 1));
+        let mut rungs = vec![rung(256, 1), rung(512, 2), rung(1024, 4)];
         let still = |picture_rows| Facts {
             picture_rows,
             ..Facts::default()
         };
-        assert_eq!(holding(&rungs, 256, &still(None)), Ok(256));
-        assert_eq!(holding(&rungs, 256, &still(Some(273))), Ok(512));
-        assert_eq!(holding(&rungs, 1024, &still(Some(273))), Ok(1024));
-        let selected = pick(&rungs[..1], &[1.0], u64::MAX).unwrap();
-        let unchanged = holding_top(&rungs, selected, &Facts::default());
-        assert_eq!(unchanged, Ok(selected));
-        let held = [None, Some(128)].map(|fire_rows| {
+        assert_eq!(holding(&rungs, 256, &still(None)), 256);
+        assert_eq!(holding(&rungs, 256, &still(Some(273))), 512);
+        assert_eq!(holding(&rungs, 1024, &still(Some(273))), 1024);
+        rungs[1].infeasible = Some("no room");
+        rungs[2].infeasible = Some("no room");
+        assert_eq!(holding(&rungs, 256, &still(Some(273))), 256);
+    }
+
+    #[test]
+    fn a_still_takes_a_wider_rung_and_none_of_its_lanes() {
+        let rungs = [rung(128, 1), rung(512, 2), rung(1024, 4)];
+        let pick = TopRung {
+            tokens: 128,
+            lanes: 128,
+            span_bytes: MIB,
+            why: TopWhy::OnlyFeasible,
+        };
+        let held = |fire_rows, picture_rows| {
             let facts = Facts {
                 fire_rows,
-                ..still(Some(273))
+                picture_rows,
+                ..Facts::default()
             };
-            let top = holding_top(&rungs, selected, &facts).unwrap();
-            (top.tokens, top.lanes)
-        });
-        assert_eq!(held, [(512, 64), (512, 128)]);
-        rungs[3].infeasible = Some("no room");
-        rungs[4].infeasible = Some("no room");
-        assert!(holding(&rungs, 256, &still(Some(273))).is_err_and(|why| why.contains("273")));
+            let held = holding_top(&rungs, pick, &facts);
+            (held.tokens, held.lanes)
+        };
+        assert_eq!(held(None, None), (128, 128));
+        assert_eq!(held(None, Some(273)), (512, 128));
+        // A fire no guest cuts may be of many lanes: its rung's are kept.
+        assert_eq!(held(Some(300), None), (512, 256));
+        assert_eq!(held(Some(300), Some(600)), (1024, 256));
     }
 
     #[test]
     fn a_top_holds_the_model_s_uncut_fire_or_the_most_the_load_has_room_for() {
-        let mut rungs = [rung(64, 1), rung(512, 2), rung(1024, 4), rung(1026, 5)];
+        let mut rungs = vec![rung(512, 2), rung(1024, 4), rung(1026, 5)];
         let facts = Facts {
             fire_rows: Some(1026),
             ..Facts::default()
         };
-        assert_eq!(holding(&rungs, 512, &facts), Ok(1026));
-        let selected = pick(&rungs[..1], &[1.0], u64::MAX).unwrap();
-        for picture_rows in [None, Some(280)] {
-            let facts = Facts {
-                picture_rows,
-                ..facts.clone()
-            };
-            let held = holding_top(&rungs, selected, &facts).unwrap();
-            assert_eq!((held.tokens, held.lanes), (1026, rungs[3].lanes));
-        }
-        rungs[3].infeasible = Some("no room");
-        assert_eq!(holding(&rungs, 512, &facts), Ok(1024));
+        assert_eq!(holding(&rungs, 512, &facts), 1026);
+        rungs[2].infeasible = Some("no room");
+        assert_eq!(holding(&rungs, 512, &facts), 1024);
     }
 }

@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A lane's pooled row, by a number a lane: at one lane that is a scale, at more a
 //! row scale, another kernel. The load walks fires of several lanes too, so
 //! a fire of four meets no kernel it did not build before ready.
@@ -36,11 +34,9 @@ impl ForwardHybrid for Scaled {
 
 #[test]
 fn a_fire_of_several_lanes_meets_only_built_kernels() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-{NAME}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
@@ -61,7 +57,6 @@ fn a_fire_of_several_lanes_meets_only_built_kernels() {
                 max_lanes: 4,
                 max_tokens: 64,
                 buckets: vec![64],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 16,
                 context_from: Default::default(),
@@ -90,24 +85,27 @@ fn a_fire_of_several_lanes_meets_only_built_kernels() {
         .map(|lane| vec![lane, 2 * lane + 3, lane + 9])
         .collect();
     let mut ticket = engine
-        .submit(&FrameSubmission::of(Step {
-            lanes: lanes
-                .iter()
-                .zip(0..)
-                .map(|(tokens, slot)| Lane {
-                    slot,
-                    word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
-                    tokens: tokens.clone(),
-                    readout: Readout::Last,
-                    kv_less: true,
-                    ..Lane::default()
-                })
-                .collect(),
-            attachments: Vec::new(),
-            media: Vec::new(),
-            voxels: Vec::new(),
-            shape: None,
-        }))
+        .submit(&FrameSubmission::of(
+            engine::fire::TOP_RUNG,
+            Step {
+                lanes: lanes
+                    .iter()
+                    .zip(0..)
+                    .map(|(tokens, slot)| Lane {
+                        slot,
+                        word: trace.facts.word(&Request::new(tokens.len() as u32, false)),
+                        tokens: tokens.clone(),
+                        readout: Readout::Last,
+                        kv_less: true,
+                        ..Lane::default()
+                    })
+                    .collect(),
+                attachments: Vec::new(),
+                media: Vec::new(),
+                voxels: Vec::new(),
+                shape: None,
+            },
+        ))
         .expect("the fire runs");
     engine.settle_frame(&mut ticket).expect("the frame settles");
     for (tokens, readout) in lanes.iter().zip(&ticket.steps[0].readouts) {

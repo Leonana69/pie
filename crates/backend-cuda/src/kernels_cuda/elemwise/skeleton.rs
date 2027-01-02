@@ -1,20 +1,13 @@
 //! The row skeleton (`elemwise/skeleton.cuh`): one row a block (or, narrower than
 //! a warp's vectors, a run of a warp's lanes a row), held whole in
-//! registers, around a body that computes it in hooks over the skeleton. The
-//! body here is written by hand (`elemwise/skeleton.cu`), the skeleton's own
-//! reference; generated ones ([`crate::kernels_cuda::synth`]) fire through the same
-//! launch.
+//! registers, around a body that computes it in hooks over the skeleton, a
+//! generated one ([`crate::kernels_cuda::synth`]). `elemwise/skeleton.cu` holds
+//! two written by hand, which a test lowers.
 
 use super::BLOCK;
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, nonzero, refuse,
-};
+use crate::kernels_cuda::jit::{ArgValue, Ctx, Fire, Kernel, Launch, aligned16, nonzero, refuse};
 use crate::kernels_cuda::tensor::Tensor;
-use dtype::Dtype;
-
-const SKELETON: &str = "elemwise/skeleton.cu";
-
 /// The elements of one vector a thread loads: a row's width is whole
 /// vectors of it.
 pub const VEC_WIDTH: u32 = 8;
@@ -28,7 +21,7 @@ pub const MAX_WIDTH: u32 = BLOCK * VEC_WIDTH * MAX_PER;
 
 /// `pie::elemwise::Plane`, field for field: a plane's first element, how
 /// far apart its rows sit, in elements, the ids its rows are picked by
-/// (0: each row its own), the vectors of 8 it repeats every (0: as wide as
+/// (0: each row its own), the elements it repeats every (0: as wide as
 /// the row), and its rows, the ids' bound (an id past them picks row 0, as
 /// the gather kernels pick it).
 #[repr(C)]
@@ -159,7 +152,7 @@ impl Plane {
             base: t.ptr,
             row_stride: 0,
             ids: 0,
-            period: t.rows.saturating_mul(t.width) / VEC_WIDTH,
+            period: t.rows.saturating_mul(t.width),
             bound: 0,
             store: Store::WHOLE,
         }
@@ -170,16 +163,6 @@ impl Plane {
     #[must_use]
     pub fn each(t: &Tensor) -> Self {
         Self::rows(t)
-    }
-
-    /// Row `r` reads the table's row `ids[r]` (an embedding's rows, a lane's
-    /// modulation), `ids` a plane of i32 a row.
-    #[must_use]
-    pub fn gathered(table: &Tensor, ids: &Tensor) -> Self {
-        Self {
-            ids: ids.ptr,
-            ..Self::rows(table)
-        }
     }
 
     /// Columns `from..` of each of `t`'s rows: a row narrower than `t`'s
@@ -295,8 +278,6 @@ pub enum Schedule {
 }
 
 impl Schedule {
-    pub const ALL: [Schedule; 2] = [Schedule::Packed, Schedule::Spread];
-
     /// The schedule for `rows` rows of `width` on a device of
     /// `multiprocessors`: rows narrower than a block are spread while
     /// packing them takes at most a block for each eight multiprocessors,
@@ -487,6 +468,14 @@ pub(crate) fn fire(
     if !rowed.all(|(p, wide)| aligned16(p.base) && p.row_stride % if wide { 4 } else { 8 } == 0) {
         return Err(refuse(op, "a plane is not 16-byte aligned at every row"));
     }
+    let within =
+        |(k, p): (u32, &Plane)| (ones >> k) & 1 == 0 && !p.period.is_multiple_of(VEC_WIDTH);
+    if (0u32..).zip(ins).any(within) {
+        return Err(refuse(
+            op,
+            format!("a weight repeats within a vector of {VEC_WIDTH}"),
+        ));
+    }
     // `pie::elemwise::Planes<IN, OUT>`: the planes, then the width and the
     // skeleton's rows, the parts and the table's floats, two to an 8-byte
     // word.
@@ -570,61 +559,5 @@ pub(crate) fn fire_universal(
         op,
         Fire::at(kernel).apply(Launch::per_row(blocks, BLOCK).programmatic(ctx.tuning().pdl())),
         &[ArgValue::of_slice(&planes), fields, ctx.stage()],
-    )
-}
-
-/// A residual norm as a row skeleton's body: `y += x` in place, then `out` the
-/// RMS norm of `y` by `weight` (by `1 + weight` with `plus_one`), its
-/// squares summed a pair at a time. Rows up to 8192 bf16 wide, every plane
-/// 16-byte aligned.
-pub fn residual_add_rmsnorm(
-    ctx: &Ctx,
-    x: Tensor,
-    y: &mut Tensor,
-    weight: Tensor,
-    plus_one: bool,
-    eps: f32,
-    out: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "fused.residual_add_rmsnorm";
-    if y.dtype != Dtype::Bf16 {
-        return Err(Error::DtypeUnsupported {
-            op: OP,
-            dtype: y.dtype,
-        });
-    }
-    debug_assert!(
-        x.rows == y.rows && x.width == y.width && out.rows == y.rows && out.width == y.width,
-        "the residual, the stream and the normed row share one shape"
-    );
-    let per = per(OP, y.width)?;
-    let body = format!("::pie::elemwise::ResidualAddRmsnorm<{plus_one}>");
-    fire(
-        ctx,
-        OP,
-        kernel(
-            SKELETON,
-            &entrypoint(
-                &body,
-                y.width,
-                per,
-                &[Stored::Bf16; 3],
-                &[Stored::Bf16; 2],
-                (0, 0, 0),
-                false,
-                Schedule::Packed,
-            ),
-        ),
-        eps.arg(),
-        (
-            &[Plane::rows(&x), Plane::rows(y), Plane::shared(&weight)],
-            &[Stored::Bf16; 3],
-        ),
-        (&[Plane::rows(out), Plane::rows(y)], &[Stored::Bf16; 2]),
-        (y.rows, 1),
-        y.width,
-        0,
-        Shared::default(),
-        Schedule::Packed,
     )
 }

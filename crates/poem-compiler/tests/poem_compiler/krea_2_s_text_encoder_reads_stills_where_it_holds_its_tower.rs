@@ -51,6 +51,17 @@ fn krea_2_s_text_encoder_reads_stills_where_it_holds_its_tower() {
     };
     assert_eq!(names(&words), names(&stills));
 
+    // (a prompt's stills take rows of its sequence, which has room for them)
+    let context = |entry: &str| -> u64 {
+        let meta = crate::programs::program(entry).meta();
+        let meta: serde_json::Value = serde_json::from_str(&meta).expect("meta is JSON");
+        meta["context"].as_u64().expect("a context")
+    };
+    assert_eq!(
+        context("krea2(vision=1).poem"),
+        context("krea2.poem") + 1024
+    );
+
     let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
     compile_axes(&words, &budgets, &DeviceProfile::default()).unwrap_or_else(|e| panic!("{e}"));
     let budgets = budgets.with_patches(PatchLadder::new(4096, 4));

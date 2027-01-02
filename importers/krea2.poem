@@ -2,86 +2,130 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "told", "weight")
-load("../models/krea2.poem", "config")
+load("./lib/codec.poem", "read_conv", "read_conv_head", "weight")
 load("./lib/staged.poem", "reads")
-load("./lib/upscale.poem", "read_upscaler")
+load("./lib/stored.poem", "text_encoder")
+load("./lib/upscale.poem", "upscalers")
 load("./qwen3_vl.poem", "read_tower")
 
-def read_conv(reads, cv, stem):
-    name = stem + ".weight"
-    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-    reads.read(cv.bias, stem + ".bias")
+# The tensors of one weight in the two layouts its releases come in: the
+# makers' own names, which a DiT ComfyUI saves alone has too, and those of its
+# diffusers pipeline (`transformer/`, `vae/`; diffusers 0.43.0 models/transformers/transformer_krea2.py,
+# models/autoencoders/autoencoder_kl_qwenimage.py), the same values either way.
+FUSION_BLOCK = {
+    "prenorm.scale": "norm1.weight",
+    "postnorm.scale": "norm2.weight",
+    "attn.wq.weight": "attn.to_q.weight",
+    "attn.wk.weight": "attn.to_k.weight",
+    "attn.wv.weight": "attn.to_v.weight",
+    "attn.wo.weight": "attn.to_out.0.weight",
+    "attn.gate.weight": "attn.to_gate.weight",
+    "attn.qknorm.qnorm.scale": "attn.norm_q.weight",
+    "attn.qknorm.knorm.scale": "attn.norm_k.weight",
+    "mlp.gate.weight": "ff.gate.weight",
+    "mlp.up.weight": "ff.up.weight",
+    "mlp.down.weight": "ff.down.weight",
+    "mod.lin": "scale_shift_table",
+}
+DIT = {
+    "first": "img_in",
+    "tmlp.0": "time_embed.linear_1",
+    "tmlp.2": "time_embed.linear_2",
+    "tproj.1": "time_mod_proj",
+    "txtfusion.projector.weight": "text_fusion.projector.weight",
+    "txtfusion.layerwise_blocks": "text_fusion.layerwise_blocks",
+    "txtfusion.refiner_blocks": "text_fusion.refiner_blocks",
+    "txtmlp.0.scale": "txt_in.norm.weight",
+    "txtmlp.1": "txt_in.linear_1",
+    "txtmlp.3": "txt_in.linear_2",
+    "blocks": "transformer_blocks",
+    "last.norm.scale": "final_layer.norm.weight",
+    "last.modulation.lin": "final_layer.scale_shift_table",
+    "last.linear": "final_layer.linear",
+}
+RESNET = {
+    "residual.0.gamma": "norm1.gamma",
+    "residual.2": "conv1",
+    "residual.3.gamma": "norm2.gamma",
+    "residual.6": "conv2",
+    "shortcut": "conv_shortcut",
+}
+VAE = {
+    "conv1": "quant_conv",
+    "conv2": "post_quant_conv",
+    "decoder.conv1": "decoder.conv_in",
+    "decoder.head.0.gamma": "decoder.norm_out.gamma",
+    "decoder.head.2": "decoder.conv_out",
+    "encoder.conv1": "encoder.conv_in",
+    "encoder.head.0.gamma": "encoder.norm_out.gamma",
+    "encoder.head.2": "encoder.conv_out",
+}
 
-def conv_head(reads, cv, stem, rows_stored):
-    kernel = stem + ".weight"
-    natural = list(cv.w.shape)
-    natural[0] = rows_stored
-    rows = cv.w.shape[0]
-    reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-    bias = stem + ".bias"
-    held = stored(bias)
-    want = encoding(cv.bias.dtype)
-    head = cv.bias.name + ".head"
-    reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-    reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
+def read_b(reads, proj, stem):
+    reads.read(proj.w, stem + ".weight")
+    reads.read(proj.bias, stem + ".bias")
 
 def read_gamma(reads, w, name):
     reads.read_expr(w, src(name).transmute(w.shape, stored(name)), names = name)
 
-def read_resnet(reads, r, stem):
-    read_gamma(reads, r.norm1.w, stem + ".residual.0.gamma")
-    read_conv(reads, r.conv1, stem + ".residual.2")
-    read_gamma(reads, r.norm2.w, stem + ".residual.3.gamma")
-    read_conv(reads, r.conv2, stem + ".residual.6")
+def read_resnet(reads, r, stem, diffusers):
+    at = lambda tail: stem + "." + (RESNET[tail] if diffusers else tail)
+    read_gamma(reads, r.norm1.w, at("residual.0.gamma"))
+    read_conv(reads, r.conv1, at("residual.2"))
+    read_gamma(reads, r.norm2.w, at("residual.3.gamma"))
+    read_conv(reads, r.conv2, at("residual.6"))
     if r.shortcut != None:
-        read_conv(reads, r.shortcut, stem + ".shortcut")
+        read_conv(reads, r.shortcut, at("shortcut"))
 
-def read_mid(reads, mid, stem):
-    read_resnet(reads, mid.res0, stem + ".0")
-    n = lambda s: stem + ".1." + s
+def read_mid(reads, mid, side, diffusers):
+    res0, attn, res1 = ["mid_block.resnets.0", "mid_block.attentions.0", "mid_block.resnets.1"] if diffusers else ["middle.0", "middle.1", "middle.2"]
+    read_resnet(reads, mid.res0, side + res0, diffusers)
+    n = lambda s: side + attn + "." + s
     read_gamma(reads, mid.norm.w, n("norm.gamma"))
     for leg, nm in [(mid.to_qkv, "to_qkv"), (mid.proj, "proj")]:
         wname = n(nm) + ".weight"
         reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)), names = wname)
         reads.read(leg.bias, n(nm) + ".bias")
-    read_resnet(reads, mid.res1, stem + ".2")
+    read_resnet(reads, mid.res1, side + res1, diffusers)
+
+def read_stages(reads, stages, convs, side, diffusers):
+    """The levels of `side`: its resnets and what follows them, counted
+    through, but level by level in diffusers' decoder."""
+    up = side == "decoder."
+    flat = "vae." + side + ("down_blocks" if diffusers else "upsamples" if up else "downsamples")
+    idx = 0
+    for i, (stage, cv) in enumerate(zip(stages, convs)):
+        level = "vae.decoder.up_blocks.{}.".format(i) if up and diffusers else None
+        for r, block in enumerate(stage):
+            read_resnet(reads, block, level + "resnets." + str(r) if level else flat + "." + str(idx), diffusers)
+            idx += 1
+        if cv != None:
+            read_conv(reads, cv, (level + "upsamplers.0" if level else flat + "." + str(idx)) + ".resample.1")
+            idx += 1
 
 def read_vae(reads, v, latent_ch):
-    """Qwen-Image's VAE (`qwen_image_vae.safetensors`), its latents
-    `latent_ch` wide, under `vae.`."""
-    at = lambda tail: "vae." + tail
+    """Qwen-Image's VAE `v`, of `latent_ch` channels, under `vae.`."""
+    diffusers = has("vae.decoder.conv_in.weight")
+    at = lambda tail: "vae." + (VAE[tail] if diffusers else tail)
     read_conv(reads, v.post_quant_conv, at("conv2"))
-    conv_head(reads, v.quant_conv, at("conv1"), 2 * latent_ch)
+    read_conv_head(reads, v.quant_conv, at("conv1"), 2 * latent_ch)
 
     read_conv(reads, v.dec_in, at("decoder.conv1"))
-    read_mid(reads, v.dec_mid, at("decoder.middle"))
-    idx = 0
-    for stage, upc in zip(v.dec_up_res, v.dec_up_conv):
-        for block in stage:
-            read_resnet(reads, block, at("decoder.upsamples.{}".format(idx)))
-            idx += 1
-        if upc != None:
-            read_conv(reads, upc, at("decoder.upsamples.{}.resample.1".format(idx)))
-            idx += 1
+    read_mid(reads, v.dec_mid, "vae.decoder.", diffusers)
+    read_stages(reads, v.dec_up_res, v.dec_up_conv, "decoder.", diffusers)
     read_gamma(reads, v.dec_norm.w, at("decoder.head.0.gamma"))
     read_conv(reads, v.dec_out, at("decoder.head.2"))
 
     read_conv(reads, v.enc_in, at("encoder.conv1"))
-    idx = 0
-    for stage, dnc in zip(v.enc_dn_res, v.enc_dn_conv):
-        for block in stage:
-            read_resnet(reads, block, at("encoder.downsamples.{}".format(idx)))
-            idx += 1
-        if dnc != None:
-            read_conv(reads, dnc, at("encoder.downsamples.{}.resample.1".format(idx)))
-            idx += 1
-    read_mid(reads, v.enc_mid, at("encoder.middle"))
+    read_stages(reads, v.enc_dn_res, v.enc_dn_conv, "encoder.", diffusers)
+    read_mid(reads, v.enc_mid, "vae.encoder.", diffusers)
     read_gamma(reads, v.enc_norm.w, at("encoder.head.0.gamma"))
     read_conv(reads, v.enc_out, at("encoder.head.2"))
 
-def read_te(reads, te, prefix):
-    """Qwen 3's table and layers, under `prefix`."""
+def read_te(reads, te):
+    """The Qwen 3 layers `te`, under `te.`."""
+    held = ["te.model.language_model.", "te.language_model.", "te.model."]
+    prefix = ([p for p in held if has(p + "embed_tokens.weight")] or ["te.model."])[0]
     reads.read(te.embed, prefix + "embed_tokens.weight")
     for l, w in enumerate(te.layers):
         n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
@@ -97,152 +141,108 @@ def read_te(reads, te, prefix):
         reads.read(w.mlp.up, n("mlp.up_proj.weight"))
         reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
-# What stands before the DiT's names: ComfyUI's, or nothing.
-PREFIXES = ["model.diffusion_model.", ""]
+# What stands before the DiT's names: its release's folder and what ComfyUI
+# puts there, either, both or neither.
+PREFIXES = [folder + saved for saved in ["model.diffusion_model.", ""] for folder in ["dit.", ""]]
 
-# A tensor only a Krea 2 has, among the DiT's.
+# A tensor only a Krea 2 has, among its DiT's.
 TOLD_BY = "txtfusion.projector.weight"
 
-def prefix_of():
-    """What stands before the DiT's names in the checkpoint read, `None` in
-    one that holds no Krea 2."""
-    for p in PREFIXES:
-        for part in ["dit.", ""]:
-            if has(part + p + TOLD_BY):
-                return part + p
-    return None
-
 def checkpoints_of(c):
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
     def read_proj(reads, w, name):
-        if not reads.note(w, name):
-            weight(reads, w, name)
+        reads.read_from([(w, name, lambda: src(name))], lambda: weight(reads, w, name))
 
-    def read_fusion_block(reads, b, bp):
-        reads.read(b.prenorm.w, bp + "prenorm.scale")
-        read_proj(reads, b.wq, bp + "attn.wq.weight")
-        read_proj(reads, b.wk, bp + "attn.wk.weight")
-        read_proj(reads, b.wv, bp + "attn.wv.weight")
-        reads.read(b.q_norm.w, bp + "attn.qknorm.qnorm.scale")
-        reads.read(b.k_norm.w, bp + "attn.qknorm.knorm.scale")
-        read_proj(reads, b.gate, bp + "attn.gate.weight")
-        read_proj(reads, b.wo, bp + "attn.wo.weight")
-        reads.read(b.postnorm.w, bp + "postnorm.scale")
-        read_proj(reads, b.mlp.gate, bp + "mlp.gate.weight")
-        read_proj(reads, b.mlp.up, bp + "mlp.up.weight")
-        read_proj(reads, b.mlp.down, bp + "mlp.down.weight")
+    def read_fusion_block(reads, b, bp, diffusers):
+        at = lambda tail: bp + (FUSION_BLOCK[tail] if diffusers else tail)
+        reads.read(b.prenorm.w, at("prenorm.scale"))
+        read_proj(reads, b.wq, at("attn.wq.weight"))
+        read_proj(reads, b.wk, at("attn.wk.weight"))
+        read_proj(reads, b.wv, at("attn.wv.weight"))
+        reads.read(b.q_norm.w, at("attn.qknorm.qnorm.scale"))
+        reads.read(b.k_norm.w, at("attn.qknorm.knorm.scale"))
+        read_proj(reads, b.gate, at("attn.gate.weight"))
+        read_proj(reads, b.wo, at("attn.wo.weight"))
+        reads.read(b.postnorm.w, at("postnorm.scale"))
+        read_proj(reads, b.mlp.gate, at("mlp.gate.weight"))
+        read_proj(reads, b.mlp.up, at("mlp.up.weight"))
+        read_proj(reads, b.mlp.down, at("mlp.down.weight"))
 
-    def read_dit(reads, d, p):
+    def read_dit(reads, d, p, diffusers):
         dim = c.dim
-        read_b(reads, d.first, p + "first")
-        read_b(reads, d.tmlp_0, p + "tmlp.0")
-        read_b(reads, d.tmlp_2, p + "tmlp.2")
-        read_b(reads, d.tproj, p + "tproj.1")
+        at = lambda tail: p + (DIT[tail] if diffusers else tail)
+        read_b(reads, d.first, at("first"))
+        read_b(reads, d.tmlp_0, at("tmlp.0"))
+        read_b(reads, d.tmlp_2, at("tmlp.2"))
+        read_b(reads, d.tproj, at("tproj.1"))
 
         n_taps = len(c.te_taps)
-        proj_name = p + "txtfusion.projector.weight"
+        proj_name = at("txtfusion.projector.weight")
         for i, pw in enumerate(d.txtfusion.proj_w):
             reads.read_expr(pw, src(proj_name).transmute([n_taps], stored(proj_name)).slice(0, i, 1), names = proj_name)
         for i, b in enumerate(d.txtfusion.layerwise):
-            read_fusion_block(reads, b, p + "txtfusion.layerwise_blocks.{}.".format(i))
+            read_fusion_block(reads, b, "{}.{}.".format(at("txtfusion.layerwise_blocks"), i), diffusers)
         for i, b in enumerate(d.txtfusion.refiners):
-            read_fusion_block(reads, b, p + "txtfusion.refiner_blocks.{}.".format(i))
-        reads.read(d.txtfusion.txt_norm.w, p + "txtmlp.0.scale")
-        read_b(reads, d.txtfusion.txt_fc1, p + "txtmlp.1")
-        read_b(reads, d.txtfusion.txt_fc2, p + "txtmlp.3")
+            read_fusion_block(reads, b, "{}.{}.".format(at("txtfusion.refiner_blocks"), i), diffusers)
+        reads.read(d.txtfusion.txt_norm.w, at("txtmlp.0.scale"))
+        read_b(reads, d.txtfusion.txt_fc1, at("txtmlp.1"))
+        read_b(reads, d.txtfusion.txt_fc2, at("txtmlp.3"))
 
         for i, b in enumerate(d.blocks):
-            bp = p + "blocks.{}.".format(i)
-            reads.read(b.mod_lin, bp + "mod.lin")
-            read_fusion_block(reads, b, bp)
+            bp = "{}.{}.".format(at("blocks"), i)
+            if diffusers:
+                table = bp + FUSION_BLOCK["mod.lin"]
+                reads.read_expr(b.mod_lin, src(table).transmute(b.mod_lin.shape, stored(table)), names = table)
+            else:
+                reads.read(b.mod_lin, bp + "mod.lin")
+            read_fusion_block(reads, b, bp, diffusers)
 
-        reads.read(d.last_norm.w, p + "last.norm.scale")
-        lmod_name = p + "last.modulation.lin"
+        reads.read(d.last_norm.w, at("last.norm.scale"))
+        lmod_name = at("last.modulation.lin")
         reads.read_expr(d.last_mod, src(lmod_name).transmute([2 * dim], stored(lmod_name)), names = lmod_name)
-        read_b(reads, d.last_linear, p + "last.linear")
+        read_b(reads, d.last_linear, at("last.linear"))
 
-    def read(reads, m, p):
-        read_dit(reads, m.dit, p)
-        if has_prefix("te."):
-            read_te(reads, m.te, "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model.")
-        if has_prefix("vae."):
-            read_vae(reads, m.vae, c.latent_ch)
+    def layout(told_by, diffusers):
+        found = lambda: [p for p in PREFIXES if has(p + told_by)]
 
-    def read_all(b, m, p):
-        read(reads(b), m, p)
-        if c.vision:
-            read_tower(b, m.tower, "te.model.visual.", False)
+        def read(b, m):
+            staged = reads(b)
+            # (none is found where no checkpoint is at hand, as where a
+            # LoRA's layers are looked for)
+            read_dit(staged, m.dit, (found() or [""])[0], diffusers)
+            if has_prefix("te."):
+                read_te(staged, m.te)
+            if has_prefix("vae."):
+                read_vae(staged, m.vae, c.latent_ch)
+            if c.vision:
+                read_tower(b, m.tower, "te.model.visual.")
 
-    return [
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda chk: prefix_of() != None,
-            extra = lambda b, m: read_all(b, m, prefix_of()),
-        ),
-    ]
+        return checkpoint("hf", recognizes = lambda chk: found() != [], extra = read)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+    return [layout(TOLD_BY, False), layout(DIT[TOLD_BY], True)]
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    # A DiT saved alone comes with no tokenizer; its text encoder reads Qwen
+    # 3's, which pie ships (`importers/tokenizers/qwen3`).
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     return checkpoints_of(c)
 
-def upscalers(b, s, m):
-    """An upscaler in a file of its own, as what the model `m` holds in the
-    slot of its depth."""
-    read_upscaler(reads(b), s.upscaler)
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.txtfusion.**": compute(target),
+        "te.**": text_encoder(target),
+    }
 
-def loras(b, s, m):
-    """The names a LoRA of the family gives the weights it adds to, those of
-    its transformer alone: Krea's own names and diffusers'. Before them stands what the tool that wrote it puts there:
-    kohya's `lora_unet_`, ComfyUI's `diffusion_model.`, diffusers'
-    `transformer.`, or nothing. A `.` in one stands for kohya's `_` too."""
-    r = reads(b)
-    d = s.dit
-    fusion = d.txtfusion
+# What is laid in its slots (`models/krea2.poem`).
+slots = {"upscaler": upscalers}
 
-    def layer(w, names):
-        for name in names:
-            for p in ["diffusion_model.", "lora_unet_", "transformer.", ""]:
-                r.read(w, p + name)
-
-    def block(w, own, theirs):
-        for leg, a, z in [
-            (w.wq, "attn.wq", "attn.to_q"),
-            (w.wk, "attn.wk", "attn.to_k"),
-            (w.wv, "attn.wv", "attn.to_v"),
-            (w.wo, "attn.wo", "attn.to_out.0"),
-            (w.wo, "attn.wo", "attn.to_out"),
-            (w.gate, "attn.gate", "attn.to_gate"),
-            (w.mlp.gate, "mlp.gate", "ff.gate"),
-            (w.mlp.up, "mlp.up", "ff.up"),
-            (w.mlp.down, "mlp.down", "ff.down"),
-        ]:
-            layer(leg, [own + a + ".weight", theirs + z + ".weight"])
-
-    for proj, own, theirs in [
-        (d.first, "first", "img_in"),
-        (d.tmlp_0, "tmlp.0", "time_embed.linear_1"),
-        (d.tmlp_2, "tmlp.2", "time_embed.linear_2"),
-        (d.tproj, "tproj.1", "time_mod_proj"),
-        (fusion.txt_fc1, "txtmlp.1", "txt_in.linear_1"),
-        (fusion.txt_fc2, "txtmlp.3", "txt_in.linear_2"),
-        (d.last_linear, "last.linear", "final_layer.linear"),
-    ]:
-        layer(proj.w, [own + ".weight", theirs + ".weight"])
-
-    # One row over the taps, each a weight of its own here.
-    for i, w in enumerate(fusion.proj_w):
-        layer(w, [at + ".projector.weight[:, {}]".format(i) for at in ["txtfusion", "text_fusion"]])
-    for own, blocks in [("layerwise_blocks", fusion.layerwise), ("refiner_blocks", fusion.refiners)]:
-        for i, w in enumerate(blocks):
-            at = "{}.{}.".format(own, i)
-            block(w, "txtfusion." + at, "text_fusion." + at)
-    for i, w in enumerate(d.blocks):
-        block(w, "blocks.{}.".format(i), "transformer_blocks.{}.".format(i))
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its VAE's own tiles where it is asked for them (diffusers 0.43.0
+    # models/autoencoders/autoencoder_kl_qwenimage.py:727-732,
+    # :996-997, :1027): 256 pixels a side, 192 apart, each blended
+    # over the 64 they overlap into those above and left of it. Its encode is
+    # never tiled: that makes another latent.
+    return ("latent.wasm", {"decode": {"tile": 256, "stride": 192, "blend": 64}})

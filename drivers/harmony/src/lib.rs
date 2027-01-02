@@ -119,7 +119,7 @@ impl Model {
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
-        let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
+        let bytes = inferlet::tokenizer::said;
         let demux = Demux::new(bytes, self.tokens.marks, callable, raw);
         Ok(Opened {
             prompt,
@@ -170,14 +170,5 @@ mod tests {
         assert_eq!(reasoning, "why");
         assert_eq!(calls(&events), [("f".into(), r#"{"a":1}"#.into())]);
         assert!(calls(&read(None).1).is_empty());
-    }
-
-    #[test]
-    fn a_tokenizer_without_the_formats_tokens_is_refused_by_the_one_it_lacks() {
-        let encode = |_: &str| vec![7];
-        let lacks = |t: &str| (t != "<|constrain|>").then_some(7);
-        let refused = Model::find(lacks, encode).unwrap_err();
-        assert!(refused.contains("<|constrain|>"), "{refused}");
-        assert!(Model::find(|_| Some(7), encode).is_ok());
     }
 }

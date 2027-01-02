@@ -8,6 +8,8 @@
 # and an attention block's projections in and out are linears in SDXL's and
 # convolutions of one pixel in SD 1.5's, the same numbers.
 
+load("./codec.poem", "read_conv")
+
 def diffusers_names(p):
     """diffusers' names, under the prefix `p`."""
     block = lambda side, kind: lambda i, r: "{}{}_blocks.{}.{}.{}".format(p, side, i, kind, r)
@@ -83,64 +85,59 @@ def stability_names(p, u):
         ),
     )
 
-def _biased(reads, proj, stem):
+def biased(reads, proj, stem):
+    """What is read by a weight and a bias of the name `stem`."""
     reads.read(proj.w, stem + ".weight")
     reads.read(proj.bias, stem + ".bias")
 
-def _conv(reads, cv, stem):
+def pointwise(reads, proj, stem):
+    """A linear, or a convolution of one pixel, as its release stores it."""
     name = stem + ".weight"
-    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-    reads.read(cv.bias, stem + ".bias")
-
-# (a linear, or a convolution of one pixel, as its release stores it)
-def _pointwise(reads, proj, stem):
-    name = stem + ".weight"
-    if not reads.note(proj.w, name):
-        if len(shape(name)) == 2:
-            reads.read(proj.w, name)
-        else:
-            reads.read_expr(proj.w, src(name).transmute(proj.w.shape, stored(name)))
+    if len(shape(name, assumed = proj.w.shape)) == 2:
+        reads.read(proj.w, name)
+    else:
+        reads.read_expr(proj.w, src(name).transmute(proj.w.shape, stored(name)), names = name)
     reads.read(proj.bias, stem + ".bias")
 
 def _resnet(reads, r, stem, leaf):
-    _biased(reads, r.norm1, stem + "." + leaf.norm1)
-    _conv(reads, r.conv1, stem + "." + leaf.conv1)
-    _biased(reads, r.time_proj, stem + "." + leaf.time_proj)
-    _biased(reads, r.norm2, stem + "." + leaf.norm2)
-    _conv(reads, r.conv2, stem + "." + leaf.conv2)
+    biased(reads, r.norm1, stem + "." + leaf.norm1)
+    read_conv(reads, r.conv1, stem + "." + leaf.conv1)
+    biased(reads, r.time_proj, stem + "." + leaf.time_proj)
+    biased(reads, r.norm2, stem + "." + leaf.norm2)
+    read_conv(reads, r.conv2, stem + "." + leaf.conv2)
     if r.shortcut != None:
-        _conv(reads, r.shortcut, stem + "." + leaf.shortcut)
+        read_conv(reads, r.shortcut, stem + "." + leaf.shortcut)
 
 def _transformer(reads, st, stem):
     # Both codebases name what is inside an attention block alike.
-    _biased(reads, st.norm, stem + ".norm")
-    _pointwise(reads, st.proj_in, stem + ".proj_in")
+    biased(reads, st.norm, stem + ".norm")
+    pointwise(reads, st.proj_in, stem + ".proj_in")
     for i, b in enumerate(st.blocks):
         bp = "{}.transformer_blocks.{}.".format(stem, i)
-        _biased(reads, b.norm1, bp + "norm1")
+        biased(reads, b.norm1, bp + "norm1")
         reads.read(b.attn1_q, bp + "attn1.to_q.weight")
         reads.read(b.attn1_k, bp + "attn1.to_k.weight")
         reads.read(b.attn1_v, bp + "attn1.to_v.weight")
-        _biased(reads, b.attn1_out, bp + "attn1.to_out.0")
-        _biased(reads, b.norm2, bp + "norm2")
+        biased(reads, b.attn1_out, bp + "attn1.to_out.0")
+        biased(reads, b.norm2, bp + "norm2")
         reads.read(b.attn2_q, bp + "attn2.to_q.weight")
         reads.read(b.attn2_k, bp + "attn2.to_k.weight")
         reads.read(b.attn2_v, bp + "attn2.to_v.weight")
-        _biased(reads, b.attn2_out, bp + "attn2.to_out.0")
-        _biased(reads, b.norm3, bp + "norm3")
-        _biased(reads, b.ff_in, bp + "ff.net.0.proj")
-        _biased(reads, b.ff_out, bp + "ff.net.2")
-    _pointwise(reads, st.proj_out, stem + ".proj_out")
+        biased(reads, b.attn2_out, bp + "attn2.to_out.0")
+        biased(reads, b.norm3, bp + "norm3")
+        biased(reads, b.ff_in, bp + "ff.net.0.proj")
+        biased(reads, b.ff_out, bp + "ff.net.2")
+    pointwise(reads, st.proj_out, stem + ".proj_out")
 
-def _read_way_down(reads, u, names):
+def read_way_down(reads, u, names):
     """What a U-Net and a ControlNet of it both hold: the embedders, the way
     down and the middle."""
-    _biased(reads, u.time_embed.linear_1, names.time(1))
-    _biased(reads, u.time_embed.linear_2, names.time(2))
+    biased(reads, u.time_embed.linear_1, names.time(1))
+    biased(reads, u.time_embed.linear_2, names.time(2))
     if hasattr(u, "add_embed"):
-        _biased(reads, u.add_embed.linear_1, names.add(1))
-        _biased(reads, u.add_embed.linear_2, names.add(2))
-    _conv(reads, u.conv_in, names.conv_in)
+        biased(reads, u.add_embed.linear_1, names.add(1))
+        biased(reads, u.add_embed.linear_2, names.add(2))
+    read_conv(reads, u.conv_in, names.conv_in)
 
     for i, (stage_r, stage_a, conv) in enumerate(zip(u.down_res, u.down_attn, u.down_conv)):
         for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
@@ -148,7 +145,7 @@ def _read_way_down(reads, u, names):
             if attn != None:
                 _transformer(reads, attn, names.down_attn(i, r))
         if conv != None:
-            _conv(reads, conv, names.down_conv(i))
+            read_conv(reads, conv, names.down_conv(i))
 
     _resnet(reads, u.mid_res0, names.mid_res(0), names.resnet)
     _transformer(reads, u.mid_attn, names.mid_attn)
@@ -156,77 +153,14 @@ def _read_way_down(reads, u, names):
 
 def read_unet(reads, u, names):
     """The U-Net `u`'s weights, each by the name `names` spells it."""
-    _read_way_down(reads, u, names)
+    read_way_down(reads, u, names)
     for i, (stage_r, stage_a, conv) in enumerate(zip(u.up_res, u.up_attn, u.up_conv)):
         for r, (res, attn) in enumerate(zip(stage_r, stage_a)):
             _resnet(reads, res, names.up_res(i, r), names.resnet)
             if attn != None:
                 _transformer(reads, attn, names.up_attn(i, r))
         if conv != None:
-            _conv(reads, conv, names.up_conv(i))
+            read_conv(reads, conv, names.up_conv(i))
 
-    _biased(reads, u.conv_norm_out, names.norm_out)
-    _conv(reads, u.conv_out, names.conv_out)
-
-def _union(reads, u, p):
-    """What a union ControlNet reads which kind of picture it is given by. A
-    file of fewer kinds than the program counts is one of as many whose last
-    are never given: zeros."""
-    def as_many(name, axis, wanted):
-        held = shape(name)[axis]
-        if held == wanted[axis]:
-            return src(name)
-        beside = list(wanted)
-        beside[axis] -= held
-        return concat(axis, [src(name), fill(0.0, beside, stored(name))])
-
-    given = p + "control_add_embedding.linear_1"
-    reads.read_expr(u.given.linear_1.w, as_many(given + ".weight", 1, u.given.linear_1.w.shape), names = given + ".weight")
-    reads.read(u.given.linear_1.bias, given + ".bias")
-    _biased(reads, u.given.linear_2, p + "control_add_embedding.linear_2")
-    kinds = p + "task_embedding"
-    reads.read_expr(u.kinds, as_many(kinds, 0, u.kinds.shape), names = kinds)
-    # (one layer, its attention's query, key and value in one weight, of which
-    # the last is read: `_union`)
-    at = p + "transformer_layes.0."
-    _biased(reads, u.norm1, at + "ln_1")
-    width = u.v.w.shape[0]
-    for w, name in [(u.v.w, at + "attn.in_proj_weight"), (u.v.bias, at + "attn.in_proj_bias")]:
-        reads.read_expr(w, src(name).slice(0, 2 * width, width), names = name)
-    _biased(reads, u.out, at + "attn.out_proj")
-    _biased(reads, u.norm2, at + "ln_2")
-    _biased(reads, u.ff_in, at + "mlp.c_fc")
-    _biased(reads, u.ff_out, at + "mlp.c_proj")
-    _biased(reads, u.shift, p + "spatial_ch_projs")
-
-def read_control(reads, net):
-    """The ControlNet `net`'s weights: by diffusers' names, or by those of its
-    makers' code, whose file keeps them under `control_model.` or under
-    nothing."""
-    p = "control_model." if has_prefix("control_model.") else ""
-    diffusers = has(p + "controlnet_cond_embedding.conv_in.weight")
-    _read_way_down(reads, net, diffusers_names(p) if diffusers else stability_names(p, net))
-    if diffusers:
-        at = p + "controlnet_cond_embedding."
-        first, last = at + "conv_in", at + "conv_out"
-        between = lambda i: "{}blocks.{}".format(at, i)
-        down = lambda i: "{}controlnet_down_blocks.{}".format(p, i)
-        mid = p + "controlnet_mid_block"
-        # (a union, which its makers write by diffusers' names alone)
-        if hasattr(net, "union") and has(p + "task_embedding"):
-            _union(reads, net.union, p)
-    else:
-        # (its convolutions stand among their SiLUs, two places each)
-        at = lambda i: "{}input_hint_block.{}".format(p, 2 * i)
-        first, last = at(0), at(1 + 2 * len(net.hint_keep))
-        between = lambda i: at(1 + i)
-        down = lambda i: "{}zero_convs.{}.0".format(p, i)
-        mid = p + "middle_block_out.0"
-    _conv(reads, net.hint_in, first)
-    for i, (keep, halve) in enumerate(zip(net.hint_keep, net.hint_halve)):
-        _conv(reads, keep, between(2 * i))
-        _conv(reads, halve, between(2 * i + 1))
-    _conv(reads, net.hint_out, last)
-    for i, zero in enumerate(net.zero_down):
-        _pointwise(reads, zero, down(i))
-    _pointwise(reads, net.zero_mid, mid)
+    biased(reads, u.conv_norm_out, names.norm_out)
+    read_conv(reads, u.conv_out, names.conv_out)

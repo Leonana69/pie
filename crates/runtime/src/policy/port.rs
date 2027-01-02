@@ -58,10 +58,6 @@ impl std::error::Error for LoadError {}
 fn host() -> Host {
     Host::new(Config {
         supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-        // The port's thread keeps the time and runs the rounds.
-        // plex-host documents `manual` for scenario tests; a port that
-        // keeps the time is the same mode.
-        manual: true,
         ..Config::default()
     })
 }
@@ -218,10 +214,6 @@ const STORES: Cache = Cache {
                 let capacity = u64::from(kv.capacity_pages());
                 rooms[0].0 += capacity;
                 rooms[0].1 += capacity - u64::from(kv.pages_out());
-                rooms[1].0 += u64::from(kv.host_swap_capacity());
-                rooms[1].1 += kv.host_swap_available() as u64;
-                rooms[2].0 += u64::from(kv.disk_swap_capacity());
-                rooms[2].1 += kv.disk_swap_available() as u64;
             });
         }
         rooms
@@ -345,9 +337,7 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         clock(&port.host);
-        let mut force = false;
         for event in first.into_iter().chain(events.try_iter()) {
-            force |= matches!(event, Event::OutsidePressure(_));
             match event {
                 Event::Reload(next, answer) => {
                     let _ = answer.send(port.reload(next));
@@ -355,11 +345,11 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
                 event => port.apply(event),
             }
         }
-        if force || port.host.due() {
+        if port.host.due() {
             port.put_worker();
             port.put_working_sets();
             port.host.tick(port.counters());
-            port.host.run(force);
+            port.host.run(false);
         }
         let version = port.host.version();
         if version != port.version {
@@ -660,11 +650,6 @@ impl Port {
                     Some(Value::Text(reading.band.name().into())),
                 );
             }
-            Event::OutsidePressure(ms) => host.attr(
-                Subject::Worker(WORKER.to_string()),
-                "pie/outside-pressure-ms",
-                Some(Value::Int(ms)),
-            ),
             Event::CacheEmptied(owner, by) => {
                 // A live process's working set ends with the process.
                 if self.procs.contains_key(&owner) {
@@ -991,7 +976,6 @@ mod tests {
     fn manual() -> Host {
         Host::new(Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-            manual: true,
             ..Config::default()
         })
     }
@@ -1028,7 +1012,6 @@ mod tests {
         let _alone = schedule::TEST_LOCK.blocking_write();
         let host = Host::new(Config {
             supported: SUPPORTED.iter().map(|c| c.to_string()).collect(),
-            manual: true,
             deadline_ms: 60 * 60 * 1000,
             ..Config::default()
         });
@@ -1236,7 +1219,7 @@ mod tests {
     }
 
     /// Every built-in is a worker's or a cluster's: a worker host loads the
-    /// first, which write no placement, replication or share column, and
+    /// first, which write no placement or share column, and
     /// refuses the second by name.
     #[test]
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {
@@ -1267,7 +1250,6 @@ mod tests {
                     columns.retain(|c| !SUPPORTED.contains(&c.as_str()));
                     let cluster = Host::new(Config {
                         supported: columns,
-                        manual: true,
                         ..Config::default()
                     });
                     cluster

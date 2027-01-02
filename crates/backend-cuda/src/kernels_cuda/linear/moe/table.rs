@@ -15,19 +15,12 @@
 pub enum Planes {
     /// One plane: bf16 / f16 / fp8 weights, `[experts, n, k]`.
     Dense,
-    /// `[codes, scales, bias]`: MXFP4 (bias 0 where the bank has none).
-    Mxfp4,
-    /// `[codes, scales, tensor_scales]`: NVFP4 against bf16 activations.
-    Nvfp4,
-    /// `[codes, scales, zeros]`: affine u4 (mlx: `[codes, scales, biases]`).
-    Affine,
     /// `[codes, scales]`: a block-scaled bank whose scales are their own
     /// plane (W8A16 / W8A8 block FP8, MXFP4 against e4m3 activations, either
     /// laid in atoms).
     Scaled,
     /// `[codes, atoms, tensor_scales, input_scales]`: NVFP4 against NVFP4
-    /// activations on the tcgen05 GEMM (sm_120's block-scaled mma.sync reads
-    /// the [`Planes::Nvfp4`] table, its input scales where they lie).
+    /// activations on the tcgen05 GEMM.
     Nvfp4A4,
 }
 
@@ -38,7 +31,6 @@ impl Planes {
         match self {
             Planes::Dense => 1,
             Planes::Scaled => 2,
-            Planes::Mxfp4 | Planes::Nvfp4 | Planes::Affine => 3,
             Planes::Nvfp4A4 => 4,
         }
     }
@@ -61,6 +53,42 @@ pub struct ExpertTable {
     /// kernel maps (an entry's offset past `base` a whole number of the
     /// plane's rows); `(0, 0)` maps the bank's own extent.
     pub window: (u64, u64),
+    /// Where a fire copies the experts it misses, or [`Stage::NONE`].
+    pub stage: Stage,
+}
+
+/// Where a streamed bank's select has the experts it would read over the bus
+/// more than once copied first ([`super::stage_misses`]): slots of the pool no
+/// expert is held in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stage {
+    /// A device array of u64s: how many slots there are, then each one's
+    /// address. 0 for a bank that stages none.
+    pub slots: u64,
+    /// The table a fire writes and its select reads, the bank's own with the
+    /// staged experts' addresses in it.
+    pub table: u64,
+    /// The stream whose selects stage: they run one after another, and share
+    /// the slots.
+    pub stream: usize,
+    /// `(base, bytes)` of the pool: an entry outside it is a miss.
+    pub pool: (u64, u64),
+    /// Each plane's offset in a slot and an expert's bytes of it, in the
+    /// table's order; no bytes for one the bank lacks.
+    pub planes: [(u32, u32); 4],
+    /// Entries an expert.
+    pub entries: u32,
+}
+
+impl Stage {
+    pub const NONE: Stage = Stage {
+        slots: 0,
+        table: 0,
+        stream: 0,
+        pool: (0, 0),
+        planes: [(0, 0); 4],
+        entries: 0,
+    };
 }
 
 /// Whether this device runs a kernel that maps a located table's window by
@@ -83,6 +111,7 @@ impl ExpertTable {
         hits: 0,
         located: false,
         window: (0, 0),
+        stage: Stage::NONE,
     };
 
     /// A table of device addresses within `window` (`(0, 0)`: no TMA
@@ -94,6 +123,7 @@ impl ExpertTable {
             hits: 0,
             located: true,
             window,
+            stage: Stage::NONE,
         }
     }
 
@@ -153,14 +183,4 @@ impl RowTable {
         self.hits = hits;
         self
     }
-}
-
-/// The contiguous bank's table: `planes` given as `(base, stride)` in bytes,
-/// expert `e`'s entry `p` at `base_p + e * stride_p` (a plane the bank lacks
-/// as `(0, 0)`). Uploaded, it lands what no table does.
-#[must_use]
-pub fn contiguous_entries(experts: u32, planes: &[(u64, u64)]) -> Vec<u64> {
-    (0..u64::from(experts))
-        .flat_map(|e| planes.iter().map(move |&(base, stride)| base + e * stride))
-        .collect()
 }

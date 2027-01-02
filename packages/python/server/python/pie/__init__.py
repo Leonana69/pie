@@ -1,4 +1,4 @@
-"""`pie`: what `pie serve` boots, inside a Python script — the Python twin
+"""`pie`: what `pie-server` boots, inside a Python script — the Python twin
 of `@pie-project/server`.
 
     import asyncio
@@ -14,9 +14,11 @@ of `@pie-project/server`.
     async def main():
         async with Server(cfg) as server:
             client = await server.connect()
-            proc = await client.launch_process("text-completion", input={"prompt": "Hello"})
-            event, value = await proc.recv()
-            print(value)
+            answer = await client.serve(
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "Hello"}]},
+            )
+            print(answer.body.decode())
 
     asyncio.run(main())
 """

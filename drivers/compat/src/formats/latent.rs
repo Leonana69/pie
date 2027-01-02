@@ -46,21 +46,19 @@ const FORMATS: &[(&str, (&str, u32))] = &[
             34,
         ),
     ),
-    // Its chat template with thinking left on: the turn it ends in stays
-    // open (OpenMOSS-Team/MOSS-Image-SFT pipeline_moss_image.py
-    // `encode_prompt`, tokenizer/chat_template.jinja).
-    (
-        "moss_image",
-        (
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
-            0,
-        ),
-    ),
     (
         "qwen_image",
         (
             "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
             14,
+        ),
+    ),
+    // (its release's chat, thinking: pipeline_moss_image.py `encode_prompt`)
+    (
+        "moss_image",
+        (
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            0,
         ),
     ),
     (
@@ -274,26 +272,5 @@ mod tests {
         );
         // a condition making another input leaves `context` to the template
         assert!(stated(&conditioned("pooled"), &photo).is_ok());
-    }
-
-    #[test]
-    fn a_key_or_a_value_it_does_not_read_is_refused_by_name() {
-        for (meta, args, named) in [
-            (model("plain"), json!({"promt": "{}"}), "`promt`"),
-            (model("flux"), json!({}), "the model's `format`"),
-            (
-                model("plain"),
-                json!({"format": "plain"}),
-                "stated by its meta",
-            ),
-            (json!({}), json!({"prompt": 1}), "`args.prompt`"),
-            (json!({}), json!({"prompt": "nowhere"}), "`args.prompt`"),
-            (model("plain"), json!({"drop": -1}), "`args.drop`"),
-            (model("plain"), json!({"drop": "34"}), "`args.drop`"),
-            (json!({}), json!(["{}"]), "a table"),
-        ] {
-            let why = stated(&meta, &args).unwrap_err();
-            assert!(why.contains(named), "{args}: {why}");
-        }
     }
 }

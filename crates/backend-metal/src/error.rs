@@ -43,12 +43,6 @@ pub enum Fault {
 
     Load(checkpoint::error::Error),
 
-    /// A LoRA the weights do not take ([`crate::merged`]).
-    Lora {
-        artifact: String,
-        why: String,
-    },
-
     /// A file asked for in a slot of the model that is none of it.
     Slot {
         artifact: String,
@@ -124,6 +118,14 @@ pub enum Fault {
         lane: u32,
         instance: u64,
         what: String,
+    },
+
+    /// A step reads back more rows than its seat of them holds, and the
+    /// device has no buffer for them: the lane that reads the most.
+    ReadoutRoom {
+        lane: u32,
+        rows: u64,
+        why: String,
     },
 
     /// The instance attached at `lane` reads an output's rows past what its
@@ -278,6 +280,7 @@ impl Fault {
             | Self::GeometryLanes { lane, .. }
             | Self::Untabled { lane, .. }
             | Self::OutputRows { lane, .. }
+            | Self::ReadoutRoom { lane, .. }
             | Self::Adapterless { lane, .. }
             | Self::AdapterWord { lane, .. } => Some(*lane),
             Self::Fire(error) => error.lane(),
@@ -344,11 +347,10 @@ impl fmt::Display for Fault {
                  {want} — its spans and its payload disagree"
             ),
             Self::Bake(refusal) => write!(f, "the plan does not bake: {refusal}"),
-            Self::Lora { artifact, why } => write!(f, "the LoRA {artifact} {why}"),
-            Self::Slot { artifact, why } => write!(f, "the ControlNet {artifact} {why}"),
+            Self::Slot { artifact, why } => write!(f, "the file {artifact} {why}"),
             Self::Vacant { lane } => write!(
                 f,
-                "lane {lane} reads a slot of the model that nothing is laid in (`loras.hold`)"
+                "lane {lane} reads a slot of the model that nothing is laid in (`forward.lay`)"
             ),
             Self::Load(error) => write!(f, "the checkpoint does not land: {error}"),
             Self::Fire(error) => write!(f, "the fire is refused: {error}"),
@@ -428,6 +430,12 @@ impl fmt::Display for Fault {
                 f,
                 "the instance {instance} attached at lane {lane}, in its `embed_tokens` port: \
                  {what}"
+            ),
+            Self::ReadoutRoom { lane, rows, why } => write!(
+                f,
+                "lane {lane} reads back {rows} rows, the most of its step, and the device has \
+                 no room for them beside the others': {why}; ask for fewer rows, or again when \
+                 less runs"
             ),
             Self::OutputRows {
                 lane,
@@ -578,6 +586,17 @@ impl From<checkpoint::error::Error> for Fault {
 impl From<poem_exec::Error> for Fault {
     fn from(error: poem_exec::Error) -> Self {
         Self::Fire(error)
+    }
+}
+
+impl From<poem_exec::fire::rows::Refused> for Fault {
+    fn from(refused: poem_exec::fire::rows::Refused) -> Fault {
+        use poem_exec::fire::rows::Refused;
+        match refused {
+            Refused::Positions { lane, stated, rows } => Fault::Positions { lane, stated, rows },
+            Refused::Misstated(why) => Fault::program("serve::prepare", why),
+            Refused::Held(fault) => fault.into(),
+        }
     }
 }
 

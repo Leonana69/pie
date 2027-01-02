@@ -1,25 +1,14 @@
-//! Layer-1 `.wgsl` / `.spv` drop-in kernel validation and WebGPU storage-buffer
-//! admission gate (N6.1c).
-//!
-//! Enforces the WebGPU `max_storage_buffers_per_shader_stage` limit (default 8)
-//! *before* `CoverSelect` / Arena carving so exceeding kernels cleanly decline
-//! to the next candidate or primitive Reference Floor instead of failing at
-//! pipeline creation time.
+//! The kernels the `.poem` catalogs of Vulkan and WebGPU declare, launched
+//! where their `configure` takes a call: each plan is held to the storage
+//! buffers a stage binds, the workgroup memory and the workgroups an axis
+//! launches, and one past any is declined for the op's own route.
 
-use poem_ir::{GenericLaunchSpec, KernelImpl, KernelSpec, LaunchArg, LaunchPass};
+#[cfg(not(target_arch = "wasm32"))]
+use poem_ir::{KernelImpl, KernelSpec};
+use poem_ir::{LaunchArg, LaunchPass};
 
 /// Conservative WebGPU v1 baseline (`maxStorageBuffersPerShaderStage = 8`).
 pub const WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS: u32 = 8;
-
-/// SPIR-V little-endian magic number (`0x07230203`).
-pub const SPIRV_MAGIC: u32 = 0x0723_0203;
-
-/// Shader binary format detected from a Layer-1 `GenericLaunchSpec`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShaderFormat {
-    Wgsl,
-    SpirV,
-}
 
 /// Counts the number of storage buffer bindings required by one Layer-1 compute
 /// shader pass, accounting for WebGPU one-segment (`.s1`) pool builds where
@@ -56,102 +45,6 @@ pub fn count_storage_buffers_for(pass: &LaunchPass, one_segment: bool) -> u32 {
         .sum()
 }
 
-/// Counts the number of storage buffer bindings required by one Layer-1 compute
-/// shader pass in default 4-segment mode (`PoolSegments` counts as 4).
-#[must_use]
-pub fn count_storage_buffers(pass: &LaunchPass) -> u32 {
-    count_storage_buffers_for(pass, false)
-}
-
-/// Detects whether `spec`'s payload is SPIR-V bytecode or UTF-8 WGSL source.
-pub fn detect_shader_format(spec: &GenericLaunchSpec) -> Result<ShaderFormat, String> {
-    if spec.binary_bytes.len() >= 4 {
-        let magic = u32::from_le_bytes([
-            spec.binary_bytes[0],
-            spec.binary_bytes[1],
-            spec.binary_bytes[2],
-            spec.binary_bytes[3],
-        ]);
-        if magic == SPIRV_MAGIC {
-            if !spec.binary_bytes.len().is_multiple_of(4) {
-                return Err(format!(
-                    "SPIR-V binary `{}` byte length {} is not a multiple of 4",
-                    spec.binary,
-                    spec.binary_bytes.len()
-                ));
-            }
-            return Ok(ShaderFormat::SpirV);
-        }
-    }
-    if spec.binary.ends_with(".spv") {
-        return Err(format!(
-            "binary `{}` has `.spv` extension but invalid SPIR-V magic",
-            spec.binary
-        ));
-    }
-    std::str::from_utf8(&spec.binary_bytes)
-        .map_err(|e| format!("WGSL shader `{}` is not valid UTF-8: {e}", spec.binary))?;
-    Ok(ShaderFormat::Wgsl)
-}
-
-/// Validates that every compute pass inside `spec` fits within the device's
-/// `max_storage_buffers_per_shader_stage` limit.
-pub fn validate_webgpu_storage_buffer_limit(
-    spec: &KernelSpec,
-    max_storage_buffers: u32,
-) -> Result<(), String> {
-    validate_impl_limit(&spec.symbol, &spec.impl_, max_storage_buffers)
-}
-
-fn validate_impl_limit(
-    symbol: &str,
-    kimpl: &KernelImpl,
-    max_storage_buffers: u32,
-) -> Result<(), String> {
-    match kimpl {
-        KernelImpl::GpuLaunch(g) => {
-            for pass in &g.passes {
-                let n = count_storage_buffers(pass);
-                if n > max_storage_buffers {
-                    return Err(format!(
-                        "GPU kernel `{symbol}` pass `{}` binds {n} storage buffers, exceeding \
-                         device limit max_storage_buffers_per_shader_stage={max_storage_buffers}",
-                        pass.entry
-                    ));
-                }
-            }
-            Ok(())
-        }
-        KernelImpl::ByBucketRows(arms) => {
-            for arm in arms {
-                validate_impl_limit(symbol, &arm.impl_, max_storage_buffers)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Pre-Arena spec filter dropping any `GpuLaunch` spec that exceeds the device's
-/// `max_storage_buffers_per_shader_stage` limit.
-#[must_use]
-pub fn filter_specs_for_gpu_limits(
-    specs: Vec<KernelSpec>,
-    max_storage_buffers: u32,
-) -> Vec<KernelSpec> {
-    specs
-        .into_iter()
-        .filter(|s| {
-            if let Err(msg) = validate_webgpu_storage_buffer_limit(s, max_storage_buffers) {
-                tracing::warn!("{msg}; falling back before Arena carving");
-                false
-            } else {
-                true
-            }
-        })
-        .collect()
-}
-
 /// Interned `'static str` pool for `.poem` Slang/SPIR-V/WGSL file & entry names.
 fn intern_static(s: &str) -> &'static str {
     use std::collections::HashMap;
@@ -179,6 +72,7 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
         1 => crate::kernels_slang::encode::Tier::Subgroup,
         2 => crate::kernels_slang::encode::Tier::Fp16,
         3 => crate::kernels_slang::encode::Tier::Coopmat,
+        4 => crate::kernels_slang::encode::Tier::Bf16Matrix,
         _ => crate::kernels_slang::encode::Tier::Baseline,
     };
     crate::kernels_slang::encode::Fire {
@@ -231,6 +125,9 @@ struct Recipe {
     windowed: bool,
     /// Each argument's slot among the call's inputs, outputs and attributes.
     slots: Vec<ArgSlot>,
+    /// Whether each argument binds a slot the launch takes the first element
+    /// of ([`LaunchArg::FirstElement`]): whole, not cut to the window.
+    placed: Vec<bool>,
 }
 
 /// Where an argument's named slot lies among a call's inputs, outputs and
@@ -261,6 +158,7 @@ impl ArgSlot {
             | LaunchArg::KvPages { slot, .. }
             | LaunchArg::RaggedIndptr { slot }
             | LaunchArg::Cols { slot }
+            | LaunchArg::FirstElement { slot }
             | LaunchArg::Stride { slot } => slot.as_str(),
             LaunchArg::Attr { name } => name.as_str(),
             _ => return ArgSlot::default(),
@@ -306,6 +204,15 @@ impl Served {
                         .iter()
                         .any(|a| matches!(a, LaunchArg::DeviceWindowPtr)),
                     slots: pass.args.iter().map(|a| ArgSlot::of(slots, a)).collect(),
+                    placed: (pass.args.iter())
+                        .map(|a| match a {
+                            LaunchArg::InPtr { slot, .. } | LaunchArg::OutPtr { slot, .. } => pass
+                                .args
+                                .iter()
+                                .any(|b| matches!(b, LaunchArg::FirstElement { slot: of } if of == slot)),
+                            _ => false,
+                        })
+                        .collect(),
                 }),
                 _ => None,
             })
@@ -317,7 +224,9 @@ impl Served {
 /// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `backend-vulkan`
 /// and `backend-wgpu` (zero Starlark runtime on `wasm32`).
 pub struct LoadedGpuPacks {
+    #[cfg(not(target_arch = "wasm32"))]
     target: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
     specs: Vec<KernelSpec>,
     #[cfg(not(target_arch = "wasm32"))]
     primitive_specs: rustc_hash::FxHashMap<String, usize>,
@@ -331,6 +240,17 @@ pub struct LoadedGpuPacks {
     max_storage_buffers: u32,
     #[allow(dead_code)]
     max_workgroup_mem: u32,
+}
+
+/// Whether calls go as a tab's do, which evaluates no `configure`, maps no
+/// file and binds its pool as one segment: in a tab, and where `PIE_TEST_TAB_ROAD` asks it of a test's build
+/// (`test-limits`), which no served one is.
+#[must_use]
+pub fn tab_road() -> bool {
+    static ASKED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(feature = "test-limits") && std::env::var_os("PIE_TEST_TAB_ROAD").is_some()
+    });
+    cfg!(target_arch = "wasm32") || *ASKED
 }
 
 /// Process-wide built-in Vulkan/WGPU kernel catalog shared across `dispatch/*.rs`.
@@ -347,6 +267,9 @@ impl LoadedGpuPacks {
     /// Builds a [`LoadedGpuPacks`] for `target` (`"vulkan"` or `"wgpu"`).
     #[must_use]
     pub fn builtin(target: &'static str, max_storage_buffers: u32, max_workgroup_mem: u32) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = target;
+        #[cfg(not(target_arch = "wasm32"))]
         let specs = poem_compiler::kernels::builtin_specs(target).to_vec();
         #[cfg(not(target_arch = "wasm32"))]
         let (slots, primitive_specs) = {
@@ -371,7 +294,9 @@ impl LoadedGpuPacks {
             (m, prim)
         };
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             target,
+            #[cfg(not(target_arch = "wasm32"))]
             specs,
             #[cfg(not(target_arch = "wasm32"))]
             primitive_specs,
@@ -394,7 +319,7 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.primitive_specs.contains_key(symbol)
+            !tab_road() && self.primitive_specs.contains_key(symbol)
         }
     }
 
@@ -415,6 +340,9 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if tab_road() {
+                return Ok(false);
+            }
             let Some(&spec_idx) = self.primitive_specs.get(call.symbol.as_str()) else {
                 return Ok(false);
             };
@@ -426,12 +354,6 @@ impl LoadedGpuPacks {
             };
             self.dispatch_spec(run, spec_idx, spec, cfg, call, rows)
         }
-    }
-
-    /// Deterministic 32-byte BLAKE3 consensus digest of this GPU kernel catalog.
-    #[must_use]
-    pub fn catalog_digest(&self) -> [u8; 32] {
-        poem_compiler::kernels::catalog_consensus_digest(self.target, &self.specs)
     }
 
     /// Attempts to dispatch a `Binding::Pack` realization through Tier-1 `.poem`
@@ -450,6 +372,9 @@ impl LoadedGpuPacks {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if tab_road() {
+                return Ok(false);
+            }
             let poem_ir::Binding::Pack(bid) = cand.binding else {
                 return Ok(false);
             };
@@ -580,13 +505,32 @@ impl LoadedGpuPacks {
             Ok(Some(plan))
         };
 
+        // The spatial scratch planes a plan asks for (none where it asks for
+        // none); no answer where this call has none to give.
+        let scratch_of = |plan: &poem_ir::ConcreteLaunchPlan| {
+            if plan.scratch_bytes == 0 {
+                return Some(None);
+            }
+            if call.symbol != "conv.group_norm" {
+                return None;
+            }
+            let groups = slots
+                .and_then(|s| s.2.iter().position(|n| n == "groups"))
+                .and_then(|at| call.attrs.get(at))
+                .and_then(|a| match a {
+                    poem_ir::BoundAttr::U32(g) => Some(*g),
+                    poem_ir::BoundAttr::I32(g) => u32::try_from(*g).ok(),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let clips = run.tensor(find_in("grid")?).rows;
+            run.spatial_moments(clips, groups).map(Some)
+        };
+
         // During load-time arming (`ctx.naming().is_some()`), probe every
         // representative row count up to `names.most_rows()` so every pipeline
         // that any serving rung may launch is pre-compiled at load (`built_in_fire == 0`).
         if let Some(names) = run.ctx.naming() {
-            use crate::backend::Tactics as _;
-            use crate::kernels_slang::Tier;
-
             let call_snap =
                 build_gpu_call_snapshot(run, call, slots, fan, bucket_rows, one_segment);
 
@@ -646,7 +590,6 @@ impl LoadedGpuPacks {
                 Vec::new()
             };
 
-            let dev_tier = run.tier();
             let mut plans_for_naming: Vec<poem_ir::ConcreteLaunchPlan> = Vec::new();
             let mut any_declined = false;
             for &r in &probes {
@@ -656,11 +599,6 @@ impl LoadedGpuPacks {
                 for slot_name in &dynamic_row_slots {
                     probe.rows.insert(slot_name.clone(), scaled_rows);
                 }
-                let coopmat = matches!(dev_tier, Tier::Coopmat)
-                    || matches!(run.tuning().gemm(dev_tier, r).tier, Tier::Coopmat);
-                probe
-                    .tuning
-                    .insert("has_coopmat".into(), poem_ir::BoundAttr::Bool(coopmat));
                 match eval_plan(&probe)? {
                     Some(plan) => {
                         if !plans_for_naming.contains(&plan) {
@@ -679,11 +617,34 @@ impl LoadedGpuPacks {
                     if way > 0 {
                         names.or();
                     }
-                    for op in &plan.passes {
+                    let scratch = scratch_of(plan).flatten();
+                    let served = Served::of(plan.clone(), slots);
+                    for (op, recipe) in plan.passes.iter().zip(&served.passes) {
                         match op {
                             poem_ir::PassOp::Launch(pass) => {
-                                let fire = launch_pass_to_gpu_fire(pass);
-                                names.either(&[fire]).map_err(crate::error::kernel)?;
+                                let recipe = recipe.as_ref().expect("a launch pass has its recipe");
+                                let mut args = Vec::with_capacity(pass.args.len() + 4);
+                                for ((arg, &at), &placed) in
+                                    pass.args.iter().zip(&recipe.slots).zip(&recipe.placed)
+                                {
+                                    push_gpu_arg(
+                                        arg,
+                                        at,
+                                        placed,
+                                        run,
+                                        call,
+                                        slots,
+                                        bucket_rows,
+                                        scratch,
+                                        recipe.has_out,
+                                        recipe.has_scratch_offset,
+                                        None,
+                                        &mut args,
+                                    )?;
+                                }
+                                names
+                                    .either(&[recipe.fire], &args)
+                                    .map_err(crate::error::kernel)?;
                             }
                             poem_ir::PassOp::BlasGemm(bg) => {
                                 if let (Some(a_id), Some(b_id), Some(out_id)) =
@@ -716,7 +677,7 @@ impl LoadedGpuPacks {
 
         let key = (
             spec_idx,
-            served_key(run, call, slots, spec_idx, fan, bucket_rows, one_segment),
+            served_key(run, call, spec_idx, fan, bucket_rows, one_segment),
         );
         let key = (std::ptr::from_ref(self) as usize, key.0, key.1);
         let served = SERVED.with(|cache| cache.borrow().get(&key).cloned());
@@ -734,33 +695,9 @@ impl LoadedGpuPacks {
         };
         let plan = &served.plan;
 
-        // Resolve per-dispatch spatial scratch planes if the plan requests scratch.
-        let scratch_planes: Option<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor)> =
-            if plan.scratch_bytes > 0 {
-                if call.symbol == "conv.group_norm" {
-                    let Some(grid_vid) = find_in("grid") else {
-                        return Ok(false);
-                    };
-                    let groups = slots
-                        .and_then(|s| s.2.iter().position(|n| n == "groups"))
-                        .and_then(|at| call.attrs.get(at))
-                        .and_then(|a| match a {
-                            poem_ir::BoundAttr::U32(g) => Some(*g),
-                            poem_ir::BoundAttr::I32(g) => u32::try_from(*g).ok(),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    let clips = run.tensor(grid_vid).rows;
-                    let Some(pair) = run.spatial_moments(clips, groups) else {
-                        return Ok(false);
-                    };
-                    Some(pair)
-                } else {
-                    return Ok(false);
-                }
-            } else {
-                None
-            };
+        let Some(scratch_planes) = scratch_of(plan) else {
+            return Ok(false);
+        };
 
         for (op, recipe) in plan.passes.iter().zip(&served.passes) {
             match op {
@@ -803,10 +740,13 @@ impl LoadedGpuPacks {
                         None
                     };
                     let mut args = Vec::with_capacity(pass.args.len() + 4);
-                    for (arg, &at) in pass.args.iter().zip(&recipe.slots) {
+                    for ((arg, &at), &placed) in
+                        pass.args.iter().zip(&recipe.slots).zip(&recipe.placed)
+                    {
                         push_gpu_arg(
                             arg,
                             at,
+                            placed,
                             run,
                             call,
                             slots,
@@ -992,7 +932,7 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         },
         slots,
     };
-    visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
+    visit_gpu_call(run, call, one_segment, &mut sink);
     sink.snap
 }
 
@@ -1002,7 +942,6 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
 fn served_key<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
-    slots: Option<&SlotNames>,
     spec_idx: usize,
     fan: u32,
     bucket_rows: u32,
@@ -1011,7 +950,7 @@ fn served_key<B: crate::backend::GpuApi>(
     use std::hash::{Hash, Hasher};
     let mut sink = Keyed(rustc_hash::FxHasher::default());
     (spec_idx, bucket_rows.max(1), fan).hash(&mut sink.0);
-    visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
+    visit_gpu_call(run, call, one_segment, &mut sink);
     sink.0.finish()
 }
 
@@ -1019,8 +958,6 @@ fn served_key<B: crate::backend::GpuApi>(
 fn visit_gpu_call<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
-    slots: Option<&SlotNames>,
-    bucket_rows: u32,
     one_segment: bool,
     sink: &mut impl SnapSink,
 ) {
@@ -1033,27 +970,21 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         Tier::Subgroup => "subgroup",
         Tier::Fp16 => "fp16",
         Tier::Coopmat => "coopmat",
+        Tier::Bf16Matrix => "bf16matrix",
     };
     sink.tuning("device_tier", Tune::Str(tier_str));
     sink.tuning(
         "has_subgroup",
         Tune::Bool(!matches!(dev_tier, Tier::Baseline)),
     );
-    let gemm_tactic = run.tuning().gemm(dev_tier, bucket_rows);
     sink.tuning(
-        "has_coopmat",
-        Tune::Bool(matches!(dev_tier, Tier::Coopmat) || matches!(gemm_tactic.tier, Tier::Coopmat)),
+        "dense_attention_bf16_matrix",
+        Tune::Bool(run.tuning().dense_attention() == Tier::Bf16Matrix),
     );
     sink.tuning("one_segment", Tune::Bool(one_segment));
     sink.tuning("binds_overlap", Tune::Bool(run.ctx.binds_overlap()));
     sink.tuning("fixed_rows", Tune::Bool(run.ctx.fixed_rows()));
     sink.tuning("is_step_window", Tune::Bool(run.is_step_window()));
-    let kq = run.tuning().kquant();
-    sink.tuning("kquant_slices", Tune::U32(kq.slices));
-    sink.tuning(
-        "kquant_subgroup",
-        Tune::Bool(matches!(kq.tier, Tier::Subgroup)),
-    );
     sink.tuning(
         "lora_subgroup",
         Tune::Bool(matches!(run.tuning().lora_tier(), Tier::Subgroup)),
@@ -1068,8 +999,6 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         Tune::U32(rec.register_min_rows),
     );
 
-    let mut act_k: Option<u32> = None;
-    let mut stored_w: Option<crate::kernels_slang::Tensor> = None;
     for (idx, opt_vid) in call.ins.iter().enumerate() {
         let Some(vid) = opt_vid else { continue };
         let def = run.values().get(vid.0 as usize).map(|d| &d.def);
@@ -1129,41 +1058,20 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
                 sink.tuning("bank_bits", Tune::U32(bank.bits));
                 sink.tuning("bank_group", Tune::U32(bank.group));
                 sink.tuning("bank_has_biases", Tune::Bool(bank.biases.is_some()));
-                sink.tuning(
-                    "bank_pieces_empty",
-                    Tune::Bool(run.bank_pieces(*vid).is_empty()),
-                );
                 continue;
             }
             if let Some(stored) = run.maybe_stored(*vid) {
                 sink.slot(false, idx, poem_ir::Dtype::U8, stored.rows, stored.width);
-                sink.tuning("stored_row_bytes", Tune::U32(stored.width));
-                stored_w = Some(stored);
                 continue;
             }
         }
         let t = run.tensor(*vid);
-        if slots.and_then(|s| s.0.get(idx)).map(String::as_str) == Some("act") {
-            act_k = Some(t.width);
-        }
         let (rows, cols) = if is_weight && t.width == 1 && t.rows > 1 {
             (1, t.rows)
         } else {
             (t.rows, t.width)
         };
         sink.slot(false, idx, t.dtype, rows, cols);
-    }
-
-    if let (Some(stored), Some(k)) = (stored_w, act_k)
-        && k.is_multiple_of(256)
-        && let Ok(scheme) =
-            crate::kernels_slang::linear::kquant::scheme("linear.matmul", k, stored.width)
-    {
-        let tag = match scheme {
-            crate::kernels_slang::linear::kquant::Scheme::Q2K => "q2k",
-            crate::kernels_slang::linear::kquant::Scheme::Q3K => "q3k",
-        };
-        sink.tuning("stored_scheme", Tune::Str(tag));
     }
 
     for (idx, opt_vid) in call.outs.iter().enumerate() {
@@ -1249,6 +1157,7 @@ fn fingerprint_call_snapshot(snap: &poem::star::pattern::CallSnapshot) -> u64 {
 fn push_gpu_arg<B: crate::backend::GpuApi>(
     arg: &LaunchArg,
     at: ArgSlot,
+    placed: bool,
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
@@ -1321,7 +1230,9 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                             run.uncut(vid).arg()
                         }
                     } else if *offset_by_window {
-                        if pass_window.is_some() {
+                        if placed {
+                            run.placed(vid).arg()
+                        } else if pass_window.is_some() {
                             run.rowed(vid).0.arg()
                         } else {
                             run.tensor(vid).arg()
@@ -1389,6 +1300,8 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                 Some(vid) => {
                     if !*offset_by_window {
                         run.uncut(vid).arg_mut()
+                    } else if placed {
+                        run.placed(vid).arg_mut()
                     } else if pass_window.is_some() {
                         run.rowed(vid).0.arg_mut()
                     } else {
@@ -1436,12 +1349,17 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             Ok(())
         }
         LaunchArg::RaggedIndptr { slot } => {
+            // (whole beside values bound whole from the window's first row)
+            let seated = |table| match pass_window {
+                Some(_) => run.attended_rows(table),
+                None => run.cut_rows(table),
+            };
             let v = if slot == "csr" {
                 run.csr().table.arg()
             } else if slot == "request_of_token" {
-                run.cut_rows(run.bindings().tables.request_of_token).arg()
+                seated(run.bindings().tables.request_of_token).arg()
             } else if slot == "positions" {
-                run.cut_rows(run.bindings().positions).arg()
+                seated(run.bindings().positions).arg()
             } else if slot == "qo_indptr" {
                 run.qo_indptr().arg()
             } else if let Some(vid) = at.input(call) {
@@ -1459,10 +1377,12 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         LaunchArg::GridBase { index } => {
             let base = match index {
                 0 => match find_in("grid").or_else(|| find_in("tgrid")) {
-                    Some(g) => find_in("x")
-                        .or_else(|| find_in("q"))
-                        .or_else(|| find_out("y"))
-                        .map_or(0, |d| run.grid_base(g, d)),
+                    Some(g) => {
+                        let rows = (find_in("x").or_else(|| find_in("q")))
+                            .or_else(|| find_out("y"))
+                            .unwrap_or(g);
+                        run.grid_base(g, rows).map_err(crate::error::kernel)?
+                    }
                     // A segment table counts `q`'s rows (the dispatch
                     // refused one it cannot place).
                     None => match (find_in("segments"), find_in("q")) {
@@ -1470,11 +1390,16 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                         _ => 0,
                     },
                 },
-                1 => find_in("y_grid")
-                    .or_else(|| find_out("y_grid"))
-                    .or_else(|| find_in("tgrid"))
-                    .and_then(|g| find_out("y").map(|d| run.grid_base(g, d)))
-                    .unwrap_or(0),
+                1 => {
+                    let grid = (find_in("y_grid").or_else(|| find_out("y_grid")))
+                        .or_else(|| find_in("tgrid"))
+                        // (a grid rule's own table)
+                        .or_else(|| find_out("y").filter(|_| call.symbol == "conv.grid"));
+                    match (grid, find_out("y")) {
+                        (Some(g), Some(d)) => run.grid_base(g, d).map_err(crate::error::kernel)?,
+                        _ => 0,
+                    }
+                }
                 _ => 0,
             };
             out.push(ArgValue::U32(base));
@@ -1511,6 +1436,11 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         }
         LaunchArg::LiveRows | LaunchArg::BucketRows => {
             out.push(ArgValue::U32(live_rows));
+            Ok(())
+        }
+        LaunchArg::FirstElement { .. } => {
+            let vid = at.output(call).or_else(|| at.input(call));
+            out.push(ArgValue::U32(vid.map_or(0, |vid| run.placed(vid).at)));
             Ok(())
         }
         LaunchArg::Cols { .. } | LaunchArg::Stride { .. } => {
@@ -1566,64 +1496,11 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poem_ir::{LaunchPass, ScratchSpec};
-
-    #[test]
-    fn webgpu_storage_buffer_limit_rejects_oversized_wgsl_kernel_before_arena() {
-        let mut spec = KernelSpec::builtin("wgpu", "acme.wide_fusion", "");
-        let mut args: Vec<LaunchArg> = (0..9)
-            .map(|i| LaunchArg::InPtr {
-                slot: format!("in{i}"),
-                offset_by_window: true,
-            })
-            .collect();
-        args.push(LaunchArg::LiveRows);
-        let launch = GenericLaunchSpec {
-            binary: "wide.wgsl".into(),
-            binary_bytes: b"@compute @workgroup_size(64) fn main() {}".to_vec(),
-            step_prepare: None,
-            passes: vec![LaunchPass {
-                source: "wide.wgsl".into(),
-                entry: "main".into(),
-                grid: [1, 1, 1],
-                block: [64, 1, 1],
-                max_dynamic_smem: 0,
-                shared_mem_bytes: 0,
-                cluster: 0,
-                cooperative: false,
-                arch_accelerated: false,
-                programmatic: false,
-                constants: Vec::new(),
-                threadgroup_mem: Vec::new(),
-                tier: 0,
-                page_strides_slot: None,
-                args,
-                native: None,
-            }],
-            scratch: ScratchSpec::default(),
-        };
-        assert_eq!(detect_shader_format(&launch).unwrap(), ShaderFormat::Wgsl);
-        spec.impl_ = KernelImpl::GpuLaunch(launch);
-
-        // 9 storage buffers > WebGPU default limit of 8 -> rejected!
-        assert!(
-            validate_webgpu_storage_buffer_limit(&spec, WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS)
-                .is_err()
-        );
-        assert!(filter_specs_for_gpu_limits(vec![spec.clone()], 8).is_empty());
-
-        // Vulkan / high-limit device (16 storage buffers) -> admitted!
-        assert!(validate_webgpu_storage_buffer_limit(&spec, 16).is_ok());
-        assert_eq!(filter_specs_for_gpu_limits(vec![spec], 16).len(), 1);
-    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn gpu_poem_configure_lowers_for_vulkan_and_enforces_wgpu_storage_buffer_cap() {
-        let vk = LoadedGpuPacks::builtin("vulkan", 16, 49152);
+    fn gpu_poem_configure_enforces_wgpu_storage_buffer_cap() {
         let wg = LoadedGpuPacks::builtin("wgpu", WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS, 16384);
-        assert_ne!(vk.catalog_digest(), [0u8; 32]);
-        assert_ne!(wg.catalog_digest(), [0u8; 32]);
 
         let spec = wg
             .specs
@@ -1652,7 +1529,7 @@ mod tests {
         let poem_ir::PassOp::Launch(pass) = &plan.passes[0] else {
             panic!("expected launch pass");
         };
-        assert!(count_storage_buffers(pass) <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS);
+        assert!(count_storage_buffers_for(pass, false) <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS);
         let fire = launch_pass_to_gpu_fire(pass);
         assert!(!fire.file.is_empty() && !fire.entrypoint.is_empty());
     }
@@ -1716,8 +1593,9 @@ mod tests {
                         pass.args[2]
                     );
                     assert!(matches!(pass.args[3], LaunchArg::ConstU32(n) if n == 8 * 1536));
-                    // A pair of elements a lane, 256 lanes a group.
-                    assert_eq!(pass.grid[0], (8u32 * 1536 / 2).div_ceil(256));
+                    // A pair of elements a lane, 256 lanes a group, and one
+                    // lane more for rows that start at a pair's second.
+                    assert_eq!(pass.grid[0], (8u32 * 1536 / 2 + 1).div_ceil(256));
                     let fire = launch_pass_to_gpu_fire(pass);
                     assert!(
                         crate::kernels_slang::sources::key(
@@ -1732,6 +1610,28 @@ mod tests {
             }
         }
     }
+
+    /// A tab evaluates no `configure`, so a kernel whose cover never declines
+    /// is one `dispatch/custom.rs` fires itself: the values inside such a cover
+    /// have no slot for the ops alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tab_fires_every_kernel_that_never_declines() {
+        let fired = include_str!("dispatch/custom.rs");
+        let unfired: Vec<&str> = (poem_compiler::kernels::builtin_specs("wgpu").iter())
+            .filter(|spec| spec.unconditional && spec.symbol.starts_with("fused."))
+            .map(|spec| spec.symbol.as_str())
+            .filter(|symbol| !fired.contains(&format!("\"{symbol}\"")))
+            .collect();
+        assert!(unfired.is_empty(), "{unfired:?}");
+    }
+
+    /// The kernels a catalog declares for their pattern alone, each declining
+    /// every call: the op reads a bank the weight cache streams, which a
+    /// launch would bind as a plane, so the engine's dispatch fires it through
+    /// the expert table.
+    #[cfg(not(target_arch = "wasm32"))]
+    const HOST_FIRED: &[&str] = &["fused.moe_bias_sum"];
 
     /// The entries no made-up call of
     /// [`every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi`]
@@ -1913,6 +1813,36 @@ mod tests {
         calls
     }
 
+    /// A product of bf16 matrices walks its shorter side first: the entry and
+    /// the grid of each side of the rule.
+    #[test]
+    fn a_product_of_bf16_matrices_walks_its_shorter_side_first() {
+        use crate::kernels_slang::{Target, Tier, linear::gemm};
+        let tactic = gemm::Tactic {
+            tier: Tier::Bf16Matrix,
+            vector: 0,
+            wide: false,
+        };
+        let (rows, columns) = (
+            "linear_gemm_tiled_bm_64_rows_bf16",
+            "linear_gemm_tiled_bm_64_bf16",
+        );
+        for (m, n, entry, grid) in [
+            (100, 300, rows, [2, 5, 1]),
+            (300, 100, columns, [2, 5, 1]),
+            (128, 128, columns, [2, 2, 1]),
+            (30, 60, columns, [1, 1, 1]),
+        ] {
+            let fire = gemm::kernel(Target::Spirv, tactic, "linear.matmul", m, n, 256);
+            let fire = fire.expect("a kernel");
+            assert_eq!(
+                (fire.entrypoint, fire.tier, fire.groups),
+                (entry, tactic.tier, grid),
+                "{m} rows by {n} columns"
+            );
+        }
+    }
+
     /// The calls of `symbol` that reach the entries [`spread`] does not, each
     /// asking more than two things of a call at once: `(slots, attributes,
     /// tunings)` laid over the kernel's own call.
@@ -1936,14 +1866,6 @@ mod tests {
             call.attrs.extend(attrs.iter().map(named));
             call.tuning.extend(tunings.iter().map(named));
             call
-        };
-        let matmul = |m: u32, n: u32, dtype: Dtype, tunings: Values<'_>| {
-            let slots = [
-                ("act", dtype, m, 256),
-                ("w", dtype, n, 256),
-                ("y", dtype, m, n),
-            ];
-            call(&slots, &[], tunings)
         };
         match symbol {
             "conv.conv3d" => [33, 64]
@@ -1972,6 +1894,29 @@ mod tests {
                 bound.attrs.remove("lo");
                 bound.attrs.remove("hi");
                 vec![bound]
+            }
+            "attn.dense" | "attn.ragged" => {
+                let slots = ["q", "k", "v", "o"].map(|slot| (slot, Bf16, 64, 256));
+                let matrices = [("dense_attention_bf16_matrix", Bool(true))];
+                let at = |head: u32| {
+                    let attrs = [
+                        ("head_dim", U32(head)),
+                        ("kv_heads", U32(256 / head)),
+                        ("fire_rows", U32(64)),
+                    ];
+                    call(&slots, &attrs, &matrices)
+                };
+                // Rows enough for WGSL's block kernel, which folds by subgroups.
+                let long = ["q", "k", "v", "o"].map(|slot| (slot, Bf16, 64, 256));
+                let blocks = [64, 128].into_iter().map(|head: u32| {
+                    let attrs = [
+                        ("head_dim", U32(head)),
+                        ("kv_heads", U32(256 / head)),
+                        ("fire_rows", U32(64)),
+                    ];
+                    call(&long, &attrs, &[("has_subgroup", Bool(true))])
+                });
+                [at(64), at(128)].into_iter().chain(blocks).collect()
             }
             "gather.embed" => vec![call(
                 &[
@@ -2006,13 +1951,6 @@ mod tests {
                 attrs.push(("heads", U32(2)));
                 vec![call(&slots, &attrs, &[])]
             }
-            "linear.matmul" => vec![
-                matmul(8, 128, Bf16, &[]),
-                matmul(64, 32, Bf16, &[]),
-                matmul(64, 48, Bf16, &[]),
-                matmul(64, 128, Bf16, &[("has_coopmat", Bool(true))]),
-                matmul(16, 8, Float, &[]),
-            ],
             "linear.moe_route" => vec![call(
                 &[("ids", I32, 16, 1), ("table", I32, 64, 8)],
                 &[
@@ -2048,7 +1986,7 @@ mod tests {
         use std::path::Path;
         use std::process::Command;
 
-        let slangc = crate::kernels_slang::synth::slangc_path();
+        let slangc = std::env::var_os("PIE_SLANGC").map(std::path::PathBuf::from);
         let kernels_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
 
         fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
@@ -2082,6 +2020,7 @@ mod tests {
                     | LaunchArg::LiveRows
                     | LaunchArg::BucketRows
                     | LaunchArg::Cols { .. }
+                    | LaunchArg::FirstElement { .. }
                     | LaunchArg::Stride { .. }
                     | LaunchArg::ConstU32(_)
                     | LaunchArg::ConstI32(_)
@@ -2120,6 +2059,7 @@ mod tests {
                 1 => Some("subgroup"),
                 2 => Some("fp16"),
                 3 => Some("coopmat"),
+                4 => Some("bf16matrix"),
                 _ => return None,
             };
             let want_target = if target == "wgpu" { "wgsl" } else { "spirv" };
@@ -2157,6 +2097,9 @@ mod tests {
                     Some("subgroup") => defines.push(("PIE_SUBGROUP".to_owned(), "1".to_owned())),
                     Some("fp16") => defines.push(("PIE_FP16".to_owned(), "1".to_owned())),
                     Some("coopmat") => defines.push(("PIE_COOPMAT".to_owned(), "1".to_owned())),
+                    Some("bf16matrix") => {
+                        defines.push(("PIE_BF16_MATRIX".to_owned(), "1".to_owned()))
+                    }
                     _ => {}
                 }
                 return Some(defines);
@@ -2599,13 +2542,6 @@ mod tests {
                     set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
                     set_slot(&mut c, "y", Dtype::F32, 16, 1);
                 }
-                "linear.weighted_sum" => {
-                    c.dtypes.remove("shared");
-                    c.rows.remove("shared");
-                    c.cols.remove("shared");
-                    set_slot(&mut c, "routed", Dtype::Bf16, 64, 128);
-                    set_slot(&mut c, "weights", Dtype::F32, 16, 4);
-                }
                 "linear.group_routes" => {
                     set_slot(&mut c, "routes", Dtype::I32, 16, 4);
                     c.attrs.insert("groups".into(), BoundAttr::U32(4));
@@ -2812,8 +2748,12 @@ mod tests {
                 };
                 let base = make_snapshot(&spec.symbol);
                 let own = eval_configure_variants(cfg, &base, &dev)
-                    .unwrap_or_else(|e| panic!("[{target}] `{}` errored: {e}", spec.symbol))
-                    .unwrap_or_else(|| panic!("[{target}] `{}` declined", spec.symbol));
+                    .unwrap_or_else(|e| panic!("[{target}] `{}` errored: {e}", spec.symbol));
+                if HOST_FIRED.contains(&spec.symbol.as_str()) {
+                    assert!(own.is_none(), "[{target}] `{}` launches", spec.symbol);
+                    continue;
+                }
+                let own = own.unwrap_or_else(|| panic!("[{target}] `{}` declined", spec.symbol));
                 assert!(!own.passes.is_empty());
                 // (a call no trace makes may err or be declined: neither
                 // launches)

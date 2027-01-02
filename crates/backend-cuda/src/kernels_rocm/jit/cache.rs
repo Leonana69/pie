@@ -23,6 +23,9 @@ unsafe impl Sync for Resolved {}
 
 /// The ordinal of the device bound to this thread.
 pub(crate) fn current_device() -> Result<i32, Fault> {
+    if crate::kernels_cuda::jit::device::cardless() {
+        return Ok(0);
+    }
     let api = api("hipGetDevice")?;
     let mut ordinal: i32 = 0;
     // SAFETY: `ordinal` is a live local out-parameter.
@@ -52,6 +55,7 @@ pub(crate) fn load(root: &Root, instantiation: &str, ordinal: i32) -> Result<Res
     let (image, mangled, compiled) = match read_disk(key) {
         Some(hit) => (hit.0, hit.1, false),
         None => {
+            engine::starting::compiling(arch);
             let built = hiprtc::compile_text(&hiprtc::Job {
                 name: root.name,
                 source: root.text.to_owned(),
@@ -60,7 +64,7 @@ pub(crate) fn load(root: &Root, instantiation: &str, ordinal: i32) -> Result<Res
                 wanted: std::slice::from_ref(&instantiation.to_owned()),
             })?;
             if !built.log.trim().is_empty() {
-                tracing::warn!(
+                tracing::info!(
                     root = root.name,
                     instantiation,
                     arch,

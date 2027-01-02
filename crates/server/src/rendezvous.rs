@@ -61,6 +61,7 @@ pub struct EpWelcome {
     pub model: crate::config::ModelConfig,
     pub max_context: Option<u32>,
     pub max_patches: Option<u32>,
+    pub max_lanes: Option<u32>,
     pub pp: u32,
     pub tp: u32,
     pub expert_replicas: u32,
@@ -282,7 +283,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         all(feature = "metal", target_vendor = "apple")
     ))]
     let wrap = |eng: crate::backend::DriverBox| -> Result<Box<dyn Backend>> {
-        let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("blobs"));
+        let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("shards"));
         if let Some(snap) = &shard_snapshot_dir {
             core = core.with_snapshot_dir(snap.clone())?;
         }
@@ -828,6 +829,7 @@ impl RendezvousListener {
                 model: cfg.model.clone(),
                 max_context: cfg.engine.max_context,
                 max_patches: cfg.engine.max_patches,
+                max_lanes: cfg.engine.max_lanes,
                 pp,
                 tp,
                 expert_replicas: cfg.engine.expert_replicas,

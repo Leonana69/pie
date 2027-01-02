@@ -3,7 +3,6 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use eta_compiler::codegen::cuda::region_analysis::RegionAnalysis;
 use eta_compiler::codegen::launch::LaunchPackage;
 use eta_compiler::codegen::program::{Backend, EmittedKernel, emit_program};
 use eta_compiler::plan::{CompiledStage, LibraryForms};
@@ -108,10 +107,6 @@ impl RegisteredProgram {
                 &self.bound,
             ))
         }))
-    }
-
-    pub fn region_analysis(&self) -> Vec<RegionAnalysis> {
-        eta_compiler::codegen::cuda::region_analysis::analyze_program(&self.compiled_stages)
     }
 
     pub fn emitted(&self, backend: &str) -> Option<Arc<EmittedProgram>> {
@@ -535,6 +530,7 @@ pub fn alone(
     let hash = container_hash(&bytes);
     let budget = Budget {
         room_bytes: u64::MAX,
+        stages_whole: true,
         submit: None,
     };
     RegisteredProgram::build(
@@ -592,35 +588,18 @@ pub fn with_host_codegen<'a>(
     let Some(backend) = engine_backend.filter(|name| Backend::parse(name).is_some()) else {
         return std::borrow::Cow::Borrowed(plan);
     };
-    let registered = lookup(plan.program_hash);
-
     let emitted = plan
         .emitted_kernels
         .is_empty()
-        .then(|| registered.as_ref()?.emitted(backend))
+        .then(|| lookup(plan.program_hash)?.emitted(backend))
         .flatten();
-
-    let region_analysis = if plan.region_analysis.is_empty() && backend == "cuda" {
-        registered
-            .as_ref()
-            .map(|program| program.region_analysis())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+    let Some(emitted) = emitted else {
+        return std::borrow::Cow::Borrowed(plan);
     };
 
-    if emitted.is_none() && region_analysis.is_empty() {
-        return std::borrow::Cow::Borrowed(plan);
-    }
-
     let mut next = plan.clone();
-    if let Some(emitted) = emitted {
-        next.emitter_version = emitted.emitter_version;
-        next.emitted_kernels = emitted.kernels.clone();
-    }
-    if !region_analysis.is_empty() {
-        next.region_analysis = region_analysis;
-    }
+    next.emitter_version = emitted.emitter_version;
+    next.emitted_kernels = emitted.kernels.clone();
     std::borrow::Cow::Owned(next)
 }
 
@@ -684,6 +663,7 @@ mod budget_tests {
         let mut registry = Registry::new(NonZeroUsize::new(4).unwrap());
         let budget = Budget {
             room_bytes: 64 << 20,
+            stages_whole: true,
             submit: None,
         };
         let refused = registry
@@ -738,6 +718,7 @@ mod tenant_tests {
 
     const ROOM: Budget = Budget {
         room_bytes: 1 << 30,
+        stages_whole: true,
         submit: None,
     };
 
@@ -822,6 +803,7 @@ mod register_tests {
 
     const ROOM: Budget = Budget {
         room_bytes: 64 << 20,
+        stages_whole: true,
         submit: None,
     };
 

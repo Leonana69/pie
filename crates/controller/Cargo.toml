@@ -13,7 +13,6 @@ name = "controller"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
-
 [dependencies]
 units = { path = "../units" }
 fabric = { path = "../fabric" }
@@ -39,10 +38,9 @@ thiserror = "2.0.19"
 policy = { path = "../policy", default-features = false, features = ["host"] }
 toml = "1.1"
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
-
 [dev-dependencies]
+# The link a gateway watches through, for the tests that count its answers.
+fabric = { path = "../fabric", features = ["client"] }
 # The policies, built at test time for the tests that load them by bytes
 # (`policy-testing`).
 policy-testing = { path = "../policy-testing" }

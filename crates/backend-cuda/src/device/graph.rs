@@ -9,7 +9,7 @@ static NEXT_CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 use crate::error::{Fault, Result};
 
-/// One parameter slot inside a captured Layer-1 kernel node that can be
+/// One parameter slot inside a captured kernel node that can be
 /// re-patched before `cudaGraphLaunch` via `cuGraphExecKernelNodeSetParams`.
 #[derive(Debug, Clone)]
 pub enum PatchParam {
@@ -23,7 +23,7 @@ pub enum PatchParam {
     OffsetPtr { base: u64, row_stride_bytes: u64 },
 }
 
-/// Recorded Layer-1 kernel node captured inside a [`Graph`] whose params/grid
+/// Recorded kernel node captured inside a [`Graph`] whose params/grid
 /// depend on per-fire `live_rows` or `offset_rows`.
 #[derive(Debug, Clone)]
 pub struct PatchableKernelNode {
@@ -55,7 +55,7 @@ pub fn active_capture_epoch() -> u64 {
     ACTIVE_CAPTURE_EPOCH.with(Cell::get)
 }
 
-/// Records a captured Layer-1 kernel node into the active `Graph::capture`, if any.
+/// Records a captured kernel node into the active `Graph::capture`, if any.
 pub fn record_patchable_kernel_node(entry: PatchableKernelNode) {
     CAPTURE_PATCHES.with(|slot| {
         if let Some(list) = slot.borrow_mut().as_mut() {
@@ -352,12 +352,7 @@ impl GraphExec {
         }
     }
 
-    #[must_use]
-    pub fn patch_count(&self) -> usize {
-        self.patches.len()
-    }
-
-    /// Patches every recorded Layer-1 kernel node in this [`GraphExec`] with
+    /// Patches every recorded kernel node in this [`GraphExec`] with
     /// fresh `(live_rows, offset_rows)` via `cuGraphExecKernelNodeSetParams`
     /// before launching the graph!
     pub fn patch_live(&self, live_rows: u32, offset_rows: u32) -> Result<()> {
@@ -467,6 +462,10 @@ impl Drop for Graph {
 impl Drop for GraphExec {
     fn drop(&mut self) {
         #[cfg(feature = "device")]
+        if crate::device::silence::standing() {
+            return;
+        }
+        #[cfg(feature = "device")]
         {
             if !self.raw.is_null() {
                 // SAFETY: destroyed once, and the shell synchronizes its stream
@@ -554,11 +553,8 @@ impl Event {
                     }
                     // A faulted device's pending event never settles (HIP
                     // answers not ready for good): it answers the fault.
-                    if let Some(code) = crate::device::health::bound_faulted() {
-                        return Err(Fault::Device {
-                            call: "cudaEventQuery",
-                            code,
-                        });
+                    if let Some(lost) = crate::device::health::bound_lost("cudaEventQuery") {
+                        return Err(lost);
                     }
                     Ok(false)
                 }
@@ -574,31 +570,9 @@ impl Event {
         }
     }
 
+    /// Waits until it has landed.
     pub fn settle(&self) -> Result<()> {
-        #[cfg(feature = "device")]
-        {
-            use crate::device::rt;
-            // No wait on a faulted device: it would never return.
-            if let Some(code) = crate::device::health::bound_faulted() {
-                return Err(Fault::Device {
-                    call: "cudaEventSynchronize",
-                    code,
-                });
-            }
-            // SAFETY: the handle is live and this crate created it.
-            let status = unsafe { rt::cudaEventSynchronize(self.raw.cast()) };
-            if status != rt::cudaError::cudaSuccess {
-                return Err(Fault::Device {
-                    call: "cudaEventSynchronize",
-                    code: status as i32,
-                });
-            }
-            Ok(())
-        }
-        #[cfg(not(feature = "device"))]
-        {
-            Err(Fault::Runtimeless)
-        }
+        crate::device::silence::event(self.raw)
     }
 
     pub fn record(&self, stream: *mut c_void) -> Result<()> {
@@ -640,6 +614,10 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
+        #[cfg(feature = "device")]
+        if crate::device::silence::standing() {
+            return;
+        }
         #[cfg(feature = "device")]
         if !self.raw.is_null() {
             // SAFETY: created by this handle's `new`, destroyed once, and the

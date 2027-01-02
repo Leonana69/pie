@@ -1,40 +1,8 @@
 #include "prim/device.cuh"
 #include "prim/voxels.cuh"
+#include "window.cuh"
 
 namespace pie::elemwise {
-
-__global__ void sinusoid(
-    const float* __restrict__ t,
-    float* __restrict__ o,
-    int dim,
-    float max_period,
-    int flip_sin_cos,
-    float scale,
-    const u32* __restrict__ win)
-{
-    const int n = blockIdx.x;
-
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
-
-    const int half = dim / 2;
-    const float tv = t[row];
-    const float log_period = logf(max_period);
-    float* orow = o + static_cast<long long>(row) * dim;
-
-    for (int i = threadIdx.x; i < half; i += blockDim.x) {
-        const float freq =
-            expf(-log_period * static_cast<float>(i) / static_cast<float>(half));
-        float sin_v, cos_v;
-
-        sincosf(scale * (tv * freq), &sin_v, &cos_v);
-        orow[i] = flip_sin_cos ? cos_v : sin_v;
-        orow[i + half] = flip_sin_cos ? sin_v : cos_v;
-    }
-
-    if ((dim & 1) != 0 && threadIdx.x == 0) orow[dim - 1] = 0.f;
-}
 
 __device__ __forceinline__ int relative_position_bucket(
     int d, bool bidirectional, int num_buckets, float log_ratio)
@@ -79,28 +47,34 @@ __global__ void relative_bucket_bias(
 }
 
 template <class T>
-__global__ void rel_bias(
-    const T* __restrict__ r,
-    const T* __restrict__ proj,
-    float* __restrict__ bias,
-    int rows, int heads, int d_rel, int extent,
-    const u32* __restrict__ win)
+__device__ __forceinline__ void rel_bias_rows(Live live, const T* __restrict__ r,
+                                              const T* __restrict__ proj, float* __restrict__ bias,
+                                              int rows, int heads, int d_rel, int extent)
 {
     const int row = blockIdx.z;
 
-    if (win != nullptr && row >= static_cast<int>(win[0])) return;
+    if (live.past<int>(row)) return;
     if (row >= rows) return;
-    const int plane_row = win != nullptr ? row + static_cast<int>(win[1]) : row;
     const int h = blockIdx.y;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= heads || d >= extent) return;
-    const T* rr = r + (static_cast<long long>(plane_row) * heads + h) * d_rel;
+    const T* rr = r + (static_cast<long long>(row) * heads + h) * d_rel;
     float acc = 0.f;
     for (int j = 0; j < d_rel; ++j) {
         acc += Elem<T>::to_f32(rr[j]) *
                Elem<T>::to_f32(proj[static_cast<long long>(j) * extent + d]);
     }
-    bias[(static_cast<long long>(plane_row) * heads + h) * extent + d] = acc;
+    bias[(static_cast<long long>(row) * heads + h) * extent + d] = acc;
+}
+
+template <class T>
+__global__ void rel_bias(const T* __restrict__ r, const T* __restrict__ proj,
+                         float* __restrict__ bias, int rows, int heads, int d_rel, int extent,
+                         FireWindow win)
+{
+    windowed<&rel_bias_rows<T>>(win, by_rows(r, heads * d_rel), proj,
+                                by_rows(bias, heads * extent),
+                                rows, heads, d_rel, extent);
 }
 
 struct RuleGeom {
@@ -111,6 +85,8 @@ struct RuleGeom {
     int d0, d1, d2;
     int flag;
     int lanes;
+    // The row of the plane the first lane starts at.
+    int first;
 };
 
 __device__ __forceinline__ int conv_axis(int n, int k, int s, int front, int back, bool& ok) {
@@ -123,7 +99,7 @@ __device__ __forceinline__ void grid_rule_impl(
     const int* __restrict__ grid, int* __restrict__ out, RuleGeom g)
 {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    long long off = 0;
+    long long off = g.first;
     for (int l = 0; l < g.lanes; ++l) {
         const int t = grid[4 * l], h = grid[4 * l + 1], w = grid[4 * l + 2];
         int ot = 0, oh = 0, ow = 0;
@@ -167,11 +143,6 @@ __device__ __forceinline__ void grid_rule_impl(
         out[4 * l + 3] = static_cast<int>(off);
         off += static_cast<long long>(ot) * oh * ow;
     }
-}
-
-__global__ void grid_rule(const int* __restrict__ grid, int* __restrict__ out, RuleGeom g)
-{
-    grid_rule_impl(grid, out, g);
 }
 
 __global__ __launch_bounds__(256) void cells(
@@ -262,10 +233,11 @@ extern "C" __global__ void pie_grid_rule(
     int d1,
     int d2,
     int flag,
-    int lanes)
+    int lanes,
+    int first)
 {
     const ::pie::elemwise::RuleGeom g{
-        kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, lanes,
+        kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, lanes, first,
     };
     ::pie::elemwise::grid_rule_impl(grid, out, g);
 }

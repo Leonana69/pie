@@ -5,8 +5,7 @@ use crate::types::{
 
 use super::compile;
 use super::{
-    AxisLeg, BiasBy, Expr, Partition, ScaleFactor, TensorType, UnaryOp, local_range,
-    resolve_extents,
+    BiasBy, Expr, Partition, ScaleFactor, TensorType, UnaryOp, local_range, resolve_extents,
 };
 
 pub trait CheckpointTypes {
@@ -42,31 +41,7 @@ struct Scope<'a> {
     partition: Partition,
     /// The expert-parallel rank whose slots an [`Expr::Experts`] reads.
     expert_rank: u32,
-    instance: Option<u32>,
     what: String,
-}
-
-impl Scope<'_> {
-    fn instance(&self, node: &str) -> Result<i64, Error> {
-        self.instance.map(i64::from).ok_or_else(|| {
-            Error::Contract(format!(
-                "{node} names a group instance, but '{}' is not declared inside \
-                 a group",
-                self.what
-            ))
-        })
-    }
-}
-
-pub fn substitute_index(template: &str, index: u32) -> Result<String, Error> {
-    let braces = template.matches('{').count();
-    if braces != 1 || template.matches('}').count() != 1 || !template.contains("{}") {
-        return Err(Error::Contract(format!(
-            "indexed source template '{template}' must contain exactly one '{{}}' \
-             and no other brace"
-        )));
-    }
-    Ok(template.replace("{}", &index.to_string()))
 }
 
 pub struct Resolver<'a> {
@@ -81,7 +56,6 @@ impl<'a> Resolver<'a> {
                 resolved: Checked::default(),
                 partition,
                 expert_rank: 0,
-                instance: None,
                 what: String::new(),
             },
         }
@@ -91,11 +65,6 @@ impl<'a> Resolver<'a> {
     #[must_use]
     pub fn for_expert_rank(mut self, rank: u32) -> Self {
         self.scope.expert_rank = rank;
-        self
-    }
-
-    pub fn for_instance(mut self, instance: u32) -> Self {
-        self.scope.instance = Some(instance);
         self
     }
 
@@ -110,43 +79,6 @@ impl<'a> Resolver<'a> {
         let ty = self.infer(expr, what);
         self.scope.partition = partition;
         ty
-    }
-
-    pub fn infer_composite_legs(
-        &mut self,
-        expr: &Expr,
-        axis: Axis,
-        what: &str,
-    ) -> Result<Vec<AxisLeg>, Error> {
-        match expr {
-            Expr::Concat {
-                axis: concat_axis,
-                parts,
-            } if *concat_axis == axis => {
-                let mut legs = Vec::with_capacity(parts.len());
-                for part in parts {
-                    legs.extend(self.infer_composite_legs(part, axis, what)?);
-                }
-                Ok(legs)
-            }
-            Expr::Shard {
-                src,
-                axis: shard_axis,
-                replicas,
-            } if *shard_axis == axis => {
-                let ty = self.infer_whole(src, what)?;
-                let idx = axis_index(axis, ty.rank(), what)?;
-                Ok(vec![AxisLeg::new(ty.shape[idx], *replicas)])
-            }
-            other => {
-                let ty = self.infer_whole(other, what)?;
-                let idx = axis_index(axis, ty.rank(), what)?;
-                Ok(vec![AxisLeg::new(
-                    ty.shape[idx],
-                    self.scope.partition.world.max(1),
-                )])
-            }
-        }
     }
 
     pub fn specialize(&mut self, expr: Expr, what: &str) -> Result<Expr, Error> {
@@ -195,28 +127,6 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
                 "no contract named '{name}' is declared before this one"
             ))
         }),
-        Expr::SrcIndexed(template) => {
-            let index = scope.instance("SrcIndexed")?;
-            let name = substitute_index(template, index as u32)?;
-            let ty = scope.checkpoint.tensor_type(&name).ok_or_else(|| {
-                Error::Checkpoint(format!(
-                    "checkpoint has no tensor named '{name}' (instance {index} of \
-                     template '{template}')"
-                ))
-            })?;
-            scope.resolved.sources.insert(name, ty.clone());
-            Ok(ty)
-        }
-        Expr::Select {
-            src,
-            axis,
-            stride,
-            len,
-        } => {
-            let ty = infer(src, scope)?;
-            let _ = stride;
-            infer_slice(&ty, *axis, 0, *len)
-        }
         Expr::Fill { value, ty } => infer_fill(*value, ty),
         Expr::Const { ty, bytes } => infer_const(ty, bytes),
         Expr::Slice {
@@ -258,9 +168,9 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
             repack_spec(&ty, *layout, to)?;
             Ok(to.clone())
         }
-        Expr::Cast { src, to, .. } => {
+        Expr::Cast { src, to, chunks } => {
             let ty = infer(src, scope)?;
-            infer_cast(&ty, to)
+            infer_cast(&ty, to, *chunks)
         }
         Expr::Unary { src, op } => {
             let ty = infer(src, scope)?;
@@ -384,32 +294,41 @@ fn shard_range(
     )
 }
 
+/// What `expr`, one of [`changes_nothing`]'s, reads.
+fn operand_of(expr: Expr) -> Expr {
+    match expr {
+        Expr::Slice { src, .. } | Expr::Cast { src, .. } | Expr::Scale { src, .. } => *src,
+        Expr::Concat { mut parts, .. } => parts.remove(0),
+        expr => expr,
+    }
+}
+
+/// Whether `expr` is the tensor it reads: a slice over a whole axis, a cast to
+/// the encoding it has, a concat of one part, a scale by one. An importer
+/// writes one where a release stores what its program holds, as another does
+/// not. (A reshape to the shape a tensor has: [`specialize`].)
+fn changes_nothing(expr: &Expr, scope: &mut Scope<'_>) -> Result<bool, Error> {
+    let one = 1.0f32.to_bits();
+    Ok(match expr {
+        Expr::Slice { src, .. } | Expr::Cast { src, .. } => {
+            let ty = infer(src, scope)?;
+            infer(expr, scope)? == ty
+        }
+        Expr::Concat { parts, .. } if parts.len() == 1 => infer(expr, scope).map(|_| true)?,
+        Expr::Scale {
+            factor: ScaleFactor::Uniform(bits),
+            ..
+        } if *bits == one => infer(expr, scope).map(|_| true)?,
+        _ => false,
+    })
+}
+
 fn specialize(expr: Expr, scope: &mut Scope<'_>) -> Result<Expr, Error> {
     if let Expr::Transmute { src, to } = expr {
         let src = specialize(*src, scope)?;
         let ty = infer(&src, scope)?;
         let to = infer_transmute(&ty, &to, &src)?;
-        return Ok(src.transmute(to));
-    }
-    if let Expr::SrcIndexed(template) = &expr {
-        let index = scope.instance("SrcIndexed")?;
-        return Ok(Expr::Src(substitute_index(template, index as u32)?));
-    }
-    if let Expr::Select {
-        src,
-        axis,
-        stride,
-        len,
-    } = expr
-    {
-        let index = scope.instance("Select")?;
-        let src = specialize(*src, scope)?;
-        let start = index
-            .checked_mul(stride)
-            .or_overflow("a Select's start offset")?;
-        let ty = infer(&src, scope)?;
-        infer_slice(&ty, axis, start, len)?;
-        return Ok(src.slice(axis.0, start, len));
+        return Ok(if to == ty { src } else { src.transmute(to) });
     }
     if let Expr::Experts {
         src,
@@ -443,7 +362,12 @@ fn specialize(expr: Expr, scope: &mut Scope<'_>) -> Result<Expr, Error> {
         replicas,
     } = expr
     else {
-        return expr.map_children(|src| specialize(src, scope));
+        let expr = expr.map_children(|src| specialize(src, scope))?;
+        return if changes_nothing(&expr, scope)? {
+            Ok(operand_of(expr))
+        } else {
+            Ok(expr)
+        };
     };
     let src = specialize(*src, scope)?;
     let partition = scope.partition.grouped(replicas)?;
@@ -529,19 +453,10 @@ fn narrowed(ty: &TensorType, index: usize, len: i64) -> TensorType {
     }
 }
 
-fn denotes_its_operand(node: &str, how: &str) -> Error {
-    Error::Contract(format!(
-        "{node} {how}, so it denotes its operand; say the operand instead"
-    ))
-}
-
 fn infer_slice(ty: &TensorType, axis: Axis, start: i64, len: i64) -> Result<TensorType, Error> {
     let index = selected_axis(ty, axis, start, len, 1, "Slice")?;
     if start == 0 && len == ty.shape[index] {
-        return Err(denotes_its_operand(
-            "Slice",
-            &format!("covers the whole of axis {index}"),
-        ));
+        return Ok(ty.clone());
     }
     if let Some(group) = block_granularity(ty, index)
         && (start % group != 0 || len % group != 0)
@@ -623,10 +538,10 @@ fn infer_concat(axis: Axis, parts: &[TensorType]) -> Result<TensorType, Error> {
             "Concat needs at least one part".to_string(),
         ));
     };
-    if tail.is_empty() {
-        return Err(denotes_its_operand("Concat", "has one part"));
-    }
     let index = axis_index(axis, head.rank(), "Concat")?;
+    if tail.is_empty() {
+        return Ok(head.clone());
+    }
     let mut total = head.shape[index];
     for (offset, part) in tail.iter().enumerate() {
         if part.rank() != head.rank() {
@@ -729,10 +644,7 @@ fn infer_transmute(ty: &TensorType, to: &TensorType, src: &Expr) -> Result<Tenso
         )));
     }
     if resolved == *ty {
-        return Err(denotes_its_operand(
-            "Transmute",
-            "renames its operand to the type it already has",
-        ));
+        return Ok(resolved);
     }
     if element_bits(&ty.encoding) != element_bits(&to.encoding)
         && !matches!(src, Expr::Src(_) | Expr::Out(_))
@@ -825,119 +737,47 @@ pub(crate) fn repack_spec(
     if let RepackLayout::Bicubic { from, antialias } = layout {
         return bicubic_spec(ty, from, antialias, to);
     }
-    let to_rank: usize = match layout {
-        RepackLayout::MarlinMxfp4Weight | RepackLayout::MarlinMxfp4Scale => 3,
-        RepackLayout::TiledAffineU4Weight | RepackLayout::TiledAffineFactor => 2,
-        RepackLayout::AwqU4Codes
-        | RepackLayout::AwqU4Zeros
-        | RepackLayout::GptqU4Codes
-        | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed
-        | RepackLayout::Bicubic { .. } => {
+    let (rows, cols) = match (layout, ty.shape.as_slice()) {
+        (RepackLayout::TiledAffineU4Weight, &[_, k]) if k % i64::from(TILED_STEP) != 0 => {
+            return Err(Error::Contract(format!(
+                "TiledAffineU4Weight Repack reads a {k}-wide row, which is not a whole number of \
+                 {TILED_STEP}-wide contraction steps"
+            )));
+        }
+        (RepackLayout::TiledAffineU4Weight | RepackLayout::TiledAffineFactor, &[rows, cols]) => {
+            (rows, cols)
+        }
+        _ => {
             return Err(Error::Contract(format!(
                 "{layout:?} Repack operand must be [rows, cols], got {:?}",
                 ty.shape
             )));
         }
     };
-    let (want_rank, cols) = match layout {
-        RepackLayout::MarlinMxfp4Weight => {
-            if ty.rank() != 4 || ty.shape[3] != 16 {
-                return Err(Error::Contract(format!(
-                    "MarlinMxfp4Weight Repack operand must be [B, R, K/32, 16], got {:?}",
-                    ty.shape
-                )));
-            }
-            (4, ty.shape[2].checked_mul(32).unwrap_or(i64::MAX))
-        }
-        RepackLayout::MarlinMxfp4Scale => {
-            if ty.rank() != 3 {
-                return Err(Error::Contract(format!(
-                    "MarlinMxfp4Scale Repack operand must be [B, R, groups], got {:?}",
-                    ty.shape
-                )));
-            }
-            (3, ty.shape[2])
-        }
-        RepackLayout::TiledAffineU4Weight => {
-            if ty.rank() != 2 {
-                return Err(Error::Contract(format!(
-                    "TiledAffineU4Weight Repack operand must be [rows, k], got {:?}",
-                    ty.shape
-                )));
-            }
-            if ty.shape[1] % i64::from(TILED_STEP) != 0 {
-                return Err(Error::Contract(format!(
-                    "TiledAffineU4Weight Repack reads a {}-wide row, which is not a whole \
-                     number of {TILED_STEP}-wide contraction steps",
-                    ty.shape[1]
-                )));
-            }
-            (2, ty.shape[1])
-        }
-        RepackLayout::TiledAffineFactor => {
-            if ty.rank() != 2 {
-                return Err(Error::Contract(format!(
-                    "TiledAffineFactor Repack operand must be [rows, groups], got {:?}",
-                    ty.shape
-                )));
-            }
-            (2, ty.shape[1])
-        }
-        RepackLayout::AwqU4Codes
-        | RepackLayout::AwqU4Zeros
-        | RepackLayout::GptqU4Codes
-        | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed
-        | RepackLayout::Bicubic { .. } => {
-            unreachable!("a transposing or resizing layout returned above")
-        }
-    };
-    debug_assert_eq!(ty.rank(), want_rank);
-    if to.rank() != to_rank {
+    let &[to_rows, to_cols] = to.shape.as_slice() else {
         return Err(Error::Contract(format!(
-            "Repack declares {:?}; a {layout:?} repack produces {}",
-            to.shape,
-            if to_rank == 3 {
-                "[batch, rows, cols]"
-            } else {
-                "[rows, cols]"
-            }
+            "Repack declares {:?}; a {layout:?} repack produces [rows, cols]",
+            to.shape
+        )));
+    };
+    let band = i64::from(TILED_BAND);
+    let banded = rows
+        .checked_add(band - 1)
+        .map_or(rows, |up| up / band * band);
+    if to_rows != banded {
+        return Err(Error::Contract(format!(
+            "{layout:?} Repack of {rows} rows lands {banded} -- the next whole \
+             {TILED_BAND}-column band -- and declares {to_rows}"
         )));
     }
-    let (batch, rows) = if to_rank == 3 {
-        (ty.shape[0], ty.shape[1])
-    } else {
-        (1, ty.shape[0])
-    };
-    if to_rank == 3 && to.shape[0] != batch {
+    if to_cols < cols {
         return Err(Error::Contract(format!(
-            "Repack operand has batch {batch} but declares {:?}",
+            "Repack declares {:?}, smaller than the [{rows}, {cols}] it reads; narrow the \
+             operand instead",
             to.shape
         )));
     }
-    let (to_rows, to_cols) = (to.shape[to_rank - 2], to.shape[to_rank - 1]);
-    if to_rank == 2 {
-        let banded = rows
-            .checked_add(i64::from(TILED_BAND) - 1)
-            .map_or(rows, |up| {
-                up / i64::from(TILED_BAND) * i64::from(TILED_BAND)
-            });
-        if to_rows != banded {
-            return Err(Error::Contract(format!(
-                "{layout:?} Repack of {rows} rows lands {banded} -- the next whole \
-                 {TILED_BAND}-column band -- and declares {to_rows}"
-            )));
-        }
-    }
-    if to_rows < rows || to_cols < cols {
-        return Err(Error::Contract(format!(
-            "Repack declares {:?}, smaller than the [{batch}, {rows}, {cols}] it \
-             reads; narrow the operand instead",
-            to.shape
-        )));
-    }
-    let source_bits = row_bits(&ty.shape[to_rank - 1..], &ty.encoding, "Repack operand")?;
+    let source_bits = row_bits(&ty.shape[1..], &ty.encoding, "Repack operand")?;
     let target_bits = element_bits(&to.encoding).ok_or_else(|| {
         Error::Contract(format!(
             "Repack declares {:?}, which has no fixed element width",
@@ -955,7 +795,7 @@ pub(crate) fn repack_spec(
     }
     Ok(RepackSpec {
         layout,
-        batch: dim_u32(batch, "Repack batch")?,
+        batch: 1,
         source_rows: dim_u32(rows, "Repack source rows")?,
         target_rows: dim_u32(to_rows, "Repack target rows")?,
         source_cols: dim_u32(cols, "Repack source columns")?,
@@ -1060,12 +900,17 @@ fn dim_u32(value: i64, what: &str) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::Contract(format!("{what} {value} does not fit in u32")))
 }
 
-fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
+fn infer_cast(ty: &TensorType, to: &Encoding, chunks: u32) -> Result<TensorType, Error> {
     if *to == ty.encoding {
-        return Err(denotes_its_operand(
-            "Cast",
-            &format!("re-encodes its operand as the {to:?} it already is"),
-        ));
+        // (codes kept as they are are read under no factors: stating how those
+        // lie is a mistake)
+        if chunks != 0 {
+            return Err(Error::Contract(format!(
+                "Cast reads the factors of {chunks} chunks and leaves its operand the {to:?} it \
+                 already is, unscaled"
+            )));
+        }
+        return Ok(ty.clone());
     }
     match (&ty.encoding, to) {
         (Encoding::Quant(from), Encoding::Quant(into))
@@ -1089,12 +934,14 @@ fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
                 )));
             }
         }
-        (Encoding::Quant(from), Encoding::Quant(into)) if from.splits_to(into) => {
+        (Encoding::Quant(from), Encoding::Quant(into))
+            if from.splits_to(into) || from.widens_to(into) =>
+        {
             let group = i64::from(into.normalized_group_size());
             let width = ty.shape.last().copied().unwrap_or(0);
             if group <= 0 || width % group != 0 {
                 return Err(Error::Contract(format!(
-                    "Cast splits {:?} as {:?} along rows of {width}, which is not a \
+                    "Cast lands {:?} as {:?} along rows of {width}, which is not a \
                      whole number of {group}-weight blocks",
                     from.scheme, into.scheme
                 )));
@@ -1156,9 +1003,6 @@ fn infer_scale(ty: TensorType, factor_bits: u32) -> Result<TensorType, Error> {
              reads as; state the constant the contract meant"
                 .to_string(),
         ));
-    }
-    if factor == 1.0 {
-        return Err(denotes_its_operand("Scale", "multiplies by one"));
     }
     Ok(ty)
 }
@@ -1428,14 +1272,48 @@ mod tests {
         }
     }
 
-    /// One replica per rank is the plain cut.
+    /// What leaves a tensor as it is is that tensor, alone and within a read; an
+    /// importer need not know which release stores it so.
     #[test]
-    fn a_lone_replica_is_the_plain_cut() {
-        for rank in 0..4 {
-            assert_eq!(
-                share(1, rank, 4).unwrap(),
-                Expr::src("k").slice(0, i64::from(rank) * 128, 128),
-            );
+    fn what_changes_nothing_is_the_tensor() {
+        let read = |expr| Resolver::new(&OneTensor, Partition::WHOLE).specialize(expr, "k");
+        let k = || Expr::src("k");
+        let bf16 = || Encoding::Raw(DType::Bf16);
+        let to = |shape| TensorType::new(shape, bf16());
+        for (same, other) in [
+            (
+                k().transmute(to(vec![512, 64])),
+                k().transmute(to(vec![64, 512])),
+            ),
+            (
+                k().transmute(to(vec![-1, 64])),
+                k().transmute(to(vec![128, 256])),
+            ),
+            (k().slice(1, 0, 64), k().slice(1, 0, 32)),
+            (k().cast(bf16()), k().cast(Encoding::Raw(DType::F32))),
+            (Expr::concat(0, vec![k()]), Expr::concat(0, vec![k(), k()])),
+            (k().scale(1.0), k().scale(0.5)),
+        ] {
+            assert_eq!(read(same.clone()).unwrap(), k(), "{same:?}");
+            let part = read(same.clone().slice(0, 0, 8)).unwrap();
+            assert_eq!(part, k().slice(0, 0, 8), "{same:?}");
+            assert_eq!(read(other.clone()).unwrap(), other);
+        }
+        // What only looks so is a mistake still: another size, an axis it has
+        // not, the zero an unset factor is, factors the codes never meet.
+        let chunked = Expr::Cast {
+            src: Box::new(k()),
+            to: bf16(),
+            chunks: 2,
+        };
+        for wrong in [
+            k().transmute(to(vec![512, 65])),
+            Expr::concat(2, vec![k()]),
+            k().scale(0.0),
+            chunked,
+        ] {
+            let read = Resolver::new(&OneTensor, Partition::WHOLE).infer(&wrong, "k");
+            assert!(read.is_err(), "{wrong:?}");
         }
     }
 

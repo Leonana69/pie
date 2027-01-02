@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use checkpoint::file::emit::{self, Object, Payload};
@@ -92,7 +91,7 @@ impl Fixture {
         emit::write(
             path,
             &records(),
-            &provenance(),
+            &Default::default(),
             align,
             &objects,
             |object, plane, _| {
@@ -109,19 +108,6 @@ impl Drop for Fixture {
     }
 }
 
-fn provenance() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        (
-            checkpoint::file::serve::VERSION_KEY.to_string(),
-            "0.4.0".to_string(),
-        ),
-        (
-            checkpoint::file::serve::SOURCE_KEY.to_string(),
-            "qwen/qwen3-30b-a3b".to_string(),
-        ),
-    ])
-}
-
 fn flip(path: &Path, object: &str, at: u64) {
     use std::io::{Seek, SeekFrom, Write};
     let manifest = ztensor::read::manifest_of(path).unwrap().unwrap();
@@ -135,43 +121,271 @@ fn flip(path: &Path, object: &str, at: u64) {
 
 #[test]
 fn serving_artifact_every_case() {
-    every_plane_reads_back_as_the_bytes_that_were_written();
     a_part_in_a_file_of_its_own_is_served_beside_the_rest();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     a_chunked_mount_is_verified_across_its_seams();
     a_walk_checks_what_it_reads();
+    a_table_read_by_rows_is_checked_by_the_pages_its_rows_lie_in();
+    an_artifact_of_another_version_is_to_be_imported_again();
+}
+
+/// A part split from the rest is served out of its own file, and is the same file whichever
+/// model it was taken from.
+fn a_part_in_a_file_of_its_own_is_served_beside_the_rest() {
+    use checkpoint::file::write::{part_path, split};
+    let fixture = Fixture::blocked("apart", 4096);
+    let bank = "layer.0.expert_down_bank";
+    let whole = Artifact::open(&fixture.path).unwrap();
+    let out = fixture.dir.join("model-2.0.zt");
+    let parts = split(&fixture.path, &["layer".to_string()], &out, |_| ()).unwrap();
+    assert_eq!(parts, [fixture.dir.join("model-2.0-layer.zt")]);
+    assert_eq!(parts[0], part_path(&out, "layer"));
+
+    // A reader of one file is told that it cannot, and one that maps them all
+    // finds each plane where the files are laid.
+    let one = Artifact::open(&out).unwrap();
+    assert_eq!(one.plane("embed").unwrap(), fixture.embed);
+    let why = one.locate(bank).unwrap_err().to_string();
+    assert!(why.contains(bank) && why.contains("one file"), "{why}");
+    let linked = Artifact::open_linked(&out).unwrap();
+    let files: Vec<(&Path, u64)> = linked.files().collect();
+    assert_eq!((files.len(), files[0]), (2, (&*out, 0)));
+    let (part, base) = files[1];
+    assert_eq!(part, parts[0]);
+    assert!(base >= std::fs::metadata(&out).unwrap().len());
+    assert_eq!(base % emit::SERVING_ALIGN, 0);
+    for name in whole.sequence() {
+        let (was, now) = (whole.locate(name).unwrap(), linked.locate(name).unwrap());
+        assert_eq!((&was.object, &was.plane), (&now.object, &now.plane));
+        assert_eq!(now.at >= base, name.starts_with("layer."), "{name}");
+        assert_eq!(whole.object(name).unwrap(), linked.object(name).unwrap());
+    }
+    linked.verify(&linked.sequence()).unwrap();
+    assert_eq!(linked.source().attributes(), whole.source().attributes());
+
+    // What a fire reads of a part is checked as it is of the rest.
+    let linked = std::sync::Arc::new(linked);
+    let first = serve::FirstReads::of(linked.clone(), 0);
+    let norm = linked.locate("layer.0.norm").unwrap().at;
+    let piece = || std::iter::once(serve::Piece::rows(norm, 2048));
+    first.missed(piece()).unwrap();
+    assert!(linked.checked_bytes() >= 2048);
+
+    // The same weights make the same file, taken from an artifact whose rest
+    // is another's.
+    let other = fixture.dir.join("other.zt");
+    let theirs = Fixture {
+        dir: fixture.dir.join("other"),
+        path: other.clone(),
+        embed: plane(9, 4096),
+        codes: fixture.codes.clone(),
+        scales: fixture.scales.clone(),
+        norm: fixture.norm.clone(),
+    };
+    theirs.publish(4096, &other);
+    let again = fixture.dir.join("again.zt");
+    let theirs = split(&other, &["layer".to_string()], &again, |_| ()).unwrap();
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    assert!(bytes(&theirs[0]) == bytes(&parts[0]));
+
+    // A part whose weights are others is refused by a load that reads them.
+    let blob = &linked.manifest().objects[bank].blob;
+    let mut rotten = bytes(&parts[0]);
+    rotten[(blob.offset + 5) as usize] ^= 0xa5;
+    std::fs::write(&parts[0], rotten).unwrap();
+    let linked = Artifact::open_linked(&out).unwrap();
+    let at = linked.locate(bank).unwrap().at;
+    let reads = |run: std::ops::Range<u64>| {
+        linked.verify_reads(&serve::Reads::of(std::iter::once(run).collect()))
+    };
+    let why = reads(at..at + blob.length).unwrap_err().to_string();
+    assert!(why.contains(bank), "{why}");
+    assert_eq!(reads(0..base).unwrap(), 0);
+
+    let norm_in_part = linked.manifest().objects["layer.0.norm"].blob.offset;
+    let mut rotten = bytes(&parts[0]);
+    rotten[(norm_in_part + 9) as usize] ^= 0xa5;
+    std::fs::write(&parts[0], rotten).unwrap();
+    let why = serve::FirstReads::of(std::sync::Arc::new(linked), 0).missed(piece());
+    assert!(why.unwrap_err().contains("layer.0.norm"));
+
+    std::fs::remove_file(&parts[0]).unwrap();
+    let why = Artifact::open_linked(&out).unwrap_err().to_string();
+    assert!(why.contains("model-2.0-layer.zt"), "{why}");
+    assert!(split(&fixture.path, &["te".to_string()], &out, |_| ()).is_err());
+}
+
+/// A prompt's rows are read and checked by the pages they lie in, with the
+/// digests of those: the bytes asked of the file are bounded by the rows.
+fn a_table_read_by_rows_is_checked_by_the_pages_its_rows_lie_in() {
+    const ROWS: u64 = 40_000;
+    const ROW: u64 = 520;
+    let dir = tmpdir("rows");
+    let path = dir.join("rows.zt");
+    let bytes: Vec<u8> = (0..ROWS * ROW).map(|at| (at / 7 % 251) as u8).collect();
+    let mut writer =
+        checkpoint::file::write::Writer::create_serving(&path, &Default::default(), records())
+            .unwrap();
+    writer.read_by_rows("table");
+    for name in ["table", "whole"] {
+        let decl = checkpoint::types::TensorDecl {
+            id: checkpoint::types::TensorId(0),
+            name: name.into(),
+            shape: vec![ROWS as i64, ROW as i64],
+            encoding: checkpoint::types::Encoding::Raw(checkpoint::types::DType::U8),
+            alignment: 1,
+            visibility: Default::default(),
+        };
+        writer.add_tensor(&decl, &bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    let reads = |path: &Path| {
+        let artifact = std::sync::Arc::new(Artifact::open(path).unwrap());
+        let at = artifact.manifest().objects["table"].blob.offset;
+        let first = serve::FirstReads::of(artifact.clone(), 0);
+        (artifact, move |rows: &[u64]| {
+            first.missed(
+                rows.iter()
+                    .map(|row| serve::Piece::rows(at + row * ROW, ROW)),
+            )
+        })
+    };
+
+    let (artifact, missed) = reads(&path);
+    let table = artifact.blocks("table").unwrap();
+    assert_eq!(table.block_bytes(), checkpoint::ROW_BLOCK_BYTES);
+    assert_eq!(artifact.blocks("whole").unwrap().block_bytes(), BLOCK);
+    let prompt: Vec<u64> = (0..100).map(|token| token * 397 % ROWS).collect();
+    missed(&prompt).unwrap();
+    let pages = (table.count() * 8).div_ceil(ztensor::format::DIGEST_PAGE);
+    assert!(pages > 2, "{pages}");
+    let bound =
+        prompt.len() as u64 * 2 * table.block_bytes() + pages * ztensor::format::DIGEST_PAGE;
+    let asked = artifact.checked_bytes();
+    assert!(
+        (prompt.len() as u64 * ROW..=bound).contains(&asked),
+        "{asked} of {bound}"
+    );
+    missed(&prompt).unwrap();
+    assert_eq!(artifact.checked_bytes(), asked, "checked once");
+    artifact.verify(&artifact.sequence()).unwrap();
+    assert!(walk(&path, &["table"]).unwrap()["table"] == bytes);
+
+    // A bad byte is found where a row of its block is read, each time, and
+    // not before.
+    let bad = 397 * ROW + 3;
+    flip(&path, "table", bad);
+    let (_, missed) = reads(&path);
+    missed(&[0, 300, 500, ROWS - 1]).unwrap();
+    for _ in 0..2 {
+        let why = missed(&[300, 397]).unwrap_err();
+        let block = bad / checkpoint::ROW_BLOCK_BYTES;
+        assert!(
+            why.contains(&format!("block {block} of \"table\"")),
+            "{why}"
+        );
+    }
+    let every = serve::Reads::of(std::iter::once(0..artifact.mapped_len()).collect());
+    let why = Artifact::open(&path).unwrap().verify_reads(&every);
+    assert!(why.unwrap_err().to_string().contains("of \"table\""));
+    let why = walk(&path, &["table"]).unwrap_err().to_string();
+    assert!(why.contains("of \"table\""), "{why}");
+
+    // So is a bad digest.
+    let blob = &artifact.manifest().objects["table"].blob;
+    let digests = blob.blocks.as_ref().unwrap().digests(blob.length);
+    std::fs::write(&path, {
+        let mut file = std::fs::read(&path).unwrap();
+        file[blob.offset as usize..][..bytes.len()].copy_from_slice(&bytes);
+        file[digests.end as usize - 1] ^= 1;
+        file
+    })
+    .unwrap();
+    let (_, missed) = reads(&path);
+    missed(&prompt[..2]).unwrap();
+    let why = missed(&[ROWS - 1]).unwrap_err();
+    assert!(
+        why.contains(&format!("page {} of the block digests", pages - 1)),
+        "{why}"
+    );
+    assert!(why.contains("\"table\""), "{why}");
+
+    // A pass of few rows starts no thread that waits on the disk.
+    std::fs::write(&path, {
+        let mut file = std::fs::read(&path).unwrap();
+        file[digests.end as usize - 1] ^= 1;
+        file
+    })
+    .unwrap();
+    let served = std::sync::Arc::new(Artifact::open(&path).unwrap());
+    let at = blob.offset;
+    let first = serve::FirstReads::of(served, 0);
+    let row = |row: u64| serve::Piece::rows(at + row * ROW, ROW);
+    first.missed((0..2).map(row)).unwrap();
+    assert_eq!(first.lanes(), 0);
+
+    // A page that does not read is refused by its weight's name, not by the
+    // end of the process: here of a file cut short once it was opened.
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(at + (ROWS / 2 * ROW).next_multiple_of(1 << 16))
+        .unwrap();
+    let why = first.missed((0..ROWS).step_by(16).map(row)).unwrap_err();
+    assert!(
+        why.contains("\"table\" at ") && why.contains(serve::REIMPORT),
+        "{why}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn an_artifact_of_another_version_is_to_be_imported_again() {
+    let fixture = Fixture::write("version", 4096);
+    let mut file = std::fs::read(&fixture.path).unwrap();
+    let footer = file.len() - ztensor::format::FOOTER_LEN as usize;
+    file[footer + 24..footer + 28].copy_from_slice(&3u32.to_le_bytes());
+    std::fs::write(&fixture.path, file).unwrap();
+    assert!(serve::is_artifact(&fixture.path));
+    let why = Artifact::open(&fixture.path).unwrap_err().to_string();
+    assert!(
+        why.contains("version 3") && why.contains(serve::REIMPORT),
+        "{why}"
+    );
+}
+
+/// What a load reads of the planes `names` of the artifact at `path`.
+fn walk(
+    path: &Path,
+    names: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<u8>>, checkpoint::error::Error> {
+    use checkpoint::contract::{Expr, ModelContract, TensorContract};
+    let metadata = checkpoint::file::zt::parse(path).unwrap();
+    let read = |name: &&str| {
+        let plane = metadata.tensor_by_name(name).unwrap();
+        let (shape, encoding) = (plane.shape.clone(), plane.encoding.clone());
+        TensorContract::new(*name, Expr::Src((*name).to_string()), shape, encoding)
+    };
+    let contract = ModelContract {
+        alignment: 256,
+        tensors: names.iter().map(read).collect(),
+        ..ModelContract::default()
+    };
+    let target = checkpoint::plan::StorageTarget::default();
+    let plan = checkpoint::plan::compile_streaming(&metadata, &contract, target).unwrap();
+    let mut sink = checkpoint::executor::sink::MemorySink::default();
+    checkpoint::executor::Execution::new(&plan, path.parent().unwrap())
+        .streaming()
+        .sink(&mut sink)
+        .run()
+        .map(|_| sink.tensors)
 }
 
 /// A walk reads planes in any order and refuses a block that is not the one
 /// its artifact states; one it reads part of it does not check.
 fn a_walk_checks_what_it_reads() {
-    use checkpoint::contract::{Expr, ModelContract, TensorContract};
     // Planes of many windows of a browser's mount, each of many blocks.
     let window = ztensor::memfs::LAZY_WINDOW;
     let fixture = Fixture::sized("walk", 4096, 4 * window);
     let bank = "layer.0.expert_down_bank";
     let scales = format!("{bank}.scales");
-    let walk = |path: &Path, names: &[&str]| {
-        let metadata = checkpoint::file::zt::parse(path).unwrap();
-        let read = |name: &&str| {
-            let plane = metadata.tensor_by_name(name).unwrap();
-            let (shape, encoding) = (plane.shape.clone(), plane.encoding.clone());
-            TensorContract::new(*name, Expr::Src((*name).to_string()), shape, encoding)
-        };
-        let contract = ModelContract {
-            alignment: 256,
-            tensors: names.iter().map(read).collect(),
-            ..ModelContract::default()
-        };
-        let target = checkpoint::plan::StorageTarget::default();
-        let plan = checkpoint::plan::compile_streaming(&metadata, &contract, target).unwrap();
-        let mut sink = checkpoint::executor::sink::MemorySink::default();
-        checkpoint::executor::Execution::new(&plan, path.parent().unwrap())
-            .streaming()
-            .sink(&mut sink)
-            .run()
-            .map(|_| sink.tensors)
-    };
     let fake = Path::new("/nowhere/on/this/machine/walk.zt");
     let mount = || {
         let file = std::fs::File::open(&fixture.path).unwrap();
@@ -232,7 +446,7 @@ fn a_chunked_mount_is_verified_across_its_seams() {
     let err = artifact.object("embed").unwrap_err().to_string();
     assert!(err.contains("two chunks"), "{err}");
     assert!(artifact.plane("embed").is_err());
-    artifact.verify_all().unwrap();
+    artifact.verify(&artifact.sequence()).unwrap();
     serve::read_head(fake).unwrap();
     assert_eq!(
         checkpoint::file::zt::artifact_identity(fake).unwrap(),
@@ -252,110 +466,6 @@ fn a_chunked_mount_is_verified_across_its_seams() {
 
     ztensor::memfs::unmount(fake);
     assert!(Artifact::open(fake).is_err());
-}
-
-fn a_part_in_a_file_of_its_own_is_served_beside_the_rest() {
-    use checkpoint::file::write::{part_path, split};
-    let fixture = Fixture::blocked("apart", 4096);
-    let bank = "layer.0.expert_down_bank";
-    let whole = Artifact::open(&fixture.path).unwrap();
-    let out = fixture.dir.join("model-2.0.zt");
-    let parts = split(&fixture.path, &["layer".to_string()], &out, |_| ()).unwrap();
-    assert_eq!(parts, [fixture.dir.join("model-2.0-layer.zt")]);
-    assert_eq!(parts[0], part_path(&out, "layer"));
-
-    // A reader of one file is told that it cannot, and one that maps them all
-    // finds each plane where the files are laid.
-    let one = Artifact::open(&out).unwrap();
-    assert_eq!(one.plane("embed").unwrap(), fixture.embed);
-    let why = one.locate(bank).unwrap_err().to_string();
-    assert!(why.contains(bank) && why.contains("one file"), "{why}");
-    let linked = Artifact::open_linked(&out).unwrap();
-    let files: Vec<(&Path, u64)> = linked.files().collect();
-    assert_eq!((files.len(), files[0]), (2, (&*out, 0)));
-    let (part, base) = files[1];
-    assert_eq!(part, parts[0]);
-    assert!(base >= std::fs::metadata(&out).unwrap().len());
-    assert_eq!(base % emit::SERVING_ALIGN, 0);
-    for name in whole.sequence() {
-        let (was, now) = (whole.locate(name).unwrap(), linked.locate(name).unwrap());
-        assert_eq!((&was.object, &was.plane), (&now.object, &now.plane));
-        assert_eq!(now.at >= base, name.starts_with("layer."), "{name}");
-        assert_eq!(whole.object(name).unwrap(), linked.object(name).unwrap());
-    }
-    linked.verify_all().unwrap();
-    assert_eq!(
-        checkpoint::file::zt::read_attributes(&out).unwrap(),
-        provenance()
-    );
-
-    // The same weights make the same file, taken from an artifact whose rest
-    // is another's.
-    let other = fixture.dir.join("other.zt");
-    let theirs = Fixture {
-        dir: fixture.dir.join("other"),
-        path: other.clone(),
-        embed: plane(9, 4096),
-        codes: fixture.codes.clone(),
-        scales: fixture.scales.clone(),
-        norm: fixture.norm.clone(),
-    };
-    theirs.publish(4096, &other);
-    let again = fixture.dir.join("again.zt");
-    let theirs = split(&other, &["layer".to_string()], &again, |_| ()).unwrap();
-    let bytes = |path: &Path| std::fs::read(path).unwrap();
-    assert!(bytes(&theirs[0]) == bytes(&parts[0]));
-
-    // A part whose weights are others is refused by a load that reads them.
-    let blob = &linked.manifest().objects[bank].blob;
-    let mut rotten = bytes(&parts[0]);
-    rotten[(blob.offset + 5) as usize] ^= 0xa5;
-    std::fs::write(&parts[0], rotten).unwrap();
-    let linked = Artifact::open_linked(&out).unwrap();
-    let at = linked.locate(bank).unwrap().at;
-    let reads = |run: std::ops::Range<u64>| {
-        linked.verify_reads(&serve::Reads::of(std::iter::once(run).collect()))
-    };
-    let why = reads(at..at + blob.length).unwrap_err().to_string();
-    assert!(why.contains(bank), "{why}");
-    assert_eq!(reads(0..base).unwrap(), 0);
-
-    std::fs::remove_file(&parts[0]).unwrap();
-    assert!(Artifact::open_linked(&out).is_err());
-    assert!(split(&fixture.path, &["te".to_string()], &out, |_| ()).is_err());
-}
-
-fn every_plane_reads_back_as_the_bytes_that_were_written() {
-    let fixture = Fixture::write("roundtrip", emit::SERVING_ALIGN);
-    let artifact = Artifact::open(&fixture.path).unwrap();
-
-    assert_eq!(
-        artifact.sequence(),
-        vec!["embed", "head", "layer.0.expert_down_bank", "layer.0.norm"],
-    );
-    assert_eq!(artifact.plane("embed").unwrap(), fixture.embed);
-    assert_eq!(
-        artifact.plane("layer.0.expert_down_bank").unwrap(),
-        fixture.codes,
-    );
-    assert_eq!(
-        artifact.plane("layer.0.expert_down_bank.scales").unwrap(),
-        fixture.scales,
-    );
-    assert_eq!(artifact.plane("layer.0.norm").unwrap(), fixture.norm);
-    assert_eq!(artifact.plane("head").unwrap(), fixture.embed);
-    let bank = artifact.object("layer.0.expert_down_bank").unwrap();
-    let align = ztensor::format::PLANE_ALIGN as usize;
-    let scales_at = fixture.codes.len().div_ceil(align) * align;
-    assert_eq!(&bank[..fixture.codes.len()], &fixture.codes[..]);
-    assert_eq!(&bank[scales_at..], &fixture.scales[..]);
-
-    let spans = artifact.spans();
-    assert_eq!(spans.len(), 4, "four weights, one of which has two planes");
-    assert_eq!(artifact.alignment(), emit::SERVING_ALIGN);
-    assert!(serve::tiling_fault(&spans, artifact.alignment()).is_none());
-    assert!(spans[0].offset > 0 && spans[0].end() > spans[0].offset);
-    artifact.verify_all().unwrap();
 }
 
 fn a_flipped_byte_is_named_by_its_object_and_its_block() {
@@ -404,8 +514,8 @@ fn a_flipped_byte_is_named_by_its_object_and_its_block() {
         .blob
         .offset;
     let served = Artifact::open(&fixture.path).unwrap();
-    let mut first = serve::FirstReads::of(std::sync::Arc::new(served), 0);
-    let mut missed = |piece| first.missed(std::iter::once(piece));
+    let first = serve::FirstReads::of(std::sync::Arc::new(served), 0);
+    let missed = |piece| first.missed(std::iter::once(piece));
     let row = serve::Piece::rows(bank + BLOCK + 512, 16);
     missed(serve::Piece::rows(bank + 512, 16)).unwrap();
     missed(serve::Piece { cut: true, ..row }).unwrap();

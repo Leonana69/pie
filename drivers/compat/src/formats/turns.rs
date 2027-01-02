@@ -11,7 +11,7 @@
 
 use crate::args::{Args, one_of};
 use crate::vision::Vision;
-use crate::{ChatRequest, Role, ToolCall, ToolChoice};
+use crate::{ChatRequest, Message, Part, Role, ToolChoice};
 use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
 
@@ -85,165 +85,121 @@ pub struct Template {
 /// What Phi-4-reasoning's template opens every chat on, word for word.
 const PHI4_REASONING: &str = "<|im_start|>system<|im_sep|>You are Phi, a language model trained by Microsoft to help users. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracing, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> {Thought section} </think> {Solution section}. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion. Now, try to solve the following question through the above guidelines:<|im_end|>";
 
-/// A release's knobs, and how it reads a picture.
-#[derive(Clone, Copy)]
-struct Release {
-    knobs: fn() -> Value,
-    vision: fn() -> Option<Vision>,
-}
-
-/// A format's name, and what it reads as.
-type Named = (&'static str, Release);
-
-/// A release that reads no pictures.
-const fn plain(knobs: fn() -> Value) -> Release {
-    Release {
-        knobs,
-        vision: || None,
-    }
-}
+/// A format's name, and the knobs its release states.
+type Named = (&'static str, fn() -> Value);
 
 /// What a model's `format` names: the knobs a chat release states.
 const FORMATS: &[Named] = &[
-    (
-        "phi4",
-        plain(|| {
-            json!({
-                "system": "<|im_start|>system<|im_sep|>{}<|im_end|>",
-                "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
-                "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
-                "cue": "<|im_start|>assistant<|im_sep|>",
-                "stop": "<|im_end|>",
-                "end": "<|endoftext|>",
-            })
-        }),
-    ),
+    ("phi4", || {
+        json!({
+            "system": "<|im_start|>system<|im_sep|>{}<|im_end|>",
+            "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
+            "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
+            "cue": "<|im_start|>assistant<|im_sep|>",
+            "stop": "<|im_end|>",
+            "end": "<|endoftext|>",
+        })
+    }),
     // The template writes every system message behind its own, in one turn.
-    (
-        "phi4_mini_reasoning",
-        plain(|| {
-            json!({
-                "open": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.",
-                "system": " {}",
-                "close": "<|end|>",
-                "user": "<|user|>{}<|end|>",
-                "assistant": "<|assistant|>{}<|end|>",
-                "cue": "<|assistant|>",
-                "stop": "<|end|>",
-                "end": "<|endoftext|>",
-            })
-        }),
-    ),
+    ("phi4_mini_reasoning", || {
+        json!({
+            "open": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.",
+            "system": " {}",
+            "close": "<|end|>",
+            "user": "<|user|>{}<|end|>",
+            "assistant": "<|assistant|>{}<|end|>",
+            "cue": "<|assistant|>",
+            "stop": "<|end|>",
+            "end": "<|endoftext|>",
+        })
+    }),
     // The template drops a system message for its own.
-    (
-        "phi4_reasoning",
-        plain(|| {
-            json!({
-                "open": PHI4_REASONING,
-                "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
-                "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
-                "cue": "<|im_start|>assistant<|im_sep|>",
-                "stop": "<|im_end|>",
-                "end": "<|endoftext|>",
-                "thinks": true,
-            })
-        }),
-    ),
-    (
-        "phi4_mini",
-        plain(|| {
-            json!({
-                "system": "<|system|>{}<|end|>",
-                "user": "<|user|>{}<|end|>",
-                "assistant": "<|assistant|>{}<|end|>",
-                "cue": "<|assistant|>",
-                "stop": "<|end|>",
-                "end": "<|endoftext|>",
-            })
-        }),
-    ),
-    (
-        "falcon",
-        plain(|| {
-            json!({
-                "system": "{}",
-                "user": "\n\nUser: {}",
-                "assistant": "\n\nAssistant: {}",
-                "cue": "\n\nAssistant:",
-                "stop": "<|endoftext|>",
-                "strip": true,
-                "squeeze": true,
-            })
-        }),
-    ),
-    (
-        "moondream2",
-        Release {
-            knobs: || {
-                json!({
-                    "open": "<|endoftext|>",
-                    "user": "{}<|md_reserved_2|>",
-                    "assistant": "{}<|endoftext|>",
-                    "cue": "",
-                    "stop": "<|endoftext|>",
-                    "pictures": "first",
-                })
-            },
-            vision: || Some(Vision::moondream2()),
-        },
-    ),
-    (
-        "paddleocr_vl",
-        Release {
-            knobs: || {
-                json!({
-                    "open": "<|begin_of_sentence|>",
-                    "system": "{}\n",
-                    "user": "User: {}\n",
-                    "assistant": "Assistant:\n{}</s>",
-                    "cue": "Assistant:\n",
-                    "stop": "</s>",
-                    "pictures": "first",
-                })
-            },
-            vision: || Some(Vision::paddleocr()),
-        },
-    ),
-    (
-        "unlimited_ocr",
-        Release {
-            knobs: || {
-                json!({
-                    "open": "<｜begin▁of▁sentence｜>",
-                    "user": "{}",
-                    "assistant": "{}<｜end▁of▁sentence｜>",
-                    "cue": "",
-                    "stop": "<｜end▁of▁sentence｜>",
-                    "pictures": "first",
-                })
-            },
-            vision: || Some(Vision::unlimited_ocr()),
-        },
-    ),
-    (
-        "granite_docling",
-        Release {
-            knobs: || {
-                json!({
-                    "system": "<|start_of_role|>system<|end_of_role|>{}<|end_of_text|>\n",
-                    "user": "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n",
-                    "assistant": "<|start_of_role|>assistant<|end_of_role|>{}<|end_of_text|>\n",
-                    "cue": "<|start_of_role|>assistant<|end_of_role|>",
-                    "stop": "<|end_of_text|>",
-                    "pictures": "first",
-                    // Its README's prompt and the tasks it lists after it.
-                    "switches": ["<doclang>", "<ocr>", "<table>", "<formula>", "<picture>",
-                                 "<code>", "<layout>", "<detailed>"],
-                })
-            },
-            vision: || Some(Vision::granite_docling()),
-        },
-    ),
+    ("phi4_reasoning", || {
+        json!({
+            "open": PHI4_REASONING,
+            "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
+            "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
+            "cue": "<|im_start|>assistant<|im_sep|>",
+            "stop": "<|im_end|>",
+            "end": "<|endoftext|>",
+            "thinks": true,
+        })
+    }),
+    ("phi4_mini", || {
+        json!({
+            "system": "<|system|>{}<|end|>",
+            "user": "<|user|>{}<|end|>",
+            "assistant": "<|assistant|>{}<|end|>",
+            "cue": "<|assistant|>",
+            "stop": "<|end|>",
+            "end": "<|endoftext|>",
+        })
+    }),
+    ("falcon", || {
+        json!({
+            "system": "{}",
+            "user": "\n\nUser: {}",
+            "assistant": "\n\nAssistant: {}",
+            "cue": "\n\nAssistant:",
+            "stop": "<|endoftext|>",
+            "strip": true,
+            "squeeze": true,
+        })
+    }),
+    ("moondream2", || {
+        json!({
+            "open": "<|endoftext|>",
+            "user": "{}<|md_reserved_2|>",
+            "assistant": "{}<|endoftext|>",
+            "cue": "",
+            "stop": "<|endoftext|>",
+            "pictures": "first",
+        })
+    }),
+    ("paddleocr_vl", || {
+        json!({
+            "open": "<|begin_of_sentence|>",
+            "system": "{}\n",
+            "user": "User: {}\n",
+            "assistant": "Assistant:\n{}</s>",
+            "cue": "Assistant:\n",
+            "stop": "</s>",
+            "pictures": "first",
+        })
+    }),
+    ("unlimited_ocr", || {
+        json!({
+            "open": "<｜begin▁of▁sentence｜>",
+            "user": "{}",
+            "assistant": "{}<｜end▁of▁sentence｜>",
+            "cue": "",
+            "stop": "<｜end▁of▁sentence｜>",
+            "pictures": "first",
+        })
+    }),
+    ("unlimited_svg", || {
+        json!({
+            "open": "<｜begin▁of▁sentence｜>",
+            "user": "{}",
+            "assistant": "{}<｜end▁of▁sentence｜>",
+            "cue": "",
+            "stop": "<｜end▁of▁sentence｜>",
+            "pictures": "first",
+        })
+    }),
+    ("granite_docling", || {
+        json!({
+            "system": "<|start_of_role|>system<|end_of_role|>{}<|end_of_text|>\n",
+            "user": "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n",
+            "assistant": "<|start_of_role|>assistant<|end_of_role|>{}<|end_of_text|>\n",
+            "cue": "<|start_of_role|>assistant<|end_of_role|>",
+            "stop": "<|end_of_text|>",
+            "pictures": "first",
+            // Its README's prompt and the tasks it lists after it.
+            "switches": ["<doclang>", "<ocr>", "<table>", "<formula>", "<picture>",
+                         "<code>", "<layout>", "<detailed>"],
+        })
+    }),
 ];
 
 impl Template {
@@ -254,8 +210,7 @@ impl Template {
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("turns", model, args)?;
         let release = args.stated_format(FORMATS)?;
-        let vision = release.and_then(|release| (release.vision)());
-        let format = release.map(|release| (release.knobs)());
+        let (vision, format) = (args.vision()?, release.map(|knobs| knobs()));
         let mut knob = |key: &'static str| {
             let of_format = || format.as_ref()?.get(key).cloned();
             args.take(key).or_else(of_format)
@@ -401,72 +356,51 @@ impl Template {
 }
 
 impl Chat {
-    /// The conversation's opening with all its system text, if given.
-    pub fn open(
-        &self,
-        p: &mut Pieces,
-        system: Option<&str>,
-        tools: &[String],
-    ) -> Result<(), String> {
-        if !tools.is_empty() {
-            return Err("this model's template describes no tools".into());
-        }
+    /// The opening of a text-only conversation without tools.
+    pub fn open(&self, p: &mut Pieces, system: Option<&str>) {
         p.control(&self.open);
         if let Some(text) = system {
-            self.system(p, text);
+            self.turn(p, Role::System, text);
         }
         if let Some(close) = &self.close {
             p.control(close);
         }
-        Ok(())
     }
 
-    fn system(&self, p: &mut Pieces, text: &str) {
-        if let Some(pattern) = &self.system {
+    /// A text-only message in the caller's conversation.
+    pub fn turn(&self, p: &mut Pieces, role: Role, text: &str) {
+        if let Some(pattern) = self.pattern(role) {
             p.control(&pattern.before);
-            self.body(p, pattern, text, Role::System);
+            self.body(p, role, pattern, text);
         }
     }
 
-    pub fn user(&self, p: &mut Pieces, text: &str) {
-        p.control(&self.user.before);
-        self.body(p, &self.user, text, Role::User);
-    }
-
-    /// These patterns carry answer text alone; callers can supply thoughts,
-    /// calls and results elsewhere as text.
-    pub fn assistant_parts(
-        &self,
-        p: &mut Pieces,
-        _thought: &str,
-        answer: &str,
-        _calls: &[ToolCall],
-        _current: bool,
-    ) {
-        p.control(&self.assistant.before);
-        self.body(p, &self.assistant, answer, Role::Assistant);
-    }
-
-    pub fn results(&self, _p: &mut Pieces, _results: &[(&str, &str)]) {}
-
-    pub fn cue(&self, p: &mut Pieces, _thinking: bool) {
+    pub fn cue(&self, p: &mut Pieces) {
         p.control(&self.cue);
     }
 
-    pub fn cue_opens(&self, _thinking: bool) -> bool {
-        false
+    fn pattern(&self, role: Role) -> Option<&Pattern> {
+        match role {
+            Role::System => self.system.as_ref(),
+            Role::User => Some(&self.user),
+            Role::Assistant => Some(&self.assistant),
+            Role::Tool => None,
+        }
     }
 
-    fn body(&self, p: &mut Pieces, pattern: &Pattern, text: &str, role: Role) {
+    fn body(&self, p: &mut Pieces, role: Role, pattern: &Pattern, text: &str) {
         let strip = self.strip && (role != Role::System || self.close.is_none());
         let text = if strip { text.trim() } else { text };
-        let said = (self.squeeze && role != Role::System).then(|| text.replace("\n\n", "\n"));
-        let text = said.as_deref().unwrap_or(text);
+        let text = if self.squeeze && matches!(role, Role::User | Role::Assistant) {
+            std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         if role == Role::User {
             let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
-            p.user(text, &switches);
+            p.user(&text, &switches);
         } else {
-            p.data(text);
+            p.data(&text);
         }
         p.control(&pattern.after);
     }
@@ -479,7 +413,7 @@ impl Chat {
     pub fn write(
         &self,
         req: &ChatRequest,
-        mut picture: impl FnMut(&mut Pieces, &[u8], &mut Option<&str>) -> Result<(), String>,
+        mut picture: impl FnMut(&mut Pieces, &crate::Still, &mut Option<&str>) -> Result<(), String>,
     ) -> Result<Pieces, String> {
         let mut pieces = Pieces::new();
         let mut opening = Some(self.open.as_str()).filter(|open| !open.is_empty());
@@ -491,7 +425,7 @@ impl Chat {
         if let Some(close) = &self.close {
             open(&mut pieces, &mut opening);
             for m in req.messages.iter().filter(|m| m.role == Role::System) {
-                self.system(&mut pieces, &m.content);
+                self.turn(&mut pieces, m.role, &text(m));
             }
             pieces.control(close);
         }
@@ -499,27 +433,10 @@ impl Chat {
             if self.close.is_some() && m.role == Role::System {
                 continue;
             }
-            let pattern = match m.role {
-                Role::System => self.system.as_ref(),
-                Role::User => Some(&self.user),
-                Role::Assistant => Some(&self.assistant),
-                Role::Tool => None,
-            };
             // A role with no pattern was refused ([`Template::refuses`]).
-            let Some(pattern) = pattern else { continue };
-            let said = m.content.as_str();
-            if m.images.is_empty() {
-                open(&mut pieces, &mut opening);
-                match m.role {
-                    Role::System => self.system(&mut pieces, said),
-                    Role::User => self.user(&mut pieces, said),
-                    Role::Assistant => {
-                        self.assistant_parts(&mut pieces, &m.reasoning, said, &m.tool_calls, false)
-                    }
-                    Role::Tool => {}
-                }
+            let Some(pattern) = self.pattern(m.role) else {
                 continue;
-            }
+            };
             if !pattern.before.is_empty() {
                 open(&mut pieces, &mut opening);
             }
@@ -529,12 +446,24 @@ impl Chat {
                 open(&mut pieces, &mut opening);
             }
             open(&mut pieces, &mut opening);
-            self.body(&mut pieces, pattern, said, m.role);
+            self.body(&mut pieces, m.role, pattern, &text(m));
         }
         open(&mut pieces, &mut opening);
-        self.cue(&mut pieces, false);
+        self.cue(&mut pieces);
         Ok(pieces)
     }
+}
+
+/// A message's text, its parts one after another with nothing between, as
+/// the templates write them.
+fn text(m: &Message) -> String {
+    m.parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -566,7 +495,7 @@ mod tests {
         let chat = t.chat.unwrap();
         let written = |pictures: usize, took: bool| {
             let mut m = Message::text(Role::User, "q");
-            m.images = vec![Vec::new(); pictures];
+            m.images = vec![Vec::new().into(); pictures];
             let mut handed = Vec::new();
             let pieces = (chat.write(&ChatRequest::new(vec![m]), |_, _, opening| {
                 handed.push(opening.is_some());
@@ -593,30 +522,14 @@ mod tests {
             (Role::User, "d"),
         ]);
         assert_eq!(t.refuses(&req), None);
-        let chat = t.chat.unwrap();
-        let whole = chat.write(&req, |_, _, _| Ok(())).unwrap();
         assert_eq!(
-            whole.text(),
+            t.chat
+                .unwrap()
+                .write(&req, |_, _, _| Ok(()))
+                .unwrap()
+                .text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
         );
-        let mut parts = Pieces::new();
-        assert!(chat.open(&mut parts, None, &["{}".into()]).is_err());
-        let m = &req.messages;
-        chat.open(&mut parts, Some(&m[0].content), &[]).unwrap();
-        chat.user(&mut parts, &m[1].content);
-        chat.assistant_parts(&mut parts, "", &m[2].content, &[], false);
-        chat.user(&mut parts, &m[3].content);
-        chat.cue(&mut parts, true);
-        assert_eq!(parts.text(), whole.text());
-        let encode = |run: &[(Mark, &str)]| {
-            run.iter()
-                .flat_map(|&(mark, text)| {
-                    let control = 256 * (mark == Mark::Control) as u32;
-                    text.bytes().map(move |byte| u32::from(byte) + control)
-                })
-                .collect()
-        };
-        assert_eq!(parts.encode(encode), whole.encode(encode));
     }
 
     /// Phi-4-mini-reasoning's template writes every system message, wherever
@@ -683,36 +596,6 @@ mod tests {
                 (false, "]")
             ]
         );
-    }
-
-    #[test]
-    fn a_model_with_no_patterns_serves_completions_alone() {
-        let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
-        assert_eq!(t.chat, None);
-        let mut req = request(&[(Role::User, "hi")]);
-        assert!(t.refuses(&req).unwrap().contains("no chat template"));
-        req.messages.clear();
-        req.raw_prompt = Some("hi".into());
-        assert_eq!(t.refuses(&req), None);
-    }
-
-    #[test]
-    fn args_are_refused_by_name() {
-        let refused = |args: Value| Template::stated(&plain(), &args).unwrap_err();
-        assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
-        assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
-        assert!(refused(json!({"stop": "s", "strip": true})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "user": "{}"})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "user": "{} {}"})).contains("args.user"));
-        assert!(refused(json!({"stop": "s", "user": "x"})).contains("args.user"));
-        assert!(refused(json!({"stop": "s", "open": "x"})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "pictures": true})).contains("args.pictures"));
-        assert!(refused(json!({"format": "falcon"})).contains("stated by its meta"));
-        assert!(refused(json!([1])).contains("table"));
-        let t = Template::stated(&plain(), &json!({"stop": "a", "end": "b"})).unwrap();
-        assert_eq!(t.stop_ids(|s| (s == "a").then_some(1), || Ok(2)), {
-            Err("this tokenizer has no `b`, which `args` names a stop".into())
-        });
     }
 
     /// A base model's text ends on its tokenizer's `eos` where nothing

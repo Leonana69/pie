@@ -3,7 +3,6 @@ pub struct Budget {
     pub max_lanes: u32,
     pub max_tokens: u32,
     pub buckets: Vec<u32>,
-    pub max_adapters: u32,
     /// The vocab-wide logit rows a lane may read out in one fire: the
     /// readout planes are carved for `max_lanes` of them, and a fire that
     /// reads more is refused. [`crate::arena::readouts_per_lane`] sizes it
@@ -106,6 +105,41 @@ impl PatchLadder {
         }
     }
 
+    /// The ladder `trace` loads at when it reads a patch axis: `max_patches`
+    /// as stated, or as many as `max_tokens` up to 4096, and never fewer than
+    /// the program states a fire's pictures carry. Rungs double from
+    /// [`PATCH_LATTICE_FLOOR`].
+    #[must_use]
+    pub fn of(
+        trace: &poem_ir::Trace,
+        max_patches: Option<u32>,
+        max_images: Option<u32>,
+        max_tokens: u32,
+    ) -> Option<PatchLadder> {
+        const DERIVED_CEILING: u32 = 4096;
+        let reads = trace.values.iter().any(|decl| {
+            matches!(&decl.ty, poem_ir::Ty::Tensor { shape, .. }
+                if shape.first().and_then(|dim| dim.axis()) == Some(crate::RowAxis::Patches))
+        });
+        reads.then(|| {
+            let derived = || {
+                let stated = trace.stated_patches().unwrap_or(0);
+                max_tokens.min(DERIVED_CEILING).max(stated)
+            };
+            let most = max_patches.unwrap_or_else(derived).max(PATCH_LATTICE_FLOOR);
+            let mut buckets: Vec<u32> =
+                std::iter::successors(Some(PATCH_LATTICE_FLOOR), |r| Some(r.saturating_mul(2)))
+                    .take_while(|&rung| rung < most)
+                    .collect();
+            buckets.push(most);
+            PatchLadder {
+                max_patches: most,
+                buckets,
+                max_images: max_images.unwrap_or(most / PATCH_LATTICE_FLOOR).max(1),
+            }
+        })
+    }
+
     #[must_use]
     pub fn ladder(&self) -> Ladder<'_> {
         Ladder {
@@ -199,6 +233,21 @@ pub struct Ladder<'a> {
 pub const PATCH_LATTICE_FLOOR: u32 = 64;
 
 impl Budget {
+    /// This budget for fires of at most `tokens` tokens over `lanes` lanes:
+    /// one activation rung's. A fire reads out as many rows as the whole
+    /// budget's ceiling lets it, a bucket past `tokens` counted, and never
+    /// more than its tokens.
+    #[must_use]
+    pub fn rung(&self, tokens: u32, lanes: u32) -> Budget {
+        let readouts = crate::arena::readouts_ceiling(self).min(u64::from(tokens));
+        let mut narrow = self.clone();
+        narrow.max_tokens = self.max_tokens.min(tokens);
+        narrow.max_lanes = self.max_lanes.min(lanes);
+        narrow.buckets.retain(|&rows| rows <= tokens);
+        narrow.lane_readouts = u32::try_from(readouts).unwrap_or(u32::MAX);
+        narrow
+    }
+
     #[must_use]
     pub fn ladder(&self) -> Ladder<'_> {
         Ladder {
@@ -214,7 +263,6 @@ impl Budget {
             max_lanes,
             max_tokens,
             buckets: Vec::new(),
-            max_adapters: 0,
             readouts_per_lane: crate::arena::READOUTS_PER_LANE,
             lane_readouts: 0,
         }
@@ -261,6 +309,10 @@ pub struct DeviceProfile {
     /// `fused.anchored` ops (`fuse::anchor`, `compiler.synth_anchors`).
     pub synth_anchors: bool,
 
+    /// Whether a WebGPU device binds overlapping views in one dispatch, as
+    /// every other platform's do: a browser's refuses them.
+    pub overlap: bool,
+
     pub family_us: FamilyCosts,
 
     pub exclusive: Vec<String>,
@@ -297,7 +349,6 @@ impl FamilyCosts {
             poem_ir::Operation::Sampling(_) => self.sampling,
             poem_ir::Operation::Ssm(_) => self.ssm,
             poem_ir::Operation::Conv(_) => self.conv,
-            poem_ir::Operation::Extern(_) => self.linear,
         }
     }
 }
@@ -333,6 +384,7 @@ impl Default for DeviceProfile {
             dag_streams_until: 0,
             synth_regions: false,
             synth_anchors: false,
+            overlap: false,
             family_us: FamilyCosts::default(),
             exclusive: Vec::new(),
             grouped: Vec::new(),
@@ -455,16 +507,12 @@ pub fn fit_frame_slots(
     least: u32,
     frames_in_flight: u8,
 ) -> u32 {
-    let slot: u64 = trace
-        .caches
-        .iter()
-        .filter_map(|row| match row {
-            poem_ir::CacheRow::State { slab, dtype, .. } => {
-                Some(slab.iter().product::<u64>() * crate::arena::elem_bytes(*dtype).unwrap_or(2))
-            }
-            poem_ir::CacheRow::Kv { .. } => None,
-        })
-        .sum();
+    let slot = crate::frames::record_bytes(trace, |row| match &trace.caches[row] {
+        poem_ir::CacheRow::State { slab, dtype, .. } => {
+            slab.iter().product::<u64>() * crate::arena::elem_bytes(*dtype).unwrap_or(2)
+        }
+        poem_ir::CacheRow::Kv { .. } => 0,
+    });
     let slots = u32::try_from(room / slot.max(1))
         .unwrap_or(u32::MAX)
         .max(least);

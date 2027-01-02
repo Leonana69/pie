@@ -15,7 +15,7 @@ use engine::program::{
     BindExtents, BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
 };
 use engine::transfer::{DeviceReach, KvCopy, MemoryDomain};
-use engine::{Channels, Completion, Engine, Peers, Pool, Programs, Taps, Tiers, WeightCache};
+use engine::{Channels, Completion, Engine, Peers, Pool, Programs, Tiers, WeightCache};
 use eta_ir::registry::{GeometryClass, Port, PortMask};
 use poem_compiler::{Budget, PATCH_LATTICE_FLOOR, PatchLadder};
 use poem_ir::Trace;
@@ -76,7 +76,6 @@ pub struct Cuda {
     /// until the last of those instances closes ([`Channels::close`]).
     closing: std::collections::BTreeSet<ChannelId>,
     sink: Option<engine::CompletionSink>,
-    tap_sink: Option<engine::TapSink>,
     /// Where a tier copy still landing on the swap stream is told landed.
     landed: Option<engine::LandingSink>,
     pending: Option<(FrameId, Vec<PendingStep>)>,
@@ -125,7 +124,6 @@ impl Cuda {
             attached: BTreeMap::new(),
             closing: std::collections::BTreeSet::new(),
             sink: None,
-            tap_sink: None,
             landed: None,
             pending: None,
             adapters: BTreeMap::new(),
@@ -153,6 +151,7 @@ impl Cuda {
             return;
         };
         let ordinal = shell.ordinal();
+        crate::device::silence::tell(ordinal, Some(sink.clone()));
         self.health =
             crate::device::health::Watch::start(ordinal, crate::device::health::PERIOD, sink);
         if self.health.is_none() {
@@ -164,7 +163,7 @@ impl Cuda {
     }
 
     /// Returns this rank's 32-byte BLAKE3 kernel catalog consensus digest once
-    /// a shell is loaded, used to catch mismatched `$PIE_HOME/kernels/` overlays
+    /// a shell is loaded, used to catch mismatched `<kernels_dir>/` overlays
     /// or mutated kernel assets across TP/EP ranks before launching collectives.
     #[must_use]
     pub fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
@@ -210,25 +209,6 @@ impl Cuda {
 
     pub fn endpoint(&self, id: ChannelId) -> Option<Arc<crate::program::Endpoint>> {
         self.channels.get(&id).cloned()
-    }
-
-    pub fn adopt_channel(
-        &mut self,
-        id: ChannelId,
-        endpoint: Arc<crate::program::Endpoint>,
-    ) -> EngineResult<RegisteredChannel> {
-        if self.channels.contains_key(&id) {
-            return Err(Error::Program(format!(
-                "channel {id} is already registered on this engine"
-            )));
-        }
-        self.channels.insert(id, endpoint);
-        Ok(RegisteredChannel {
-            id,
-            reader_wait_id: 0,
-            writer_wait_id: 0,
-            mirror: None,
-        })
     }
 
     fn instance(&mut self, id: InstanceId) -> EngineResult<&mut ProgramSession> {
@@ -277,9 +257,12 @@ impl Cuda {
     }
 
     fn loaded_mut(&mut self) -> EngineResult<&mut Shell> {
-        self.shell
-            .as_mut()
-            .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))
+        let shell = (self.shell.as_mut())
+            .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
+        match crate::device::silence::given_up(shell.ordinal()) {
+            Some(why) => Err(fault(Fault::GivenUp(why))),
+            None => Ok(shell),
+        }
     }
 }
 
@@ -332,9 +315,11 @@ pub(crate) fn fault(fault: Fault) -> Error {
         );
     }
     match fault {
-        Fault::Runtimeless | Fault::Device { .. } | Fault::Unsupported(_) => {
-            Error::Device(fault.to_string())
-        }
+        Fault::Runtimeless
+        | Fault::Device { .. }
+        | Fault::GivenUp(_)
+        | Fault::Unpinned { .. }
+        | Fault::Unsupported(_) => Error::Device(fault.to_string()),
         Fault::Bake(_)
         | Fault::Load(_)
         | Fault::Param { .. }
@@ -348,7 +333,9 @@ pub(crate) fn fault(fault: Fault) -> Error {
             wanted: need,
             available: have,
         },
-        Fault::Residency(_) | Fault::Card(_) => Error::Impossible(fault.to_string()),
+        Fault::Residency(_) | Fault::Card(_) | Fault::LaneRoom { .. } => {
+            Error::Impossible(fault.to_string())
+        }
         // The device's room for the spill, which frees as other work does.
         Fault::Spill { need, have, .. } => Error::Exhausted {
             resource: "local memory (bytes a thread)",
@@ -364,6 +351,7 @@ pub(crate) fn fault(fault: Fault) -> Error {
         Fault::Straddled { .. } | Fault::Recipe(_) => Error::Load(fault.to_string()),
         Fault::Mask { .. }
         | Fault::MaskRows { .. }
+        | Fault::Positions { .. }
         | Fault::Maskless { .. }
         | Fault::MaskUnread { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapterless { .. }
@@ -505,7 +493,6 @@ pub(crate) fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
-        max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
         lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
@@ -605,7 +592,7 @@ fn adapter_of(
         return Ok(Some(HeldAdapter::Slotted(id)));
     }
     let seats = shell.bank_seats();
-    let site = sink.site().map_err(fault)?;
+    let site = sink.site().map_err(|why| fault(why.into()))?;
     let mut built: Vec<(String, Vec<u8>)> = Vec::new();
     for (role, channel) in &sink.planes {
         let wire = seeds
@@ -622,8 +609,13 @@ fn adapter_of(
                     role.bank()
                 ))
             })?;
-        built.extend(crate::adapter::planes_of(*role, site, wire, &seats).map_err(fault)?);
+        let planes = crate::adapter::planes_of(*role, sink.rank, site, wire, &seats);
+        built.extend(planes.map_err(|why| fault(why.into()))?);
     }
+    poem_exec::adapter::complete(seats.iter().map(|seat| seat.name.as_str()), |bank| {
+        built.iter().any(|(filled, _)| filled == bank)
+    })
+    .map_err(Error::Load)?;
     if !slots.is_empty() {
         return shell
             .land_adapter(instance, slots, built, pinned_channels)
@@ -830,10 +822,7 @@ impl Engine for Cuda {
         // A product computing in f16 reads f16 weights only: there is no
         // kernel dequantizing another storage to f16.
         engine::load::refuse_unserved_products("cuda", &trace, engine::load::f16_reads_f16)?;
-        // ROCm has no kernel drawing a route's top-k from its best groups of
-        // experts: refused here, by name, not at the fire that dispatches it.
-        #[cfg(feature = "rocm")]
-        engine::load::refuse_grouped_routes("rocm", &trace)?;
+        engine::load::refuse_plain_fp8_products("cuda", &trace)?;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
         // only in a trace lowered for that many ranks.
@@ -929,6 +918,9 @@ impl Engine for Cuda {
             ordinal: bound,
             knobs: crate::Knobs {
                 weights_held: residency.weights_held,
+                weights_stay: residency.weights_stay,
+                patches_derived: budgets.max_patches.is_none(),
+                adapters: residency.adapters,
                 ..self.boot.knobs.clone()
             },
             cache_dir: self.boot.cache_dir.as_deref(),
@@ -944,11 +936,6 @@ impl Engine for Cuda {
             steps: steps.clone(),
         })
         .map_err(fault)?;
-        // Another worker reads the kv pages in place: the pool's chunks lie
-        // in one run from its base.
-        if residency.kv_export {
-            staged.shell.keep_contiguous();
-        }
         // Install host-bridged comm BEFORE `finish()` so arming admits host-comm
         // collective regions as `Admit::Island` inside captured CUDA graphs.
         if let Some(hc) = &self.host_comm {
@@ -1001,11 +988,6 @@ impl Engine for Cuda {
                 )
                 .map_err(fault)?;
         }
-        let kv_handle = if residency.kv_export {
-            Some(shell.export_kv(self.boot.world).map_err(fault)?)
-        } else {
-            None
-        };
         let disk_pages = shell
             .seat_disk_kv(
                 residency.disk_kv_budget,
@@ -1096,7 +1078,6 @@ impl Engine for Cuda {
                 .with(Port::Fold)
                 .with(Port::Parents),
             geometry: GeometryClass::DeviceGeometry,
-            kv_handle,
             media_encode: false,
             rs_verbs: true,
             windowed_state,
@@ -1121,7 +1102,10 @@ impl Engine for Cuda {
             classes: shell.classes(),
             // CUDA states no bound on one submission (no watchdog on a
             // compute device).
-            guest_cost: engine::GuestCost::default(),
+            guest_cost: engine::GuestCost {
+                sizes_stages: true,
+                ..engine::GuestCost::default()
+            },
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
             // The full/empty bytes are cut `MAX_RING` apart per slot: a ring
@@ -1163,9 +1147,6 @@ impl Engine for Cuda {
             caps.limits.max_readouts,
         );
         self.replay = crate::replay::Replay::of(&shell);
-        if let Some(sink) = &self.tap_sink {
-            shell.on_tapped(sink.clone());
-        }
         // A reload's old watch stops before its shell goes.
         self.health = None;
         self.vocab = engine::ports::token_rows(shell.trace());
@@ -1236,6 +1217,10 @@ impl Engine for Cuda {
         Ok(())
     }
 
+    fn await_device(&mut self) -> EngineResult<()> {
+        (self.shell.as_ref()).map_or(Ok(()), |shell| shell.synchronize().map_err(fault))
+    }
+
     fn completion(&mut self) -> Option<&mut dyn Completion> {
         Some(self)
     }
@@ -1271,10 +1256,6 @@ impl Engine for Cuda {
     fn peers(&mut self) -> Option<&mut dyn Peers> {
         Some(self)
     }
-
-    fn taps(&mut self) -> Option<&mut dyn Taps> {
-        Some(self)
-    }
 }
 
 impl Completion for Cuda {
@@ -1290,6 +1271,13 @@ impl Completion for Cuda {
         self.fault_sink = Some(sink);
         self.health = None;
         self.watch_health();
+    }
+
+    /// Behind the steps' own landings, told as they are.
+    fn ask_device(&mut self, told: engine::DeviceAnswer) -> EngineResult<()> {
+        let shell = self.shell.as_ref();
+        let shell = shell.ok_or_else(|| Error::unsupported("cuda", "ask_device"))?;
+        shell.ask_device(told).map_err(fault)
     }
 
     fn publish_landed(&mut self) -> EngineResult<()> {
@@ -1332,58 +1320,11 @@ impl Programs for Cuda {
         match self.shell.as_ref() {
             Some(shell) => shell
                 .guest_state(program, self::extents(extents))
-                .map_err(fault),
+                .map_err(|why| match why {
+                    Fault::Ceiling { need, have, .. } => Error::step_past(need, have),
+                    why => fault(why),
+                }),
             None => Ok(engine::GuestState::default()),
-        }
-    }
-
-    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
-        match rebind {
-            engine::program::Rebind::Instance {
-                id,
-                instance,
-                rings,
-                scratch,
-                pair,
-                pair_generation,
-                adapter,
-            } => {
-                let shell = self.loaded_mut()?;
-                if !adapter.is_empty() {
-                    shell.rebind_adapter(id, &adapter).map_err(fault)?;
-                }
-                shell
-                    .rebind_program(
-                        id,
-                        crate::program::Slots {
-                            instance_chunks: None,
-                            instance,
-                            rings,
-                            scratch,
-                            pair,
-                            pair_generation,
-                        },
-                    )
-                    .map_err(fault)
-            }
-            engine::program::Rebind::Parked { id, kept } => {
-                self.loaded_mut()?.park_program(id, kept).map_err(fault)
-            }
-            engine::program::Rebind::Channel { id, slots } => {
-                let old = self.channels.get(&id).cloned().ok_or_else(|| {
-                    Error::Program(format!("channel {id} is not registered on this engine"))
-                })?;
-                let shell = self.loaded_mut()?;
-                let at = shell
-                    .guest_span(
-                        engine::chunk::SlotRole::Channel,
-                        &slots,
-                        crate::program::Endpoint::cell_span(old.wire_bytes(), old.cap1() - 1),
-                    )
-                    .map_err(fault)?;
-                old.rebind(at, slots);
-                Ok(())
-            }
         }
     }
 
@@ -1506,11 +1447,10 @@ impl Programs for Cuda {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
     }
 
-    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+    fn close(&mut self, id: InstanceId) -> EngineResult<()> {
         let held = self.adapters.remove(&id);
         let shell = self.loaded_mut()?;
         if let Some(held) = held {
@@ -1519,8 +1459,6 @@ impl Programs for Cuda {
                 HeldAdapter::Owned(binding) => shell.release_adapter(binding),
             }
         }
-        // CUDA lays its guests' tables in their pairs' state, which the
-        // runtime holds: it keeps none standing.
         shell.close_program_instance(id).map_err(fault)?;
         // A closed channel this was the last instance on is released now.
         let mut released_channels = Vec::new();
@@ -1538,7 +1476,7 @@ impl Programs for Cuda {
                 shell.release_channel_landings(channel);
             }
         }
-        Ok(0)
+        Ok(())
     }
 
     fn beam_list(&mut self, instance: InstanceId, beam: u32) -> EngineResult<Vec<u32>> {
@@ -1708,10 +1646,6 @@ impl WeightCache for Cuda {
         self.loaded_mut()?
             .weight_residency(residency)
             .map_err(fault)
-    }
-
-    fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
-        self.loaded_mut()?.weight_uses().map_err(fault)
     }
 
     fn reload(&mut self, reload: &engine::Reload) -> EngineResult<engine::Reloaded> {
@@ -1906,20 +1840,6 @@ impl Tiers for Cuda {
             .map_err(fault)
     }
 
-    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
-        self.loaded_mut()?.read_tier_slots(slots).map_err(fault)
-    }
-
-    fn write(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-        bytes: &[u8],
-    ) -> EngineResult<()> {
-        self.loaded_mut()?
-            .write_tier_slots(slots, bytes)
-            .map_err(fault)
-    }
-
     fn read_slots(
         &mut self,
         slots: &[(engine::chunk::ShapeId, u32)],
@@ -1990,24 +1910,6 @@ impl Cuda {
 }
 
 impl Peers for Cuda {
-    fn export(&self) -> Option<engine::KvHandle> {
-        self.caps.as_ref()?.kv_handle.clone()
-    }
-
-    fn layout(&self) -> Option<state::PageLayout> {
-        self.shell.as_ref()?.host_kv_layout(1)
-    }
-
-    fn read(&mut self, slots: &[u32]) -> EngineResult<Vec<u8>> {
-        self.loaded_mut()?.read_host_kv(slots).map_err(fault)
-    }
-
-    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> EngineResult<()> {
-        self.loaded_mut()?
-            .write_host_kv(slots, bytes)
-            .map_err(fault)
-    }
-
     fn read_device_kv_bytes(&mut self, pages: &[u32]) -> EngineResult<Vec<u8>> {
         let shell = self.loaded_mut()?;
         shell.take_refs();
@@ -2018,21 +1920,6 @@ impl Peers for Cuda {
         let shell = self.loaded_mut()?;
         shell.take_refs();
         shell.write_device_kv_bytes(pages, bytes).map_err(fault)
-    }
-}
-
-impl Taps for Cuda {
-    /// One rank's planes hold a band of each layer's heads, so a
-    /// tensor-parallel rank taps nothing.
-    fn groups(&self) -> Option<engine::TapGroups> {
-        self.shell.as_ref()?.tap_groups()
-    }
-
-    fn subscribe(&mut self, sink: engine::TapSink) {
-        if let Some(shell) = self.shell.as_mut() {
-            shell.on_tapped(sink.clone());
-        }
-        self.tap_sink = Some(sink);
     }
 }
 
@@ -2149,32 +2036,36 @@ impl Cuda {
             let fired = match &split {
                 _ if checked.is_err() => checked,
                 // The head's lanes are the step's cut ones, in order.
-                Some((head, _)) => self.fire_step(head, at, false).map(drop).map_err(|error| {
-                    let cut = self
-                        .replay
-                        .map(|replay| {
-                            replay.cut_lanes(step, |word| {
-                                self.shell.as_ref().is_some_and(|shell| {
-                                    shell.trace().facts.plain(word) && !shell.wide(word)
+                Some((head, _)) => self
+                    .fire_step(head, frame.cleared, at, false)
+                    .map(drop)
+                    .map_err(|error| {
+                        let cut = self
+                            .replay
+                            .map(|replay| {
+                                replay.cut_lanes(step, |word| {
+                                    self.shell.as_ref().is_some_and(|shell| {
+                                        shell.trace().facts.plain(word) && !shell.wide(word)
+                                    })
                                 })
                             })
-                        })
-                        .unwrap_or_default();
-                    of_lanes(error, &cut)
-                }),
+                            .unwrap_or_default();
+                        of_lanes(error, &cut)
+                    }),
                 None => Ok(()),
             };
             let step = split.as_ref().map_or(step, |(_, tail)| tail);
             let headed = split.is_some();
             let fired = fired.and_then(|()| {
-                self.fire_step(step, at, true).map_err(|error| match error {
-                    // Its head's encoder rows ran: the step is not untouched,
-                    // so its lanes' refusal refuses the frame.
-                    Error::Lanes(_) if headed => {
-                        Error::Invalid(format!("{error}, after the step's encoder-only head fired"))
-                    }
-                    other => other,
-                })
+                self.fire_step(step, frame.cleared, at, true)
+                    .map_err(|error| match error {
+                        // Its head's encoder rows ran: the step is not untouched,
+                        // so its lanes' refusal refuses the frame.
+                        Error::Lanes(_) if headed => Error::Invalid(format!(
+                            "{error}, after the step's encoder-only head fired"
+                        )),
+                        other => other,
+                    })
             });
             let (ticket, step_settled) = match fired {
                 Ok(both) => both,
@@ -2233,11 +2124,13 @@ impl Cuda {
         }
     }
 
-    /// `submission` fired; its completion told the sink where `announce`.
+    /// `submission` fired, its frame's activation `cleared` for so many rows;
+    /// its completion told the sink where `announce`.
     #[inline]
     fn fire_step(
         &mut self,
         submission: &Step,
+        cleared: u32,
         at: engine::StepDone,
         announce: bool,
     ) -> EngineResult<(FireTicket, PendingStep)> {
@@ -2411,13 +2304,15 @@ impl Cuda {
                     // Where the host places its rows it states where they
                     // start: with the lane's page list, or, on a load that
                     // holds no pages, by its ledger alone.
-                    held: (table(lane, LIST).is_some() || !pages_kv)
+                    held: (table(lane, LIST).is_some() || !pages_kv || lane.pageless)
                         .then_some(lane.kv.held)
                         .filter(|_| !placed[at]),
                     folded: lane.kv.folded,
                     readable: lane.kv.readable,
                     set: lane.kv.set,
                     kv_less: lane.kv_less,
+                    recordless: nulls[at],
+                    pageless: lane.pageless,
                     translation: if placed[at] {
                         table(lane, LIST).unwrap_or(&[])
                     } else {
@@ -2443,7 +2338,6 @@ impl Cuda {
                     group: lane.group,
                     inputs: &lane.inputs,
                     reports: lane.reports,
-                    tap: lane.tap.as_ref(),
                 })
             })
             .collect::<EngineResult<Vec<_>>>()?;
@@ -2538,6 +2432,7 @@ impl Cuda {
                 shell,
                 crate::serve::StepView {
                     lanes: &seated,
+                    cleared,
                     attachments: &attached,
                     media: &media,
                     voxels: &voxels,
@@ -2744,10 +2639,9 @@ mod tests {
             drafter: None,
             inputs: Vec::new(),
             covers: Vec::new(),
-            cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: Vec::new(),
         }

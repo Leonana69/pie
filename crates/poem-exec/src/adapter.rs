@@ -3,78 +3,11 @@
 
 use std::fmt;
 
+use engine::REQUEST_REFUSED;
 use eta_compiler::codegen::launch::{LaunchPackage, ValueOrigin};
 use eta_ir::op::tags;
 
 pub const LORA: &str = "lora";
-
-/// Compacted active segments for a single `Def::Bank` adapter site produced by
-/// the step prologue (Poem v3.5 §3.2).
-///
-/// Dispatch MUST check [`ActiveSiteSegments::should_launch`] and skip the site
-/// completely (`0` empty kernel launches) whenever `active_tokens == 0` or
-/// `active_rank == 0`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ActiveSiteSegments {
-    pub site_name: String,
-    /// Distinct active bundle/slot ids present at this site in the current fire.
-    pub slot_ids: Vec<i32>,
-    /// Maximum active adapter rank across active slots at this site (`0` = inactive).
-    pub active_rank: u32,
-    /// Compacted token row indices belonging to active slots.
-    pub token_indices: Vec<u32>,
-    /// CSR indptr (`len == slot_ids.len() + 1`) partitioning `token_indices` per slot.
-    pub seg_indptr: Vec<u32>,
-}
-
-impl ActiveSiteSegments {
-    /// Returns `true` iff at least one active token targets a nonzero-rank slot
-    /// at this site; `false` triggers an unconditional 0-launch skip.
-    #[must_use]
-    pub fn should_launch(&self) -> bool {
-        !self.token_indices.is_empty() && self.active_rank > 0
-    }
-
-    /// Compacts per-token `token_slot_ids` (`< 0` = unadapted trunk lane) and
-    /// per-slot `slot_rank` lookup into CSR active segments for one site.
-    #[must_use]
-    pub fn compact(
-        site_name: impl Into<String>,
-        token_slot_ids: &[i32],
-        slot_rank: impl Fn(i32) -> u32,
-    ) -> Self {
-        let mut by_slot: std::collections::BTreeMap<i32, Vec<u32>> =
-            std::collections::BTreeMap::new();
-        let mut active_rank = 0u32;
-        for (tok, &slot) in token_slot_ids.iter().enumerate() {
-            if slot < 0 {
-                continue;
-            }
-            let r = slot_rank(slot);
-            if r == 0 {
-                continue;
-            }
-            active_rank = active_rank.max(r);
-            by_slot.entry(slot).or_default().push(tok as u32);
-        }
-        let mut slot_ids = Vec::with_capacity(by_slot.len());
-        let mut token_indices = Vec::new();
-        let mut seg_indptr = Vec::with_capacity(by_slot.len() + 1);
-        seg_indptr.push(0);
-        for (slot, toks) in by_slot {
-            slot_ids.push(slot);
-            token_indices.extend(toks);
-            seg_indptr.push(token_indices.len() as u32);
-        }
-        Self {
-            site_name: site_name.into(),
-            slot_ids,
-            active_rank,
-            token_indices,
-            seg_indptr,
-        }
-    }
-}
 
 /// A bank seat declared by a model's adapter banks (`Trace::banks` with
 /// `BankKind::Adapter`).
@@ -86,34 +19,6 @@ pub struct BankSeat {
     pub rows: u64,
     pub cols: u64,
     pub elem: u64,
-}
-
-/// Extract all adapter [`BankSeat`]s from `trace.banks` (`BankKind::Adapter`,
-/// dynamic capacity `u32::MAX`).
-#[must_use]
-pub fn bank_seats_of(trace: &poem_ir::Trace) -> Vec<BankSeat> {
-    trace
-        .banks
-        .iter()
-        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
-        .map(|bank| {
-            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
-            let (rows, cols) = match bank.shape.as_slice() {
-                [dim] => (1, *dim),
-                [r, c] => (*r, *c),
-                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
-                [] => (0, 0),
-            };
-            BankSeat {
-                name: bank.name.clone(),
-                adapters: u32::MAX,
-                slot: rows.saturating_mul(cols).saturating_mul(elem),
-                rows,
-                cols,
-                elem,
-            }
-        })
-        .collect()
 }
 
 /// An error resolving an adapter sink or encoding its wire planes.
@@ -263,6 +168,8 @@ pub struct Sink {
     pub stage: usize,
     pub planes: Vec<(Role, u32)>,
     pub sites: u32,
+    /// The rank its planes are stated at; 0 of a scale's.
+    pub rank: u32,
 }
 
 impl Sink {
@@ -332,6 +239,10 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>, AdapterError> {
             )));
         }
     };
+    let rank = match weights[..] {
+        [(_, a), (_, b)] => stated_rank(package, a, b).map_err(refuse)?,
+        _ => 0,
+    };
     let mut planes = Vec::with_capacity(weights.len());
     for (role, value) in weights {
         let source = package
@@ -369,7 +280,25 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>, AdapterError> {
         stage,
         planes,
         sites,
+        rank,
     }))
+}
+
+/// The rank `package` states its planes `a` (`[layers, rank, in]`) and `b`
+/// (`[layers, out, rank]`) at: what an engine reads them at, where they fit
+/// its banks.
+pub fn stated_rank(package: &LaunchPackage, a: u32, b: u32) -> Result<u32, String> {
+    let shape = |value: u32| {
+        let declared = package.values.iter().find(|declared| declared.id == value);
+        declared.map_or(&[][..], |declared| &declared.shape)
+    };
+    match (shape(a), shape(b)) {
+        (&[layers, rank, _], &[as_many, _, same]) if (layers, rank) == (as_many, same) => Ok(rank),
+        (a, b) => Err(format!(
+            "reads planes of {a:?} and {b:?}: they are `[layers, rank, in]` and \
+             `[layers, out, rank]`, of one count of layers and one rank"
+        )),
+    }
 }
 
 /// The banks a plane of `role` for `site` fills, one a layer in layer order:
@@ -414,8 +343,9 @@ pub fn banks_for(
         };
         match of_role.is_empty() {
             true => refuse(format!(
-                "is a plane of the `lora` sink and this load declares no bank by that \
-                 role; its banks are {:?}",
+                "is a plane of the `lora` sink and this load keeps no place of that role; \
+                 its places are {:?}. A configuration states them: \
+                 `[[adapters]]`, `linears = [\"attn.q\", \"attn.v\"]`, `rank = 16`",
                 seats.iter().map(|seat| &seat.name).collect::<Vec<_>>()
             )),
             false => refuse(format!(
@@ -432,8 +362,65 @@ pub fn banks_for(
     Ok(banks)
 }
 
+/// Refuses an adapter that leaves a bank of `banks` unfilled which is not
+/// LoRA's: a lane's adapter that says nothing of a place reads zeros there,
+/// which LoRA adds and another method, scaling by them, would silence the
+/// place with.
+pub fn complete<'a>(
+    banks: impl IntoIterator<Item = &'a str>,
+    filled: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let left = (banks.into_iter())
+        .filter(|bank| {
+            ![Role::A, Role::B]
+                .iter()
+                .any(|role| role_of(bank) == role.bank())
+        })
+        .find(|bank| !filled(bank));
+    match left {
+        None => Ok(()),
+        Some(bank) => Err(format!(
+            "[{REQUEST_REFUSED}] the adapter fills no `{bank}`, which this load's method keeps \
+             there: every adapter it serves holds one"
+        )),
+    }
+}
+
+/// Whether an uploaded `plane` stated of rank `stated`, of `bytes`, is one the
+/// place kept in `bank` takes: f32 `[layers, rank, width]`, its rank at most
+/// the place's. The request's own fault where it is not.
+pub fn fits(
+    plane: &str,
+    stated: u32,
+    bytes: u64,
+    bank: &str,
+    [layers, rank, width]: [u64; 3],
+) -> Result<(), String> {
+    let stated = u64::from(stated);
+    let takes = [layers, stated, width]
+        .iter()
+        .try_fold(4u64, |n, &d| n.checked_mul(d));
+    if stated == 0 || stated > rank {
+        return Err(format!(
+            "[{REQUEST_REFUSED}] the adapter's `{plane}` is of shape [{layers}, {stated}, \
+             {width}], and the place kept in `{bank}` takes [{layers}, {rank}, {width}] at most"
+        ));
+    }
+    if takes != Some(bytes) {
+        return Err(format!(
+            "[{REQUEST_REFUSED}] the adapter's `{plane}` is {bytes} bytes, and f32 of the shape \
+             [{layers}, {stated}, {width}] that the place kept in `{bank}` takes at its rank is {}",
+            takes.unwrap_or(u64::MAX)
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes of each bank `wire`, the plane of `role` stated of rank `stated`
+/// ([`Sink::rank`]), fills.
 pub fn planes_of(
     role: Role,
+    stated: u32,
     site: Option<Site>,
     wire: &[u8],
     seats: &[BankSeat],
@@ -510,24 +497,9 @@ pub fn planes_of(
         Role::B => (seat.cols, seat.rows),
         Role::Scale => unreachable!(),
     };
-    if !(wire.len() as u64).is_multiple_of(4)
-        || !elems.is_multiple_of((layers.saturating_mul(hidden)).max(1))
-    {
-        return Err(refuse(format!(
-            "was seeded {} bytes, which is not {layers} layers x rank x {hidden} f32 \
-             elements; a plane is a whole `[layers, rank, hidden]` cell",
-            wire.len()
-        )));
-    }
-    let rank = elems / layers / hidden;
-    if rank == 0 || rank > bank_rank {
-        return Err(refuse(format!(
-            "was seeded at rank {rank} and bank `{}` seats rank {bank_rank}; the bank's \
-             capacity is a shape the model text declared, so the fix is a bank that \
-             seats it and not a retry",
-            seat.name
-        )));
-    }
+    let shape = [layers, bank_rank, hidden];
+    fits(role.bank(), stated, wire.len() as u64, &seat.name, shape).map_err(refuse)?;
+    let rank = u64::from(stated);
     let hidden = usize::try_from(hidden).unwrap_or(usize::MAX);
     let rank = usize::try_from(rank).unwrap_or(usize::MAX);
     let bank_rank = usize::try_from(bank_rank).unwrap_or(usize::MAX);
@@ -604,7 +576,13 @@ mod tests {
         let cell = wire(&[
             1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
         ]);
-        let planes = planes_of(Role::A, None, &cell, &seats).expect("a full-rank A");
+        let planes = planes_of(Role::A, 2, None, &cell, &seats).expect("a full-rank A");
+        // Its bytes read as half the width of twice the rank.
+        let half = planes_of(Role::A, 1, None, &cell, &seats).unwrap_err();
+        assert!(
+            half.why
+                .starts_with("[invalid_request] the adapter's `lora_a` is ")
+        );
         assert_eq!(planes.len(), 2);
         assert_eq!(planes[0].0, "layer.0.lora_a");
         assert_eq!(planes[1].0, "layer.1.lora_a");
@@ -627,12 +605,14 @@ mod tests {
                 id: 0,
                 source: ValueOrigin::ChannelRead,
                 channel: 4,
+                shape: vec![2, 8, 3],
                 ..LaunchValue::default()
             },
             LaunchValue {
                 id: 1,
                 source: ValueOrigin::ChannelRead,
                 channel: 5,
+                shape: vec![2, 3, 8],
                 ..LaunchValue::default()
             },
             LaunchValue {
@@ -654,5 +634,8 @@ mod tests {
         let sink = sink_of(&package).unwrap().unwrap();
         assert_eq!(sink.site().unwrap(), Some(Site::O));
         assert_eq!(sink.planes, vec![(Role::A, 4), (Role::B, 5)]);
+        assert_eq!(sink.rank, 8);
+        package.values[1].shape = vec![2, 3, 4];
+        assert!(sink_of(&package).is_err());
     }
 }

@@ -8,6 +8,8 @@ pub enum StarveCause {
     /// The victim alone holds what the pool holds, and nothing of it runs.
     SoleHolder,
     CannotFreeRoom,
+    /// As [`StarveCause::CannotFreeRoom`], no other process here to wait for.
+    AloneNoRoom,
 }
 
 impl StarveCause {
@@ -29,6 +31,10 @@ impl StarveCause {
             StarveCause::CannotFreeRoom => {
                 "There wasn't enough memory to answer. Try a shorter message or wait \
                  for other chats to finish and try again."
+            }
+            StarveCause::AloneNoRoom => {
+                "There wasn't enough memory on this server to answer, with no other chat \
+                 running. Try a shorter message."
             }
             StarveCause::NoRsSlots => {
                 "every RS folded slot is held and no admitted process is still \
@@ -56,6 +62,9 @@ pub enum PlannerError {
         need: u32,
         held: u32,
         total: u32,
+        /// Its engine's device refuses the pool memory another program
+        /// holds: asked again once that is let go, the need may fit.
+        refused: bool,
     },
     Starved {
         need: u32,
@@ -71,16 +80,20 @@ pub enum PlannerError {
         need: RsUnits,
         held: RsUnits,
         total: RsUnits,
+        /// As [`PlannerError::Hog`]'s.
+        refused: bool,
     },
     /// A waiter whose need could never fit the device pool, even with
     /// nothing else resident: its kv pages and the pages that free the runs
     /// of whole chunks it asks (`runs`, as `(run, pieces)`), together past
-    /// the pool's `total` pages. Refused by name at once; every need short
-    /// of this waits, however long, while the planner makes room.
+    /// the pool's `total` pages by `lacks` bytes. Refused by name at once;
+    /// every need short of this waits, however long, while the planner makes
+    /// room.
     PastDevice {
         need: u32,
         total: u32,
         runs: Option<(u32, u32)>,
+        lacks: u64,
     },
     /// A waiter asking a run of `run` adjacent chunks longer than any
     /// arrangement of the pool lays for state: a run lies inside one
@@ -90,18 +103,6 @@ pub enum PlannerError {
     RunPastPool {
         run: u32,
         longest: u32,
-    },
-    /// An activation raise whose rung could never fit the pool, even with
-    /// every other process moved off it: the reserved chunks, the rung's
-    /// span and the `own` chunks its owner's state takes at that rung
-    /// (`need` chunks) past the pool's `total` chunks. Refused by name at
-    /// once; every raise short of this waits, funded, while the planner
-    /// makes room.
-    PastRung {
-        rung: u32,
-        need: u32,
-        own: u32,
-        total: u32,
     },
     /// Contention found every tier full with no move left to free the
     /// head's room: this process, the lowest in the policy's order, fails
@@ -114,7 +115,6 @@ pub enum PlannerError {
         held: u32,
         device: (u32, u32),
         host: (u32, u32),
-        disk: (u32, u32),
     },
     /// A fire held for room asks more than the pool has beside its own
     /// process's state: refused in a batch of its own with nobody else moving,
@@ -133,7 +133,6 @@ pub enum PlannerError {
         need: u32,
         device: (u32, u32),
         host: (u32, u32),
-        disk: (u32, u32),
     },
     Cancelled,
 }
@@ -150,14 +149,16 @@ impl PlannerError {
             PlannerError::AdmissionRefused { .. } => Some(ADMISSION_REFUSED),
             PlannerError::TiersFull { .. } => Some(TIERS_FULL),
             PlannerError::Starved { .. } => Some(STARVED),
+            PlannerError::Hog { refused: true, .. } | PlannerError::RsHog { refused: true, .. } => {
+                Some(TIERS_FULL)
+            }
             PlannerError::Impossible { .. }
             | PlannerError::PastPool { .. }
             | PlannerError::Hog { .. }
             | PlannerError::RsHog { .. }
             | PlannerError::RunPastPool { .. }
             | PlannerError::PastDevice { .. }
-            | PlannerError::HeldFireAlone { .. }
-            | PlannerError::PastRung { .. } => Some(NEVER_FITS),
+            | PlannerError::HeldFireAlone { .. } => Some(NEVER_FITS),
             _ => None,
         }
     }
@@ -208,6 +209,46 @@ pub fn lead_code(code: &str, text: String) -> String {
     }
 }
 
+/// The code a refusal is led by and what it says past it, wherever `text`
+/// words it over (`fire: [code] …`): the one place a code is found. The
+/// request's own before a shortage's or the device's.
+#[must_use]
+pub fn coded(text: &str) -> Option<(&'static str, &str)> {
+    let codes = [
+        NEVER_FITS,
+        CONTEXT_EXCEEDED,
+        ::engine::REQUEST_REFUSED,
+        ADMISSION_REFUSED,
+        TIERS_FULL,
+        STARVED,
+        ::engine::DEVICE_LOST,
+        ::engine::UNSERVED,
+    ];
+    codes.into_iter().find_map(|code| {
+        let (_, said) = text.split_once(&format!("[{code}] "))?;
+        Some((code, said))
+    })
+}
+
+/// `text` as a guest is told it: a coded refusal from its code on, which a
+/// guest may ask for at the start; any other whole.
+#[must_use]
+pub fn told(text: String) -> String {
+    match coded(&text) {
+        Some((code, said)) => format!("[{code}] {said}"),
+        None => text,
+    }
+}
+
+/// What an ask refused while its device refuses the pool memory is told.
+fn let_go(refused: bool) -> &'static str {
+    if refused {
+        "; the device refuses the pool memory another program holds: try again once that is let go"
+    } else {
+        ""
+    }
+}
+
 impl std::fmt::Display for PlannerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -220,13 +261,19 @@ impl std::fmt::Display for PlannerError {
                 "allocation of {need} kv pages can never fit: {}",
                 room.describe(*need)
             ),
-            PlannerError::Hog { need, held, total } => write!(
+            PlannerError::Hog {
+                need,
+                held,
+                total,
+                refused,
+            } => write!(
                 f,
                 "KV pool exhausted by this process alone: it holds {held} pages and asks \
-                 {need} more of a {total}-page pool — no eviction of others can cover it"
+                 {need} more of a {total}-page pool — no eviction of others can cover it{}",
+                let_go(*refused)
             ),
             PlannerError::Starved {
-                cause: cause @ StarveCause::CannotFreeRoom,
+                cause: cause @ (StarveCause::CannotFreeRoom | StarveCause::AloneNoRoom),
                 ..
             } => write!(f, "[{STARVED}] {}", cause.describe()),
             PlannerError::Starved {
@@ -250,10 +297,16 @@ impl std::fmt::Display for PlannerError {
                     cause.describe(),
                 ),
             },
-            PlannerError::RsHog { need, held, total } => write!(
+            PlannerError::RsHog {
+                need,
+                held,
+                total,
+                refused,
+            } => write!(
                 f,
                 "recurrent pools exhausted by this process alone: it holds {held} and asks \
-                 {need} more of {total}, and no move of others can cover it"
+                 {need} more of {total}, and no move of others can cover it{}",
+                let_go(*refused)
             ),
             PlannerError::RunPastPool { run, longest } => write!(
                 f,
@@ -262,7 +315,12 @@ impl std::fmt::Display for PlannerError {
                  segment, so no move ever opens it; raise [engine.memory] budget_device or ask \
                  for less"
             ),
-            PlannerError::PastDevice { need, total, runs } => {
+            PlannerError::PastDevice {
+                need,
+                total,
+                runs,
+                lacks,
+            } => {
                 write!(f, "device memory can never hold this need: {need} pages")?;
                 if let Some((run, pieces)) = runs {
                     write!(f, " (its kv, and {pieces} runs of {run} adjacent chunks)")?;
@@ -270,34 +328,25 @@ impl std::fmt::Display for PlannerError {
                 write!(
                     f,
                     " past the whole {total}-page device pool, even with every other process \
-                     moved off it — raise [engine.memory] budget_device or ask for less"
-                )
+                     moved off it — raise [engine.memory] budget_device"
+                )?;
+                if *lacks > 0 {
+                    write!(f, " by {} MiB at least", lacks.div_ceil(1 << 20))?;
+                }
+                write!(f, " or ask for less")
             }
-            PlannerError::PastRung {
-                rung,
-                need,
-                own,
-                total,
-            } => write!(
-                f,
-                "the activation rung of {rung} tokens can never fit: with the reserved \
-                 chunks and the {own} chunks the process's own state takes beside it, it \
-                 takes {need} chunks of a {total}-chunk pool, even with every other \
-                 process moved off it"
-            ),
             PlannerError::TiersFull {
                 need,
                 held,
                 device,
                 host,
-                disk,
             } => write!(
                 f,
-                "[tiers_full] every tier is full (device {} of {} pages free, host {} of {}, disk {} of {}) \
+                "[tiers_full] every tier is full (device {} of {} pages free, host {} of {}, disk 0 of 0) \
                  and no move frees the {need} pages the process waiting asks: this one, the lowest \
                  in the policy's order, holds {held} no tier below takes, and fails so the others \
                  proceed — try again once they are done",
-                device.0, device.1, host.0, host.1, disk.0, disk.1
+                device.0, device.1, host.0, host.1
             ),
             PlannerError::HeldFireAlone {
                 wanted,
@@ -309,17 +358,12 @@ impl std::fmt::Display for PlannerError {
                  {wanted} chunks of the device pool, where {available} are free and all others \
                  hold {others} at most — raise [engine.memory] budget_device or ask for less"
             ),
-            PlannerError::AdmissionRefused {
-                need,
-                device,
-                host,
-                disk,
-            } => write!(
+            PlannerError::AdmissionRefused { need, device, host } => write!(
                 f,
                 "[admission_refused] refused at admission: the first ask of {need} kv pages fits nowhere \
-                 (device {} of {} pages free, host {} of {}, disk {} of {}): the device \
+                 (device {} of {} pages free, host {} of {}, disk 0 of 0): the device \
                  cannot hold it and the tiers below cannot take the evictions it would force",
-                device.0, device.1, host.0, host.1, disk.0, disk.1
+                device.0, device.1, host.0, host.1
             ),
             PlannerError::Cancelled => f.write_str("planner request cancelled"),
         }

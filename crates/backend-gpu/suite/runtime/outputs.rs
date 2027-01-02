@@ -107,7 +107,7 @@ pub(super) fn write(path: &Path, planes: &BTreeMap<String, (Vec<u64>, Vec<f32>)>
     emit::write(
         path,
         &records,
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -270,28 +270,6 @@ pub(super) fn loaded_with(
 
 const LANES: u32 = 4;
 
-/// What `engine`'s load left to measure behind serving (the dense settle's
-/// ranges, a stale rate), run to its end as the runtime's idle lane runs
-/// it: one slice a call, no other lane submitting, on a served step no point
-/// outlasts (else a range whose point runs longer ends the settle, undecided).
-/// The slices it ran.
-pub(super) fn measure_behind(engine: &mut impl ::engine::Engine) -> usize {
-    let mut slices = 0;
-    let behind = ::engine::BehindServing {
-        others: &|| 0,
-        arrived: &|| false,
-        seats: None,
-        step: Some(std::time::Duration::from_secs(60)),
-    };
-    while engine
-        .measure_behind(&behind)
-        .expect("measuring behind serving")
-    {
-        slices += 1;
-    }
-    slices
-}
-
 /// [`loaded`] for `lanes` lanes on `boot`.
 pub(super) fn loaded_boot(
     tag: &str,
@@ -323,6 +301,24 @@ pub(super) fn loaded_over(
     host: Option<u64>,
     boot: backend::DeviceBoot,
     frames: u8,
+) -> Option<Loaded> {
+    loaded_within(tag, model, planes, lanes, host, boot, frames, None)
+}
+
+/// [`loaded_over`] taking at most `budget` bytes of the test's share.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a load's: its model, its weights and what it may take"
+)]
+pub(super) fn loaded_within(
+    tag: &str,
+    model: &impl ForwardHybrid,
+    planes: BTreeMap<String, (Vec<u64>, Vec<f32>)>,
+    lanes: u32,
+    host: Option<u64>,
+    boot: backend::DeviceBoot,
+    frames: u8,
+    budget: Option<u64>,
 ) -> Option<Loaded> {
     let tokens = (lanes * ROWS).next_power_of_two().max(16);
     if crate::gpu::bound(&boot).is_none() {
@@ -356,7 +352,9 @@ pub(super) fn loaded_over(
                 ..Budgets::default()
             },
             residency: Residency {
-                device: crate::gpu::share(),
+                device: engine::Allowance {
+                    budget: (crate::gpu::share().budget.into_iter()).chain(budget).min(),
+                },
                 host_kv_budget: host,
                 ..Residency::default()
             },
@@ -417,6 +415,15 @@ impl Bound {
     /// (`ids` and `stack` the host reads, `t` it writes) from id `first`,
     /// and publishes `t`.
     pub(super) fn bind(&mut self, first: u64) -> (InstanceId, Vec<ChannelId>, InstanceBinding) {
+        self.bind_at(first, None)
+    }
+
+    /// [`Self::bind`], its state at `scratch` where one is given.
+    pub(super) fn bind_at(
+        &mut self,
+        first: u64,
+        scratch: Option<::engine::ScratchPlace>,
+    ) -> (InstanceId, Vec<ChannelId>, InstanceBinding) {
         let engine = &mut self.loaded.engine;
         let channels: Vec<ChannelId> = [
             (vec![1, 1], EtaDtype::I32, HostRole::Reader),
@@ -439,7 +446,10 @@ impl Bound {
             extents: EXTENTS,
             ..InstanceBinding::default()
         };
-        let binding = self.slots.binding(engine, binding, &channels);
+        let mut binding = self.slots.binding(engine, binding, &channels);
+        if let Some(scratch) = scratch {
+            binding.scratch = scratch;
+        }
         let instance = engine::Programs::bind(engine, &binding)
             .expect("the instance binds")
             .id;
@@ -459,6 +469,17 @@ impl Bound {
         channels: &[ChannelId],
         token: u32,
     ) -> (i32, Vec<f32>) {
+        self.try_pass(instance, channels, token)
+            .expect("the pass lands")
+    }
+
+    /// [`Self::pass`], or why it was refused or lost.
+    pub(super) fn try_pass(
+        &mut self,
+        instance: InstanceId,
+        channels: &[ChannelId],
+        token: u32,
+    ) -> Result<(i32, Vec<f32>), String> {
         let engine = &mut self.loaded.engine;
         let lane = Lane {
             slot: 0,
@@ -473,28 +494,33 @@ impl Bound {
             ..Lane::default()
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(Step {
-                lanes: vec![lane],
-                attachments: vec![Attachment {
-                    lane: 0,
-                    lanes: 1,
-                    instance,
-                    adapter_only: false,
-                    scratch: ::engine::ScratchPlace::None,
-                }],
-                media: Vec::new(),
-                voxels: Vec::new(),
-                shape: None,
-            }))
-            .expect("the frame fires");
-        engine.settle_frame(&mut ticket).expect("the frame settles");
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                Step {
+                    lanes: vec![lane],
+                    attachments: vec![Attachment {
+                        lane: 0,
+                        lanes: 1,
+                        instance,
+                        adapter_only: false,
+                        scratch: ::engine::ScratchPlace::None,
+                    }],
+                    media: Vec::new(),
+                    voxels: Vec::new(),
+                    shape: None,
+                },
+            ))
+            .map_err(|why| format!("fired: {why}"))?;
+        engine
+            .settle_frame(&mut ticket)
+            .map_err(|why| format!("settled: {why}"))?;
         let mut take = |dense: u32| {
             engine::Channels::take(engine, instance, dense)
-                .expect("the channel reads")
-                .expect("the channel holds a cell")
+                .map_err(|why| format!("read: {why}"))?
+                .ok_or_else(|| format!("channel {dense} holds no cell"))
         };
-        let ids_cell = take(0);
-        let stack_cell = take(1);
+        let ids_cell = take(0)?;
+        let stack_cell = take(1)?;
         let ids = i32::from_le_bytes(ids_cell.try_into().expect("one i32"));
         let stack = stack_cell
             .as_chunks::<4>()
@@ -504,7 +530,7 @@ impl Bound {
             .collect();
         engine::Channels::publish(engine, instance, 2, &T.to_le_bytes())
             .expect("the timestep publishes");
-        (ids, stack)
+        Ok((ids, stack))
     }
 
     /// The argmax of embedding row `token`.

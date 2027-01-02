@@ -1,70 +1,27 @@
-//! Zero-Cliff Weight Materialization Gate & O(1) Provenance `CoverHint`
-//! Structural Verification (Poem v3.5 §5.2).
+//! Zero-Cliff Weight Materialization Gate (Poem v3.5 §5.2).
 //!
 //! Hard Zero-Cliff Invariant: any subgraph depending solely on `Def::Weight`
 //! (such as weight unpacking, bit-unpacking, codebook LUT lookup, or weight
 //! rotation) MUST either:
 //! 1. Be claimed inside a `.piepack` `Cover` (fused quantized kernel), OR
-//! 2. Be constant-evaluated once at load time (automatic for embeddings &
-//!    1D norms; permitted for projections ONLY when `allow_weight_expand` is
-//!    set and fits within `hbm_headroom_bytes`).
+//! 2. Be an embedding's table or a 1D norm's weight, which is small or read
+//!    by rows.
 //!
 //! Falling through to materialize unpacked weights into the per-`Fire` `Arena`
 //! is unconditionally rejected at compile time with
 //! [`Error::UncoveredWeightMaterialization`].
 
-use std::collections::{BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::BTreeSet;
 
-use poem_ir::{Def, Elemwise, Gather, Operands, Operation, Trace, Ty, ValueId};
+use poem_ir::{Def, Elemwise, Gather, Operands, Operation, Trace, Ty};
 
 use crate::error::Error;
-
-/// Policy governing load-time weight constant evaluation vs. hard rejection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ZeroCliffPolicy {
-    /// Permit load-time constant expansion of uncovered quantized projections
-    /// when their expanded size fits within `hbm_headroom_bytes`.
-    pub allow_weight_expand: bool,
-    /// Available HBM headroom in bytes for load-time expanded projections.
-    pub hbm_headroom_bytes: u64,
-}
-
-/// Classification of a weight-only subgraph permitted for load-time constant
-/// evaluation (0 per-`Fire` Arena cost).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadTimeRole {
-    /// Embedding table or 1D norm weight (automatically constant-evaluated at load).
-    EmbedOrNorm,
-    /// Projection expanded at load time under `--allow-weight-expand`.
-    ExpandedProjection,
-}
-
-/// A weight-only subgraph scheduled for one-time load-time constant evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadTimeEval {
-    pub root_node: u32,
-    pub output: ValueId,
-    pub weights: Vec<String>,
-    pub estimated_bytes: u64,
-    pub role: LoadTimeRole,
-}
-
-/// Result of enforcing the Zero-Cliff gate on a `Trace`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ZeroCliffReport {
-    pub load_time_evals: Vec<LoadTimeEval>,
-    pub covered_weight_nodes: usize,
-}
 
 /// Maximum byte size automatically treated as a small 1D norm/scale vector.
 const AUTO_NORM_BYTE_LIMIT: u64 = 64 * 1024;
 
 /// Enforces the Zero-Cliff Weight Materialization invariant on `trace`.
-pub fn enforce_zero_cliff(
-    trace: &Trace,
-    policy: ZeroCliffPolicy,
-) -> Result<ZeroCliffReport, Error> {
+pub fn enforce_zero_cliff(trace: &Trace) -> Result<(), Error> {
     let n_vals = trace.values.len();
     let mut weight_deps: Vec<Option<BTreeSet<String>>> = vec![None; n_vals];
 
@@ -144,15 +101,9 @@ pub fn enforce_zero_cliff(
     }
 
     let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
-    let mut report = ZeroCliffReport::default();
-    let mut used_budget: u64 = 0;
 
     for (ni, &is_wo) in weight_only_node.iter().enumerate() {
-        if !is_wo {
-            continue;
-        }
-        if cover_of[ni].is_some() {
-            report.covered_weight_nodes += 1;
+        if !is_wo || cover_of[ni].is_some() {
             continue;
         }
 
@@ -179,36 +130,12 @@ pub fn enforce_zero_cliff(
         let estimated_bytes = estimate_tensor_bytes(&trace.values[out.0 as usize].ty);
 
         let all_embed_or_norm = !consumers[out.0 as usize].is_empty()
-            && consumers[out.0 as usize].iter().all(|&c| {
-                matches!(
-                    trace.nodes[c].op,
-                    Operation::Gather(Gather::Embed { .. } | Gather::CodebookLut { .. })
-                )
-            })
+            && consumers[out.0 as usize]
+                .iter()
+                .all(|&c| matches!(trace.nodes[c].op, Operation::Gather(Gather::Embed { .. })))
             || estimated_bytes <= AUTO_NORM_BYTE_LIMIT;
 
         if all_embed_or_norm {
-            report.load_time_evals.push(LoadTimeEval {
-                root_node: ni as u32,
-                output: out,
-                weights,
-                estimated_bytes,
-                role: LoadTimeRole::EmbedOrNorm,
-            });
-            continue;
-        }
-
-        if policy.allow_weight_expand
-            && used_budget.saturating_add(estimated_bytes) <= policy.hbm_headroom_bytes
-        {
-            used_budget = used_budget.saturating_add(estimated_bytes);
-            report.load_time_evals.push(LoadTimeEval {
-                root_node: ni as u32,
-                output: out,
-                weights,
-                estimated_bytes,
-                role: LoadTimeRole::ExpandedProjection,
-            });
             continue;
         }
 
@@ -219,7 +146,7 @@ pub fn enforce_zero_cliff(
         });
     }
 
-    Ok(report)
+    Ok(())
 }
 
 fn estimate_tensor_bytes(ty: &Ty) -> u64 {
@@ -247,45 +174,22 @@ fn estimate_tensor_bytes(ty: &Ty) -> u64 {
     }
 }
 
-/// Enforces compile-time safety gates on `Cover` realizations (N6.1b):
-/// 1. Every `Operation::Extern` node MUST be covered by a `Cover`.
-/// 2. Any `Cover` spanning `Operation::Extern`, `Operation::Collective`, or
-///    weight-dequant primitives (`BitUnpack`/`MinifloatCast`/`CodebookLut`)
-///    MUST be class-and-bucket-total with `may_decline = false`.
+/// Enforces the compile-time safety gate on `Cover` realizations (N6.1b): any
+/// `Cover` spanning `Operation::Collective` MUST be class-and-bucket-total
+/// with `may_decline = false`.
 pub fn enforce_cover_safety_gates(
     trace: &Trace,
     classes: &poem_ir::ClassTable,
 ) -> Result<(), Error> {
-    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
-
-    // Gate 1: every `Operation::Extern` must be covered.
-    for (ni, node) in trace.nodes.iter().enumerate() {
-        if let Operation::Extern(ext) = &node.op
-            && cover_of[ni].is_none()
-        {
-            return Err(Error::UncoveredExtern {
-                node: ni as u32,
-                symbol: ext.symbol().to_owned(),
-            });
-        }
-    }
-
-    // Gate 2: covers spanning Extern, Collective, or weight-dequant ops MUST be
-    // non-declining and total (`is_class_total == true`).
+    // Covers spanning Collective ops MUST be non-declining and
+    // total (`is_class_total == true`).
     for (ci, cover) in trace.covers.iter().enumerate() {
         let mut critical: Option<(u32, &'static str)> = None;
         for ni in cover.span.start..cover.span.end {
             let Some(node) = trace.nodes.get(ni as usize) else {
                 continue;
             };
-            let is_critical = matches!(
-                node.op,
-                Operation::Extern(_)
-                    | Operation::Collective(_)
-                    | Operation::Elemwise(Elemwise::BitUnpack { .. })
-                    | Operation::Gather(Gather::CodebookLut { .. })
-            );
-            if is_critical {
+            if matches!(node.op, Operation::Collective(_)) {
                 critical = Some((ni, node.op.name()));
                 break;
             }
@@ -304,72 +208,17 @@ pub fn enforce_cover_safety_gates(
     Ok(())
 }
 
-/// Diagnostic emitted when a Stage-0 provenance [`poem_ir::CoverHint`] was not
-/// claimed by any `.piepack` Cover.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissedCoverHint {
-    pub role: String,
-    pub nodes: Range<u32>,
-    pub reason: String,
-}
-
-/// Summary of O(1) structural verification for every [`poem_ir::CoverHint`] on a `Trace`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CoverHintReport {
-    pub matched: usize,
-    pub missed: Vec<MissedCoverHint>,
-}
-
-/// Verifies every Stage-0 provenance [`poem_ir::CoverHint`] against `trace.covers`
-/// in O(1) per hint (exact span match or enclosing cover lookup).
-#[must_use]
-pub fn verify_cover_hints(trace: &Trace) -> CoverHintReport {
-    let mut exact: HashMap<(u32, u32), &poem_ir::Cover> =
-        HashMap::with_capacity(trace.covers.len());
-    for cover in &trace.covers {
-        exact.insert((cover.span.start, cover.span.end), cover);
-    }
-    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
-
-    let mut report = CoverHintReport::default();
-    for hint in &trace.cover_hints {
-        if exact.contains_key(&(hint.nodes.start, hint.nodes.end)) {
-            report.matched += 1;
-            continue;
-        }
-        // Also accept an enclosing cover spanning the entire hint range.
-        let enclosed = (hint.nodes.start as usize) < cover_of.len()
-            && cover_of[hint.nodes.start as usize].is_some_and(|cid| {
-                let c = &trace.covers[cid.0 as usize];
-                c.span.start <= hint.nodes.start && c.span.end >= hint.nodes.end
-            });
-        if enclosed {
-            report.matched += 1;
-        } else {
-            report.missed.push(MissedCoverHint {
-                role: hint.role.clone(),
-                nodes: hint.nodes.clone(),
-                reason: format!(
-                    "expected `.piepack` Cover for role `{}` over nodes {}..{}, but span was unclaimed",
-                    hint.role, hint.nodes.start, hint.nodes.end
-                ),
-            });
-        }
-    }
-    report
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use poem_ir::{
-        Cover, CoverHint, Def, Dim, Dtype, Elemwise, Gather, Guard, Node, Operation, Param,
-        ParamLayout, Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
+        Cover, Def, Dim, Dtype, Elemwise, Gather, Guard, Node, Operation, Param, ParamLayout,
+        Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
     };
 
     fn weight_unpack_trace(with_cover: bool, feed_embed: bool) -> Trace {
         let mut values = Vec::new();
-        // v0: packed weight [1024, 128] U8 (unpacks 4-bit -> [1024, 256] F32 = 1 MiB)
+        // v0: packed weight [1024, 128] U8 (widened -> [1024, 256] F32 = 1 MiB)
         values.push(ValueDecl {
             def: Def::Weight(0),
             ty: Ty::Tensor {
@@ -403,10 +252,8 @@ mod tests {
         });
 
         let mut nodes = vec![Node {
-            op: Operation::Elemwise(Elemwise::BitUnpack {
+            op: Operation::Elemwise(Elemwise::Cast {
                 x: ValueId(0),
-                bits: 4,
-                signed: false,
                 y: ValueId(1),
             }),
             guard: Guard::Always,
@@ -483,23 +330,17 @@ mod tests {
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
             covers,
-            cover_hints: vec![CoverHint {
-                role: "awq.linear".into(),
-                nodes: 0..2,
-            }],
             banks: Vec::new(),
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: Vec::new(),
         }
     }
 
     #[test]
-    fn zero_cliff_rejects_uncovered_weight_unpack_and_allows_covered_or_load_time_eval() {
-        // 1. Uncovered weight-unpacking projection -> deterministic Rejection!
-        let uncovered = weight_unpack_trace(false, false);
-        let err = enforce_zero_cliff(&uncovered, ZeroCliffPolicy::default()).unwrap_err();
+    fn a_weight_unpacked_outside_a_cover_is_refused_but_an_embedding_s() {
+        let err = enforce_zero_cliff(&weight_unpack_trace(false, false)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -511,143 +352,33 @@ mod tests {
             ),
             "expected UncoveredWeightMaterialization, got {err:?}"
         );
-        // Pinpoint CoverHint miss diagnostic!
-        let hints = verify_cover_hints(&uncovered);
-        assert_eq!(hints.matched, 0);
-        assert_eq!(hints.missed.len(), 1);
-        assert_eq!(hints.missed[0].role, "awq.linear");
 
-        // 2. Covered weight-unpacking projection -> ALLOWED + CoverHint matched!
-        let covered = weight_unpack_trace(true, false);
-        let rep = enforce_zero_cliff(&covered, ZeroCliffPolicy::default()).unwrap();
-        assert_eq!(rep.covered_weight_nodes, 1);
-        assert!(rep.load_time_evals.is_empty());
-        let hints_ok = verify_cover_hints(&covered);
-        assert_eq!(hints_ok.matched, 1);
-        assert!(hints_ok.missed.is_empty());
-
-        // 3. Embedding consumer -> automatically scheduled as load-time const-eval (0 runtime passes)!
-        let embed_trace = weight_unpack_trace(false, true);
-        let rep_embed = enforce_zero_cliff(&embed_trace, ZeroCliffPolicy::default()).unwrap();
-        assert_eq!(rep_embed.load_time_evals.len(), 1);
-        assert_eq!(rep_embed.load_time_evals[0].role, LoadTimeRole::EmbedOrNorm);
-
-        // 4. Explicit `--allow-weight-expand` with sufficient HBM headroom -> ALLOWED!
-        let rep_expand = enforce_zero_cliff(
-            &uncovered,
-            ZeroCliffPolicy {
-                allow_weight_expand: true,
-                hbm_headroom_bytes: 16 * 1024 * 1024,
-            },
-        )
-        .unwrap();
-        assert_eq!(rep_expand.load_time_evals.len(), 1);
-        assert_eq!(
-            rep_expand.load_time_evals[0].role,
-            LoadTimeRole::ExpandedProjection
-        );
+        enforce_zero_cliff(&weight_unpack_trace(true, false)).expect("a cover claims it");
+        enforce_zero_cliff(&weight_unpack_trace(false, true)).expect("an embedding reads it");
     }
 
     #[test]
-    fn pure_cse_deduplicates_redundant_bit_unpack_nodes() {
-        let mut trace = weight_unpack_trace(false, true);
-        // Duplicate node 0 (same BitUnpack on v0 -> v4) and add an output reading v4.
-        trace.values.push(ValueDecl {
-            def: Def::Op(2),
-            ty: Ty::Tensor {
-                shape: vec![Dim::Const(1024), Dim::Const(256)],
-                dtype: Dtype::F32,
-            },
-        });
-        trace.nodes.push(Node {
-            op: Operation::Elemwise(Elemwise::BitUnpack {
-                x: ValueId(0),
-                bits: 4,
-                signed: false,
-                y: ValueId(4),
-            }),
-            guard: Guard::Always,
-        });
-        trace.outputs.push(poem_ir::Output {
-            name: "dup".into(),
-            value: ValueId(4),
-            grid: None,
-            planes: Vec::new(),
-        });
-        let removed = crate::cse::pure_cse(&mut trace);
-        assert_eq!(removed, 1);
-        assert_eq!(trace.nodes.len(), 2);
-        assert_eq!(trace.outputs[0].value, ValueId(1));
-    }
-
-    #[test]
-    fn safety_gates_reject_uncovered_extern_and_declinable_critical_covers() {
+    fn safety_gates_reject_declinable_critical_covers() {
         let mut trace = weight_unpack_trace(true, false);
+        trace.nodes[0].op = Operation::Collective(poem_ir::Collective::AllReduce {
+            buf: ValueId(0),
+            buf_out: ValueId(1),
+            comm: Default::default(),
+        });
         let classes = poem_ir::resolve_classes(&trace).unwrap();
 
-        // Covered BitUnpack with `may_decline = false` passes.
+        // A covered reduce with `may_decline = false` passes.
         enforce_cover_safety_gates(&trace, &classes).unwrap();
 
-        // Flipping `may_decline = true` on a BitUnpack cover must fail!
+        // Flipping `may_decline = true` on its cover must fail!
         trace.covers[0].candidates[0].may_decline = true;
         assert!(matches!(
             enforce_cover_safety_gates(&trace, &classes),
             Err(Error::DeclinableCriticalCover {
                 cover: 0,
                 node: 0,
-                op: "elemwise.bit_unpack"
+                op: "collective.all_reduce"
             })
         ));
-
-        // Now test Operation::Extern uncovered vs covered with may_decline = true/false.
-        let mut ext_trace = trace.clone();
-        ext_trace.covers.clear();
-        ext_trace.nodes[0].op = Operation::Extern(poem_ir::Extern::Call(poem_ir::ExternOp {
-            symbol: "acme.custom_op".into(),
-            ins: vec![ValueId(2)],
-            outs: vec![ValueId(1)],
-            attrs: vec![],
-            aliases: vec![],
-        }));
-        let ext_classes = poem_ir::resolve_classes(&ext_trace).unwrap();
-        assert!(matches!(
-            enforce_cover_safety_gates(&ext_trace, &ext_classes),
-            Err(Error::UncoveredExtern {
-                node: 0,
-                ref symbol
-            }) if symbol == "acme.custom_op"
-        ));
-
-        // Adding a cover with `may_decline = true` must still be rejected.
-        ext_trace.covers.push(Cover {
-            span: 0..1,
-            children: vec![],
-            ins: vec![ValueId(2)],
-            outs: vec![ValueId(1)],
-            candidates: vec![Realization {
-                binding: poem_ir::Binding::Pack(poem_ir::BindingId(0)),
-                guard: poem_ir::RealizeGuard::Unconditional,
-                mode: poem_ir::ExecCapability::CaptureSafe,
-                may_decline: true,
-                scratch: Default::default(),
-                aliases: vec![],
-                layout_reqs: vec![],
-                synth: None,
-                call: None,
-                cost_us: 1.0,
-            }],
-        });
-        assert!(matches!(
-            enforce_cover_safety_gates(&ext_trace, &ext_classes),
-            Err(Error::DeclinableCriticalCover {
-                cover: 0,
-                node: 0,
-                op: "extern.call"
-            })
-        ));
-
-        // Setting `may_decline = false` passes!
-        ext_trace.covers[0].candidates[0].may_decline = false;
-        enforce_cover_safety_gates(&ext_trace, &ext_classes).unwrap();
     }
 }

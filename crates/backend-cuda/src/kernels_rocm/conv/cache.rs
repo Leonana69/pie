@@ -10,15 +10,6 @@ const FILE: &str = "conv/cache.hip";
 
 const BLOCK: u32 = 256;
 
-#[must_use]
-pub fn cache_rows(grid: &[i32], frames: u32) -> u64 {
-    grid.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|clip| u64::from(frames) * clip[1].max(0) as u64 * clip[2].max(0) as u64)
-        .sum()
-}
-
 /// The lanes, frames, channels, a row's elements, the cache's elements and
 /// blocks, and where the rows live.
 type Checked = (i32, i32, i32, i64, i64, u32, StateRows);
@@ -39,9 +30,14 @@ fn check(
     frames: u32,
 ) -> Result<Checked, Error> {
     let slab = pool.slab;
-    dtype_dispatch!(op, cache.dtype, { Bf16 => () });
-    if slab.dtype != Dtype::Bf16 {
-        return Err(refuse(op, "the slab is not bf16"));
+    if slab.dtype != cache.dtype {
+        return Err(refuse(
+            op,
+            format!(
+                "the slab is {:?} and its frames {:?}",
+                slab.dtype, cache.dtype
+            ),
+        ));
     }
     let lanes = lanes_of(op, "input", grid)?;
     if clip_lanes.dtype != Dtype::I32 || clip_lanes.elements() < lanes as u64 {
@@ -92,11 +88,12 @@ pub fn cache_gather(
     cache: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cache_gather";
+    let elem = dtype_dispatch!(OP, cache.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let (lanes, frames, c, stride, total, blocks, rows) =
         check(OP, pool, clip_lanes, grid, *cache, frames)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::conv::cache_gather<::pie::bf16>"))
+        Fire::at(kernel(FILE, &format!("::pie::conv::cache_gather<{elem}>")))
             .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[
             rows.arg(),
@@ -127,14 +124,18 @@ pub fn cache_store(
     x_base: u32,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cache_store";
+    let elem = dtype_dispatch!(OP, cache.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     let (lanes, frames, c, stride, total, blocks, rows) =
         check(OP, pool, clip_lanes, grid, cache, frames)?;
-    if x.dtype != Dtype::Bf16 || x.width != cache.width {
-        return Err(refuse(OP, "the input is not `[rows, C_in]` bf16"));
+    if x.dtype != cache.dtype || x.width != cache.width {
+        return Err(refuse(
+            OP,
+            "the input is not `[rows, C_in]` of the cache's element",
+        ));
     }
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::conv::cache_store<::pie::bf16>"))
+        Fire::at(kernel(FILE, &format!("::pie::conv::cache_store<{elem}>")))
             .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[
             x.arg(),

@@ -41,7 +41,6 @@ fn a_readout_program_reads_the_logits_the_host_s_forward_makes() {
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
-        groups: Vec::new(),
         factors: Default::default(),
     };
     let paging = crate::store::kv::Paging::of(16, 512, 4, 128).expect("the paging lays out");
@@ -55,7 +54,6 @@ fn a_readout_program_reads_the_logits_the_host_s_forward_makes() {
                 max_lanes: 4,
                 max_tokens: 64,
                 buckets: Vec::new(),
-                max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
                 lane_readouts: poem_compiler::arena::lane_readouts(&trace),
             },

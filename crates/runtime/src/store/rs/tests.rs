@@ -111,6 +111,35 @@ fn a_checkpoint_is_cache_and_goes_when_idle() {
     assert_eq!(s.available().slots, before + 1);
 }
 
+/// The first group of a clip's frames a set runs stays with it, and with what
+/// is made of it: a fork, a checkpoint another set resumes, a saved set taken
+/// in again. The other group is refused there, and taken by a fresh set.
+#[test]
+fn a_set_keeps_the_group_of_frames_it_first_ran() {
+    let mut s = store();
+    let ws = s.create_working_set(geom());
+    // (a pass that never ran holds nothing yet)
+    assert_eq!(s.keep_frames(ws, 1), Ok(true));
+    assert_eq!(s.keep_frames(ws, 0), Ok(true));
+    write_state(&mut s, ws);
+    assert_eq!(s.keep_frames(ws, 0), Ok(true));
+    assert_eq!(s.keep_frames(ws, 1), Ok(false));
+
+    let fork = s.fork(ws).unwrap();
+    assert_eq!(s.keep_frames(fork, 1), Ok(false));
+    let key = [7; 32];
+    assert!(s.checkpoint(ws, key, None).unwrap());
+    let resumed = s.create_working_set(geom());
+    assert!(s.adopt_checkpoint(resumed, &key).unwrap());
+    assert_eq!(s.keep_frames(resumed, 1), Ok(false));
+    let saved = s.export(ws).unwrap();
+    let taken = s.import(geom(), saved);
+    assert_eq!(s.keep_frames(taken, 1), Ok(false));
+
+    s.forget_state(ws).unwrap();
+    assert_eq!(s.keep_frames(ws, 1), Ok(true));
+}
+
 fn store_with_state(s: &mut RsStore) -> RsWorkingSetId {
     let ws = s.create_working_set(geom());
     write_state(s, ws);
@@ -187,4 +216,27 @@ fn a_device_counted_fold_gates_every_copy_until_it_settles() {
     let resumed = s.create_working_set(geom());
     assert!(s.adopt_checkpoint(resumed, &[1; 32]).unwrap());
     assert_eq!(s.frozen(resumed), Ok(7));
+}
+
+/// A fire held out of the engine while its process is away keeps the slots it
+/// touches, and holds back none another fire touched last.
+#[test]
+fn a_parked_fire_holds_back_only_what_it_touches() {
+    let mut s = store();
+    let (parked, other) = (s.create_working_set(geom()), s.create_working_set(geom()));
+    let fire = |s: &mut RsStore, ws| {
+        let prepared = s.prepare_group(ws, true, false, None, None, None);
+        s.publish_prepared(prepared.unwrap()).unwrap()
+    };
+    let held = fire(&mut s, parked);
+    let ran = fire(&mut s, other);
+    s.park_fire(held.seqs(), &[]);
+    s.release_working_set(other);
+    s.release_working_set(parked);
+    assert_eq!(s.available().slots, 10);
+    s.settle(ran);
+    assert_eq!(s.available().slots, 11);
+    s.unpark_fire(held.seqs(), &[]);
+    s.settle(held);
+    assert_eq!(s.available().slots, 12);
 }

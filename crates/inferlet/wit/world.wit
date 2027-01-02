@@ -1,9 +1,8 @@
-package pie:inferlet@0.3.0;
+package pie:inferlet@0.7.0;
 
 world imports {
     import types;
     import model;
-    import loras;
     import tokenizer;
     import pipeline;
     import working-set;
@@ -38,4 +37,5 @@ world inferlet {
 world driver {
     include imports;
     export handler;
+    export passes;
 }

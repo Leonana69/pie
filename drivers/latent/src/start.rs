@@ -1,21 +1,26 @@
 //! A drawing that starts from what a request sends, an edit's picture, a clip
 //! or a sound: its latent, noised as far as the request's `strength` says, where a
 //! drawing of the prompt alone starts from noise, and the steps past there;
-//! under an edit's `mask`, what it does not cover is laid back after every step.
+//! under an edit's `mask`, what it does not cover is laid back after every step,
+//! and its own pixels over the picture drawn, as a VAE gives none back exactly.
+//! A mask that is transparent by degrees is read softly: each latent is let go at a
+//! step of its own, the clearer the earlier, so that new and old meet in one
+//! picture, not in a seam.
 //!
 //! A model states it (`sampling.from_picture`, `sampling.from_clip`,
 //! `sampling.from_sound`): the `strength` a request naming none is drawn at, and whether the steps a
 //! fraction of them comes to round `up` or `down`, as its release's pipeline
-//! counts them. Where the model reads references too, an edit's pictures are
+//! counts them, or are begun where it falls, `exact`. Where the model reads references too, an edit's pictures are
 //! those unless it names a `strength`; one whose release does both at once
-//! states `reference`: under a `mask`, and only there, the first picture is
-//! drawn over and read, beside any others.
+//! states `reference`: under a `mask` the first picture is drawn over and
+//! read, beside any others; a `strength` alone draws over its one picture.
 
 use compat::error::ApiError;
 use compat::images::ImageRequest;
 use inferlet::frames::ImageFormat;
+use inferlet::lane::{Clip, Held, Lane};
 use inferlet::latent::prelude::*;
-use inferlet::media::{Filter, Frames};
+use inferlet::media::{Clip as Sent, Filter, Frames};
 use serde_json::Value;
 
 use crate::audio::AudioRequest;
@@ -23,11 +28,23 @@ use crate::video::{FrameGrid, VideoRequest};
 use crate::{Failed, lane, on, reference, tile};
 
 /// How much of what a drawing starts from is drawn anew: a fraction of its
-/// steps, which its release rounds `up` or down.
+/// steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Over {
     strength: f64,
-    up: bool,
+    steps: Steps,
+}
+
+/// What becomes of a strength that falls between two steps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Steps {
+    /// The step before it runs too, whole.
+    Up,
+    /// Only the steps after it run.
+    Down,
+    /// The first step begins where it falls ([`SamplingSchedule::begun`]): of
+    /// a few steps alone, whole ones are strengths far apart.
+    Exact,
 }
 
 /// The picture a drawing starts from, its mask, and how much is drawn anew.
@@ -63,7 +80,7 @@ pub async fn asked(
         picture,
         over,
         mask,
-        read: stated.is_some_and(both),
+        read: req.mask.is_some() && stated.is_some_and(both),
     }))
 }
 
@@ -104,16 +121,8 @@ fn chosen(
             false => Ok(None),
         };
     };
-    if both(stated) {
-        return match (&req.mask, req.strength) {
-            (Some(_), strength) => Ok(Some(Over::of(stated, strength)?)),
-            (None, Some(_)) => refused(
-                "this model draws over a picture under a `mask`: send one, or name no \
-                 `strength` for it to read the picture whole",
-                "strength",
-            ),
-            (None, None) => Ok(None),
-        };
+    if both(stated) && req.mask.is_some() {
+        return Ok(Some(Over::of(stated, req.strength)?));
     }
     if reads && req.strength.is_none() {
         return match asks {
@@ -140,20 +149,35 @@ impl Over {
     fn of(stated: &Value, strength: Option<f64>) -> std::result::Result<Over, String> {
         let own = (stated.get("strength").and_then(Value::as_f64))
             .ok_or("what a drawing starts from states its `strength`, a number (`sampling`)")?;
-        let up = match stated.get("steps").and_then(Value::as_str) {
-            Some("up") => true,
-            Some("down") => false,
-            _ => return Err("the `steps` of a drawing's start round `up` or `down`".into()),
+        let steps = match stated.get("steps").and_then(Value::as_str) {
+            Some("up") => Steps::Up,
+            Some("down") => Steps::Down,
+            Some("exact") => Steps::Exact,
+            _ => {
+                let why = "the `steps` of a drawing's start round `up` or `down`, or are `exact`";
+                return Err(why.into());
+            }
         };
         Ok(Over {
             strength: strength.unwrap_or(own),
-            up,
+            steps,
         })
     }
 
-    /// How many of `steps` steps are left out before the first.
-    pub fn skipped(&self, steps: u32) -> std::result::Result<usize, ApiError> {
-        skipped(steps, self.strength, self.up).ok_or_else(|| {
+    /// What is left of `sched` from where its strength begins.
+    pub fn begun(&self, sched: &SamplingSchedule) -> std::result::Result<SamplingSchedule, Failed> {
+        let steps = sched.steps();
+        let up = match self.steps {
+            Steps::Up => true,
+            Steps::Down => false,
+            Steps::Exact => {
+                let trained = TrainedSigmas::of(&inferlet::model::meta_value()?)?;
+                let strength = self.strength as f32;
+                let run = ((steps as f32 * strength).round() as u32).clamp(1, steps.max(1));
+                return Ok(sched.begun(run, strength, trained.as_ref()));
+            }
+        };
+        let left_out = skipped(steps, self.strength, up).ok_or_else(|| {
             ApiError::openai(
                 format!(
                     "`strength` {} of {steps} steps is none: name a larger one, or more `steps`",
@@ -161,7 +185,8 @@ impl Over {
                 ),
                 Some("strength"),
             )
-        })
+        })?;
+        Ok(sched.skip(left_out))
     }
 }
 
@@ -171,37 +196,126 @@ impl From {
         stretched(&self.picture, width, height)
     }
 
+    /// The picture and its mask at the size drawn, stretched to it.
+    pub fn laid(&self, width: u32, height: u32) -> std::result::Result<Laid, Failed> {
+        let (clear, soft) = match &self.mask {
+            None => (None, false),
+            Some(mask) => (
+                Some(clear(&stretched(mask, width, height)?)?),
+                clear(mask)?.iter().any(|clear| (1..255).contains(clear)),
+            ),
+        };
+        Ok(Laid {
+            picture: self.sized(width, height)?,
+            clear,
+            soft,
+        })
+    }
+}
+
+/// How far each pixel of `mask` is transparent, 255 wholly: what shows of a
+/// fill behind it is what its alpha lets through.
+fn clear(mask: &Frames) -> std::result::Result<Vec<u8>, String> {
+    let (white, black) = (
+        rgb(&mask.over((255, 255, 255)))?,
+        rgb(&mask.over((0, 0, 0)))?,
+    );
+    let reds = |of: Vec<u8>| of.into_iter().step_by(3);
+    Ok((reds(white).zip(reds(black)))
+        .map(|(white, black)| white.saturating_sub(black))
+        .collect())
+}
+
+fn rgb(picture: &Frames) -> std::result::Result<Vec<u8>, String> {
+    Ok(picture.encode(ImageFormat::RawRgb8, None)?.bytes())
+}
+
+/// What a drawing starts from, at the size drawn.
+pub struct Laid {
+    pub picture: Frames,
+    /// How far each pixel of its mask is transparent ([`clear`]).
+    clear: Option<Vec<u8>>,
+    /// Whether the mask sent is transparent by degrees, and read so.
+    soft: bool,
+}
+
+impl Laid {
     /// The mask as `[height * width, 1]` latents of `sc` pixels a side: 1
-    /// where the pixel at the cell's corner is drawn anew, transparent, 0
-    /// where the picture stays; a 400 where it stays everywhere.
-    pub fn covered(
-        &self,
-        [height, width]: [u32; 2],
-        sc: u32,
-    ) -> std::result::Result<Option<Channel>, Failed> {
-        let Some(mask) = &self.mask else {
+    /// where the cell is drawn anew, 0 where the picture stays, and between
+    /// them how much of the steps a soft mask draws it in; a 400 where it
+    /// stays everywhere.
+    pub fn covered(&self, sc: u32) -> std::result::Result<Option<Channel>, Failed> {
+        let Some(clear) = &self.clear else {
             return Ok(None);
         };
-        let mask = stretched(mask, width * sc, height * sc)?;
-        // (what shows of the fill behind it is what an alpha lets through)
-        let over = |fill: u8| -> std::result::Result<Vec<u8>, String> {
-            let shown = mask.over((fill, fill, fill));
-            Ok(shown.encode(ImageFormat::RawRgb8, None)?.bytes())
-        };
-        let (white, black) = (over(255)?, over(0)?);
-        let drawn: Vec<f32> = (0..height)
-            .flat_map(|y| (0..width).map(move |x| ((y * width * sc + x) * sc * 3) as usize))
-            .map(|at| f32::from(u8::from(white[at] - black[at] > 127)))
-            .collect();
-        if !drawn.contains(&1.0) {
+        let read = if self.soft { graded } else { cells };
+        let drawn = read(clear, self.picture.width(), sc);
+        if drawn.iter().all(|&drawn| drawn == 0.0) {
             return Err(ApiError::openai(
                 "the mask is opaque: its transparent pixels are where the picture is drawn anew",
                 Some("mask"),
             )
             .into());
         }
-        Ok(Some(Channel::from_shaped([height * width, 1], drawn)))
+        Ok(Some(Channel::from_shaped([drawn.len() as u32, 1], drawn)))
     }
+
+    /// The picture `drawn`, with the pixels its mask keeps laid over it.
+    pub fn kept_over(&self, drawn: Frames) -> std::result::Result<Frames, String> {
+        let Some(clear) = &self.clear else {
+            return Ok(drawn);
+        };
+        let (width, height) = (drawn.width(), drawn.height());
+        let (kept, rgb) = (rgb(&self.picture)?, rgb(&drawn)?);
+        let whole = if self.soft {
+            // (where it is clear by less than a quarter the drawing has
+            // changed little: no two pictures are seen through each other)
+            let most: Vec<u8> = clear.iter().map(|&clear| clear.saturating_mul(4)).collect();
+            laid_over(&kept, &rgb, &most)
+        } else {
+            let whole: Vec<u8> = (clear.iter())
+                .map(|&clear| if clear > 127 { 255 } else { 0 })
+                .collect();
+            laid_over(&kept, &rgb, &whole)
+        };
+        Frames::from_rgb8(&whole, width, height, 1, drawn.fps())
+    }
+}
+
+/// A mask's latents, row by row, of its `clear` pixels, `width` a row and
+/// `sc` a side of a latent: 1 where the pixel at the cell's corner is
+/// transparent, 0 elsewhere.
+fn cells(clear: &[u8], width: u32, sc: u32) -> Vec<f32> {
+    let sc = sc as usize;
+    (clear.chunks(width as usize).step_by(sc))
+        .flat_map(|row| row.iter().step_by(sc))
+        .map(|&clear| f32::from(u8::from(clear > 127)))
+        .collect()
+}
+
+/// As [`cells`], how far the pixels of each cell are transparent, on average.
+fn graded(clear: &[u8], width: u32, sc: u32) -> Vec<f32> {
+    let (width, sc) = (width as usize, sc as usize);
+    let across = width / sc;
+    let mut sums = vec![0u32; clear.len() / width / sc * across];
+    for (i, &clear) in clear.iter().enumerate() {
+        sums[i / width / sc * across + i % width / sc] += u32::from(clear);
+    }
+    let whole = (sc * sc * 255) as f32;
+    sums.into_iter().map(|sum| sum as f32 / whole).collect()
+}
+
+/// RGB8 `drawn` over `kept` as far as each pixel is `clear`: their own bytes
+/// where it is wholly, or not at all.
+fn laid_over(kept: &[u8], drawn: &[u8], clear: &[u8]) -> Vec<u8> {
+    let mix = |kept: u8, drawn: u8, by: u32| {
+        ((u32::from(kept) * (255 - by) + u32::from(drawn) * by + 127) / 255) as u8
+    };
+    (kept.as_chunks::<3>().0.iter())
+        .zip(drawn.as_chunks::<3>().0)
+        .zip(clear)
+        .flat_map(|((kept, drawn), &by)| [0, 1, 2].map(|c| mix(kept[c], drawn[c], by.into())))
+        .collect()
 }
 
 fn stretched(picture: &Frames, width: u32, height: u32) -> std::result::Result<Frames, String> {
@@ -222,9 +336,16 @@ fn skipped(steps: u32, strength: f64, up: bool) -> Option<usize> {
     (left_out < steps).then_some(left_out as usize)
 }
 
+/// The frames `range` of `frames`.
+fn part(frames: &Frames, range: std::ops::Range<u32>) -> std::result::Result<Frames, String> {
+    let part = range.map(|i| frames.frame(i));
+    let part = part.collect::<std::result::Result<Vec<_>, _>>()?;
+    Frames::concat(&part.iter().collect::<Vec<_>>())
+}
+
 /// The clip a drawing starts from, and how much is drawn anew.
 pub struct Reel {
-    pub frames: Frames,
+    pub clip: Sent,
     pub over: Over,
 }
 
@@ -254,25 +375,19 @@ impl Reel {
         let over = Over::of(stated, req.strength)?;
         let none = inferlet::serve::Blob::from_bytes(&[], "");
         let bytes = reference::fetched(clip, &none).await;
-        let frames = bytes.and_then(|bytes| Frames::decode(&bytes));
-        let frames = frames.map_err(|why| refused(format!("the video: {why}"), "video"))?;
-        Ok(Some(Reel { frames, over }))
+        let clip = bytes.and_then(|bytes| Sent::open(&bytes));
+        let clip = clip.map_err(|why| refused(format!("the video: {why}"), "video"))?;
+        Ok(Some(Reel { clip, over }))
     }
 
-    /// Its frames `range`, at `width` x `height`.
-    fn part(
+    /// Its first `count` frames, at `width` x `height`.
+    fn opening(
         &self,
-        range: std::ops::Range<u32>,
+        count: u32,
         (width, height): (u32, u32),
     ) -> std::result::Result<Frames, String> {
-        let part: Vec<Frames> = range
-            .map(|i| self.frames.frame(i))
-            .collect::<std::result::Result<_, _>>()?;
-        stretched(
-            &Frames::concat(&part.iter().collect::<Vec<_>>())?,
-            width,
-            height,
-        )
+        let at: Vec<u32> = (0..count).collect();
+        self.clip.frames(&at, width, height, Filter::Lanczos)
     }
 
     /// Its first frames as the latent `[frames, height, width, channels]`,
@@ -285,7 +400,6 @@ impl Reel {
         grid: FrameGrid,
         lat: [u32; 4],
         sc: u32,
-        meta: &Value,
     ) -> std::result::Result<Channel, Failed> {
         if (grid.first_latents, grid.latent_period) != (1, 1) {
             return Err("a clip is encoded a latent frame a period of its frames".into());
@@ -294,7 +408,7 @@ impl Reel {
         if vae.state {
             self.by_frame(pipe, grid, lat, sc)
         } else {
-            self.by_runs(pipe, grid, lat, sc, meta).await
+            self.by_runs(pipe, grid, lat, sc).await
         }
     }
 
@@ -307,13 +421,14 @@ impl Reel {
     ) -> std::result::Result<Channel, Failed> {
         let (set, cells) = (WorkingSet::new(), lh * lw);
         let latent = Channel::new([lt, lh, lw, c], dtype::f32).queued();
+        let frames = self.opening(grid.at(lt - 1).0, (lw * sc, lh * sc))?;
         let mut from = 0;
         for j in 0..lt {
             let to = grid.at(j).0;
             let pass = ForwardPass::new();
             on(&pass, 0, "vae.encode", "latents")?;
             pass.state(&[&set], StateGeometry::default())?;
-            let part = self.part(from..to, (lw * sc, lh * sc))?;
+            let part = part(&frames, from..to)?;
             let pixels = Channel::seeded([to - from, lh * sc, lw * sc, 3], dtype::f32);
             pixels.set_frames(&part)?;
             pass.input(0, "pixels", &pixels)?;
@@ -339,17 +454,10 @@ impl Reel {
         grid: FrameGrid,
         [lt, lh, lw, c]: [u32; 4],
         sc: u32,
-        meta: &Value,
     ) -> std::result::Result<Channel, Failed> {
         let (most, tiling) = reference::encode_seat(&lane("vae.encode", "latents")?, sc)?;
         let period = grid.frame_period;
-        let per = tiling.map_or(lh * lw, |t| t.latents()) * sc * sc;
-        // (a run's pixel frames, a latent frame's worth counted for its first)
-        let runs = tile::ClipTiling::first_seated(
-            &tile::ClipTiling::stated(meta, period)?,
-            most,
-            per * period,
-        );
+        let runs = tile::ClipTiling::stated(&tile::args(), period)?;
         let all = |n| vec![(0, n)];
         let mut out = tile::Pixels {
             frames: lt as usize,
@@ -358,10 +466,11 @@ impl Reel {
             colours: c as usize,
             values: vec![0.0; (lt * lh * lw * c) as usize],
         };
+        let frames = self.opening(grid.at(lt - 1).0, (lw * sc, lh * sc))?;
         let mut before: Option<tile::Pixels> = None;
         for (at, n) in runs.map_or_else(|| all(lt), |runs| runs.runs(lt)) {
             let (first, count) = (at * period, grid.at(n - 1).0);
-            let part = self.part(first..first + count, (lw * sc, lh * sc))?;
+            let part = part(&frames, first..first + count)?;
             let mut run = encoded_run(pipe, &part, [n, lh, lw, c], sc, (most, tiling)).await?;
             let (mut to, mut kept) = (0, runs.map_or(lt, |runs| runs.stride + 1));
             if at > 0 {
@@ -454,9 +563,18 @@ impl Sound {
         (self.samples.len() as u32 / self.channels) as f32 / self.rate as f32
     }
 
+    /// Refused where this deployment encodes no sound of `samples` a channel,
+    /// not even in pieces.
+    pub fn read_at(&self, samples: u32) -> std::result::Result<(), ApiError> {
+        let cut = Lane::on("vae.encode", Some("latents"))
+            .and_then(|vae| vae.cut("audio", "latents", [samples, 1, 1], 0));
+        cut.map(drop)
+            .map_err(|why| ApiError::openai(why.trim_start_matches("[never_fits] "), Some("audio")))
+    }
+
     /// Its latent, `[frames, width]` of `hop` samples a frame, by the model's
     /// `vae.encode`: cut to them, or silence past its end.
-    pub fn encoded(
+    pub async fn encoded(
         &self,
         pipe: &Pipeline,
         [frames, width]: [u32; 2],
@@ -465,23 +583,19 @@ impl Sound {
         let n = frames * hop;
         let mut samples = self.samples.clone();
         samples.resize((n * self.channels) as usize, 0.0);
-        let wave = Channel::from_shaped([n, 1, 1, self.channels], samples);
-        let vae = lane("vae.encode", "latents")?;
-        // (a distribution's mean, before its spread)
-        let made = (vae.outputs.iter().find(|o| o.name == "latent"))
-            .ok_or("`vae.encode` reads out no `latent`")?
-            .width;
-        let pass = ForwardPass::new();
-        on(&pass, 0, "vae.encode", "latents")?;
-        pass.input(0, "audio", &wave)?;
-        let latent = Channel::new([frames, width], dtype::f32).queued();
-        pass.epilogue(move || {
-            let out = transpose(intrinsics::output_rows(0, "latent", frames));
-            let mean = gather(reshape(out, [made, frames]), iota(width));
-            latent.put(transpose(mean));
-        });
-        pass.submit(pipe)?;
-        Ok(latent)
+        let clip = Clip {
+            rows: Held::Host(&samples),
+            extent: [n, 1, 1],
+            made: 0,
+        };
+        let vae = Lane::on("vae.encode", Some("latents"))?;
+        let mut latent = Vec::<f32>::with_capacity((frames * width) as usize);
+        vae.read("audio", clip, "latents", pipe, |part| {
+            latent.extend(part.values);
+            Ok(())
+        })
+        .await?;
+        Ok(Channel::from_shaped([frames, width], latent))
     }
 }
 
@@ -562,6 +676,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_is_read_at_each_cell_s_corner_and_keeps_its_picture_s_pixels() {
+        // 4x2 pixels, 2 a cell: the second cell's corner is transparent.
+        let clear = [0, 255, 200, 0, 255, 255, 0, 0];
+        assert_eq!(cells(&clear, 4, 2), [0.0, 1.0]);
+        // read softly, by the mean of its pixels
+        let soft = [0, 255, 255, 255, 0, 255, 255, 255];
+        assert_eq!(graded(&soft, 4, 2), [0.5, 1.0]);
+        let (kept, drawn) = ([10u8; 9], [210u8; 9]);
+        let laid = laid_over(&kept, &drawn, &[0, 255, 128]);
+        assert_eq!((laid[0], laid[3], laid[6]), (10, 210, 110));
+    }
+
+    #[test]
     fn a_strength_chooses_the_start_where_a_model_reads_references_too() {
         let stated = json!({"strength": 0.6, "steps": "up"});
         let of = |extra: Value| {
@@ -570,7 +697,10 @@ mod tests {
             (body.as_object_mut().unwrap()).extend(extra.as_object().unwrap().clone());
             compat::images::parse(&body).unwrap()
         };
-        let at = |strength| Over { strength, up: true };
+        let at = |strength| Over {
+            strength,
+            steps: Steps::Up,
+        };
         let chosen = |extra, stated, reads| chosen(&of(extra), stated, reads).ok();
         assert_eq!(chosen(json!({}), Some(&stated), false), Some(Some(at(0.6))));
         assert_eq!(chosen(json!({}), Some(&stated), true), Some(None));
@@ -582,10 +712,11 @@ mod tests {
         assert_eq!(chosen(half, None, true), None);
         let masked = json!({"mask": {"image_url": "data:image/png;base64,AA=="}});
         assert_eq!(chosen(masked.clone(), Some(&stated), true), None);
-        // one that reads what it draws over does so under a mask alone
+        // one that reads what it draws over does so under a mask
         let both = json!({"strength": 0.8, "steps": "up", "reference": true});
         assert_eq!(chosen(masked, Some(&both), true), Some(Some(at(0.8))));
         assert_eq!(chosen(json!({}), Some(&both), true), Some(None));
-        assert_eq!(chosen(json!({"strength": 0.5}), Some(&both), true), None);
+        let over = json!({"strength": 0.5});
+        assert_eq!(chosen(over, Some(&both), true), Some(Some(at(0.5))));
     }
 }

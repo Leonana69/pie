@@ -5,31 +5,36 @@
 # `vae.decode`, `vae.encode` and `schedule`, its epsilon-prediction DDPM
 # schedule (scaled-linear betas, timesteps spaced `leading`) as a flow the
 # guest steps (`epsilon_sigmas`; its `denoise` reads out the velocity of the
-# noise it predicts). A prompt is CLIP-L's final rows, padded to its 77
-# tokens (`meta["conditions"]`), or an earlier layer's under the same final
-# norm where a request skips some (`clip_skip`). Its UNet's
-# and text encoder's projections and table are the group `proj`, held at the
-# deployment's precision; its convolutions and the VAE state their own dtypes.
-# Read from a diffusers pipeline, a bare UNet or a single-file checkpoint.
-# Of a `look` (`-a look=vit_h`, `ztensor import --look`) it holds an IP-Adapter
-# beside its UNet, and the image encoder that names: its reading `look` makes
-# rows of a picture, and a `denoise` lane of the stream `look` binds them
-# beside the prompt.
+# noise it predicts). A prompt is CLIP-L's final rows, padded to its 77 tokens
+# (`meta["conditions"]`), or an earlier layer's under the same final norm where
+# a request skips some (`clip_skip`). Read from a diffusers pipeline or a bare
+# UNet.
 #
-# Of `controls` (`-a controls=1`) it is drawn under that many ControlNets, each
+# Of `control` (`-a control=1`) it is drawn under that many ControlNets, each
 # laid while it is served from a file of its own (`ztensor import` of one): its
-# reading `control` makes a hint of a control picture, and a `denoise` lane
-# under one reads it.
+# reading `control` makes a hint of a picture, and a `denoise` lane under one
+# reads it.
+#
+# Of a `look` (`-a look=vit_h`) it reads the look of pictures beside its prompt, by
+# an IP-Adapter laid the same way: its reading `look` makes rows of a picture, and a
+# `denoise` lane of the stream `look` binds them beside each group's prompt.
+#
+# Of `vaes` (`-a vaes=1`) it holds that many VAEs beside its own, laid the same
+# way: a `vae.decode` or `vae.encode` lane names one by its switch `vae`.
+#
+# Of `upscaler` (`-a upscaler=1`) it holds room for an upscaler, laid the same way:
+# its reading `upscale` makes a picture larger.
 
-load("./lib/look.poem", "MOST_LOOKS", "look_encoder", "look_meta", "look_of")
+load("./lib/control.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch")
+load("./lib/look.poem", "look", "look_kvs", "look_meta", "look_of", "look_slots")
 load("./lib/preview.poem", "PREVIEWS")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "epsilon_solvers", "scaled_linear_betas")
-load("./lib/sizes.poem", "default_voxels", "sized", "published")
+load("./lib/sizes.poem", "default_size", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "clip_skip_switch", "clip_skips", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
-load("./lib/unet.poem", "control_hints", "control_meta", "control_net", "control_slots", "control_switch", "look_blocks", "unet", "unet_grid")
-load("./lib/upscale.poem", "upscale", "upscaler_slots", "upscalers")
-load("./lib/vae.poem", "chosen_vae", "named_vaes", "vae")
+load("./lib/unet.poem", "unet", "unet_grid")
+load("./lib/upscale.poem", "upscale", "upscaler_meta", "upscaler_readings", "upscaler_slots", "upscalers")
+load("./lib/vae.poem", "chosen_vae", "vae", "vae_slots")
 
 def sd15(c, kv = None):
     """The Stable Diffusion 1.5 model of dimensions `c`."""
@@ -43,12 +48,11 @@ def sd15(c, kv = None):
     if c.channels[-1] % c.unet_heads[-1] != 0:
         fail("UNet mid attention channel {} not divisible by heads {}".format(c.channels[-1], c.unet_heads[-1]))
     # A lane's need is sized at one picture's latents, its side `largest`
-    # pixels, 8 to a latent: its makers' largest (`made_for`), as its release's
+    # pixels, 8 to a latent: its makers' largest, as its release's
     # code enforces only a side of a multiple of 8 (diffusers
     # v0.6.0 `pipelines/stable_diffusion/pipeline_stable_diffusion.py`:203),
     # and states no largest picture; a deployment serves past it what its
     # rows hold. Its encode reads the pixels of the picture its decode makes.
-    latents = made_for((c.largest // 8) * (c.largest // 8))
     # What its release's pipeline samples a plain request at: its
     # `__call__`'s `height` and `width`, `num_inference_steps` and
     # `guidance_scale` (diffusers v0.6.0
@@ -62,17 +66,17 @@ def sd15(c, kv = None):
     # deployment can seat them.
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     sampling = dict({"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing}, **epsilon_solvers(betas))
-    at_default = default_voxels(sampling, 8)
-    seen = look_of(c.look)
+    at_default = default_size(struct(sampling = sampling), 8)
     head_dims = [ch // heads for ch, heads in zip(c.channels, c.unet_heads)]
-    autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default)
+    seen = look_of(c.look)
+    autoencoder = lambda: vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents_default = at_default)
     s = struct(
-        unet = unet(c, head_dims, c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True, latents_default = at_default, look = seen.rows * MOST_LOOKS if seen else None),
-        look = look_encoder(seen, c.context_dim) if seen else None,
-        control = [control_net(c, head_dims, c.mid_transformer_depth) for _ in range(c.controls)],
+        unet = unet(c, head_dims, c.mid_transformer_depth, betas, context = c.te_max_pos, latents_default = at_default),
+        control = [control_net(c, head_dims, c.mid_transformer_depth, n) for n in range(c.control)],
+        look = look(c, seen, c.mid_transformer_depth) if seen else None,
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv, skips = clip_skips("hidden")),
         vae = autoencoder(),
-        vaes = named_vaes(c.vaes, autoencoder),
+        vaes = [autoencoder() for _ in range(c.vaes)],
         upscaler = upscalers(c.upscaler),
         tokenizer = CLIP_L_TOKENIZER,
     )
@@ -81,36 +85,34 @@ def sd15(c, kv = None):
         # Capture-unit ordering: Tokens (`schedule`, `text`, then the UNet's
         # context K/V projection and its lanes' embeddings) run contiguously
         # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
-        looks = ["look"] if seen else []
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + looks + (["control"] if c.controls else []) + (["upscale"] if c.upscaler else []))
-        switch("stream", ["context", "latents"] + looks)
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"] + upscaler_readings(c.upscaler) + look_slots(seen) + (["control"] if c.control else []))
+        switch("stream", ["context", "latents"] + look_slots(seen))
         clip_skip_switch(clip_skips("hidden"))
-        for n in range(c.controls):
+        for n in range(c.control):
             switch(control_switch(n), ["off", "on"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
-        s.unet(reading("denoise"), s.control)
+        looks = look_kvs(s.look, c, seen, reading("denoise")) if seen else None
+        s.unet(reading("denoise"), s.control, looks)
         if seen:
             s.look(reading("look"))
-        if c.controls:
-            control_hints(s.control, reading("control"), made_for(c.largest * c.largest))
+        if c.control:
+            control_hints(s.control, reading("control"))
         chosen_vae(s.vae, s.vaes, reading("vae.decode"), reading("vae.encode"))
         if c.upscaler:
             upscale(s.upscaler, reading("upscale"))
 
-    # (all but the blocks that carry a picture's layout, the deepest down
-    # stage's that attend and the middle's, as InstantStyle's
-    # `infer_style_sd15.py` names them: no one block carries SD 1.5's style as
-    # SDXL's does)
-    styled = [block for block in look_blocks(c) if not block.startswith(("down_blocks.2.", "mid_block."))]
-    beside = {"look": look_meta(seen, c.context_dim, look_blocks(c), styled)} if seen else {}
-    if c.controls:
-        beside["control"] = control_meta(c, c.controls)
+    beside = {"control": control_meta(c, c.control)} if c.control else {}
+    if seen:
+        beside["look"] = look_meta(c, seen, c.mid_transformer_depth, lambda block: not block.startswith(("down_blocks.2.", "mid_block.")))
+    if c.vaes:
+        beside["vaes"] = {"slots": vae_slots(c.vaes)}
+    beside.update(upscaler_meta(c.upscaler))
     return program(
         s,
         forward,
-        slots = control_slots(c.controls) + upscaler_slots(c.upscaler),
+        slots = control_slots(c.control) + look_slots(seen) + vae_slots(c.vaes) + upscaler_slots(c.upscaler),
         meta = published(c, dict({
             # The largest picture it serves, in pixels, and what states it
             # (`enforced`: its release's code refuses a larger one; else it
@@ -135,6 +137,10 @@ def sd15(c, kv = None):
             # the steps where it names no `strength`, as diffusers'
             # StableDiffusionImg2ImgPipeline draws)
             "sampling": dict(sampling, from_picture = {"strength": 0.8, "steps": "down"}),
+            # Its release's tokenizer cleans the prompt with ftfy, which its
+            # environment installs (transformers 4.19.2
+            # tokenization_clip.py:312).
+            "text": {"clean": ["ftfy", "spaces", "strip"]},
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos, clip_skip = clip_skips("hidden"))]]},
             ],
@@ -177,13 +183,13 @@ SIZES = {
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_scale = 0.18215,
-        # The VAEs held beside its own, by name (`-a vaes=soft+sharp`).
-        vaes = "",
-        # The image encoder of the IP-Adapter it holds (`lib/look.poem`'s
-        # `LOOKS`), where it holds one.
+        # The most ControlNets a picture is drawn under (`-a control=1`).
+        control = 0,
+        # The image encoder of the adapter it reads a picture's look by (`lib/look.poem`'s
+        # `LOOKS`, `-a look=vit_h`); none where empty.
         look = "",
-        # The most ControlNets a picture is drawn under (`-a controls=1`).
-        controls = 0,
+        # The VAEs held beside its own, of which a picture names one (`-a vaes=1`).
+        vaes = 0,
         # Whether it holds an upscaler (`-a upscaler=1`).
         upscaler = 0,
         # Its scheduler's: scaled-linear betas over 1000 steps, sampled
@@ -202,9 +208,9 @@ FORMATS = {"base": "plain"}
 
 def config(size = "base", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
-    importer reads a release by (`config(**m.args)`), each field of the size
+    importer reads a release by (its `c`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Diffusion 1.5", SIZES, size, overrides = overrides, format = FORMATS.get(size))
+    return sized("Stable Diffusion 1.5", SIZES, size, overrides = overrides, format = FORMATS.get(size), context = 77)
 
 def model(size = "base", kv_dtype = None, **overrides):
     """Stable Diffusion 1.5 of the size `size` names (`SIZES`), its text encoders' kv rows

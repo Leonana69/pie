@@ -64,6 +64,7 @@ impl ClipRows {
 #[derive(Debug, Clone, Copy)]
 struct VoxelAt {
     grid: u64,
+    adapters: u64,
     token_grid: u64,
     slots: u64,
     seat: VoxelSeat,
@@ -149,11 +150,12 @@ pub struct BeamStaged {
     pub rs_copy_count: u32,
 }
 
-/// A fire's beam fault words, read once its command buffer completes
-/// (on the completion handler's thread): their host address in this arm's
-/// inputs, which no later fire writes before the flight is harvested.
+/// Words of a fire's inputs the device writes, its beam fault words or the
+/// token ids it was fed, read once its command buffer completes (on the
+/// completion handler's thread): their host address in this arm's inputs,
+/// which no later fire writes before the flight is harvested.
 #[derive(Debug, Clone, Copy)]
-pub struct FaultReader {
+pub struct WordReader {
     at: usize,
     words: usize,
 }
@@ -161,11 +163,11 @@ pub struct FaultReader {
 // SAFETY: a shared heap's host alias, read only after the GPU completed the
 // fire that wrote it, and written again only by a fire staged on this arm
 // after the flight is harvested.
-unsafe impl Send for FaultReader {}
+unsafe impl Send for WordReader {}
 // SAFETY: as for `Send`: no two fires touch the alias at once.
-unsafe impl Sync for FaultReader {}
+unsafe impl Sync for WordReader {}
 
-impl FaultReader {
+impl WordReader {
     /// The words, as the GPU left them.
     #[must_use]
     pub fn read(&self) -> Vec<u32> {
@@ -244,6 +246,8 @@ pub struct VoxelHandles {
     /// element.
     pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
+    /// Each clip's lane's adapter, where a lane of the fire carries one.
+    pub adapters: Option<Tensor>,
     pub token_grid: Option<Tensor>,
     /// Each band's piece ids, a row a clip (`Pools::bands`).
     pub slots: Vec<Tensor>,
@@ -320,6 +324,8 @@ pub struct PackingFire<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct VoxelFire<'a> {
     pub grid: &'a [i32],
+    /// An adapter's id a clip, `-1` for none; empty where no lane has one.
+    pub adapters: &'a [i32],
     pub token_grid: &'a [i32],
     pub slots: &'a [i32],
     /// Each voxel input's id, in the seat's order, and the rows the host
@@ -885,36 +891,33 @@ impl Inputs {
 
     /// A reader of the fire's `lanes` beam fault words, for its completion
     /// handler. The words lie in one host run (they are taken together).
-    pub fn beam_fault_reader(&self, lanes: u32) -> Result<FaultReader> {
+    pub fn beam_fault_reader(&self, lanes: u32) -> Result<WordReader> {
+        self.word_reader(self.beam.faults, lanes)
+    }
+
+    /// A reader of the id at the fire's token row `row`, for its completion
+    /// handler: the one its forward embeds.
+    pub fn token_reader(&self, row: u32) -> Result<WordReader> {
+        self.word_reader(self.tokens + 4 * u64::from(row), 1)
+    }
+
+    fn word_reader(&self, first: u64, words: u32) -> Result<WordReader> {
         let mut at = None;
-        let len = u64::from(lanes) * 4;
-        self.store
-            .walk(self.beam.faults, len, |address, done, take| {
-                if done == 0 && take == len {
-                    at = Some(address.as_ptr() as usize);
-                }
-            })?;
+        let len = u64::from(words) * 4;
+        self.store.walk(first, len, |address, done, take| {
+            if done == 0 && take == len {
+                at = Some(address.as_ptr() as usize);
+            }
+        })?;
         let at = at.ok_or(Fault::Ceiling {
-            what: "one host run holding a fire's beam fault words",
+            what: "one host run holding the words a fire's completion reads",
             need: len,
             have: 0,
         })?;
-        Ok(FaultReader {
+        Ok(WordReader {
             at,
-            words: lanes as usize,
+            words: words as usize,
         })
-    }
-
-    /// The fire's `lanes` beam fault words, after it lands.
-    pub fn beam_faults(&self, lanes: u32) -> Result<Vec<u32>> {
-        let mut raw = vec![0u8; lanes as usize * 4];
-        self.store.read(self.beam.faults, &mut raw)?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
     }
 
     /// Reserves the fire's staged regions, smallest first: a fire stages
@@ -1041,6 +1044,7 @@ impl Inputs {
             .collect();
         let voxels = voxel.map(|seat| VoxelAt {
             grid: take(seat.clips * 4 * 4, Scales::WHOLE),
+            adapters: take(seat.clips * 4, Scales::WHOLE),
             token_grid: if seat.token_patch.is_some() {
                 take(seat.clips * 4 * 4, Scales::WHOLE)
             } else {
@@ -1286,12 +1290,13 @@ impl Inputs {
         }
         if let Some(VoxelAt {
             grid,
+            adapters,
             token_grid,
             slots,
             seat: _,
         }) = voxels
         {
-            for field in [grid, token_grid, slots] {
+            for field in [grid, adapters, token_grid, slots] {
                 at(field);
             }
         }
@@ -1970,6 +1975,7 @@ impl Inputs {
                         staged.inputs.len().max(staged.payloads.len()) as u64,
                         self.clips.len() as u64,
                     ),
+                    ("voxel clip adapters", staged.adapters.len() as u64, clips),
                     (
                         "voxel token grid",
                         (staged.token_grid.len() / 4) as u64,
@@ -1995,6 +2001,7 @@ impl Inputs {
                 }
                 self.store.write(at.grid, bytes_of(staged.grid))?;
                 self.store.write(at.slots, bytes_of(staged.slots))?;
+                self.store.write(at.adapters, bytes_of(staged.adapters))?;
                 if !staged.token_grid.is_empty() {
                     self.store
                         .write(at.token_grid, bytes_of(staged.token_grid))?;
@@ -2032,6 +2039,16 @@ impl Inputs {
                         4,
                         Dtype::I32,
                     ),
+                    adapters: if staged.adapters.is_empty() {
+                        None
+                    } else {
+                        Some(i32s(
+                            handles,
+                            self.store.view(),
+                            self.store.at(at.adapters),
+                            clips32,
+                        )?)
+                    },
                     token_grid: seat.token_patch.is_some().then(|| {
                         Tensor::new(
                             handles
@@ -2060,6 +2077,8 @@ impl Inputs {
         let mut page_tables = Vec::with_capacity(self.page_tables.len());
         for (at, geometry) in self.page_tables.iter().zip(fire.page_tables) {
             self.store.write(at.indptr, bytes_of(&geometry.indptr))?;
+            let staged = self.laid.iter().filter(|field| field.0 == at.indices);
+            geometry.fits(staged.map(|field| field.1 / 4).max().unwrap_or(0))?;
             self.store.write(at.indices, bytes_of(&geometry.indices))?;
             self.store
                 .write(at.last_page_len, bytes_of(&geometry.last_page_len))?;
@@ -2431,7 +2450,6 @@ mod rung_tests {
             max_lanes: 512,
             max_tokens: 8192,
             buckets: vec![8192],
-            max_adapters: 0,
             readouts_per_lane: 1,
             lane_readouts: 0,
         };
@@ -2499,7 +2517,6 @@ mod rung_tests {
             max_lanes: 4,
             max_tokens: 4,
             buckets: vec![4],
-            max_adapters: 0,
             readouts_per_lane: 1,
             lane_readouts: 0,
         };

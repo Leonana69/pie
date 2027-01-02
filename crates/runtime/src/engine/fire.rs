@@ -77,16 +77,6 @@ impl FireRequest {
         self.lanes.iter().map(|lane| lane.tokens.len().max(1)).sum()
     }
 
-    /// What the fire asks its activation rung for: its own rows, or the
-    /// rows it carries where they are more ([`engine::fire::rung_holds`]),
-    /// or the buffered rung its step pads to ([`Self::pads_to`]).
-    #[must_use]
-    pub fn rung_rows(&self) -> usize {
-        self.tokens()
-            .max(self.carried as usize)
-            .max(self.pads_to as usize)
-    }
-
     /// The rows the fire reads out through the engine's table of readout
     /// rows ([`::engine::Lane::table_rows`]).
     #[must_use]
@@ -106,6 +96,12 @@ impl FireRequest {
             .filter(|lane| !lane.kv_less)
             .map(|lane| lane.table_rows())
             .sum()
+    }
+
+    /// Whether none of its lanes holds kv.
+    #[must_use]
+    pub fn kv_less(&self) -> bool {
+        self.lanes.iter().all(|lane| lane.kv_less)
     }
 
     pub fn pages(&self) -> impl Iterator<Item = u32> + '_ {
@@ -172,9 +168,14 @@ pub struct StepFire {
     pub shapes: Option<&'static ::engine::StepShapes>,
 }
 
-#[derive(Default)]
 pub struct FrameFire {
     pub steps: Vec<StepFire>,
+    /// The rows the pool's rung holds free of state for its widest step: the
+    /// step's own, those it carries as a rung counts them, or the buffered
+    /// rung it pads to, whichever is more. The pool comes down under none of
+    /// it while the frame flies, and the engine lays no fire of it past them
+    /// ([`::engine::FrameSubmission::cleared`]).
+    pub cleared: usize,
     /// Scheduled pipeline wave slot (`0` for `P = 1`, `0..W` for `P > 1`).
     pub wave_slot: u32,
 }

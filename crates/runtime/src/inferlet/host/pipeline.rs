@@ -16,7 +16,7 @@ impl pie::inferlet::pipeline::HostPipeline for ProcessCtx {
         // waited on a lane that could not submit, and the admitted
         // processes holding the permits waited on that frame (gemma-4-E2B
         // decode c256: 37 lanes missing, 37 waiters at the execution gate).
-        crate::inferlet::process::ensure_execution_admitted(self).await?;
+        crate::inferlet::process::ensure_execution_admitted(self).await;
         crate::inferlet::process::gate::residency_gate(self).await?;
         let pipeline = Pipeline::new();
         self.register_pipeline(&pipeline.scope, &pipeline.fires);
@@ -29,7 +29,7 @@ impl pie::inferlet::pipeline::HostPipeline for ProcessCtx {
     }
 
     async fn close(&mut self, this: Resource<Pipeline>) -> anyhow::Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         crate::pipeline::fire::pipeline_close(self, this).await
     }
 
@@ -43,7 +43,7 @@ impl pie::inferlet::pipeline::HostPipeline for ProcessCtx {
     }
 
     async fn drop(&mut self, this: Resource<Pipeline>) -> anyhow::Result<()> {
-        crate::inferlet::process::gate::residency_gate(self).await?;
+        crate::inferlet::process::gate::giving_back(self).await?;
         crate::pipeline::fire::pipeline_drop(self, this).await
     }
 }

@@ -58,7 +58,7 @@ def _rrdbnet(blocks):
     def forward(s, arm):
         g = arm.grid()
         # (a picture comes in [-1, 1], and the network reads one in [0, 1])
-        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = most(_TILE * _TILE))
+        x = arm.input("pixels", "voxel", 3, dtype.f32, rows = most(_TILE * _TILE))
         x = s.conv_first((x * 0.5 + 0.5).cast(dtype.f16), g, shape3)[0]
         first = x
         for block in s.body:
@@ -91,11 +91,17 @@ def upscaler_slots(count):
     served."""
     return ["upscaler." + name for name in DEPTHS] if count else []
 
-def upscaler_meta():
+def upscaler_readings(count):
+    """The reading that program makes a picture larger by, where it holds one."""
+    return ["upscale"] if count else []
+
+def upscaler_meta(count):
     """What that program publishes of them (`meta["upscale"]`): the slots, by
     the value of the switch `upscaler` a lane reads each by, how many times as
     large a side they make a picture, and the tiles one is read in."""
-    return {"slots": {name: "upscaler." + name for name in DEPTHS}, "scale": SCALE, "tile": _TILE, "shared": _SHARED}
+    if not count:
+        return {}
+    return {"upscale": {"slots": {name: "upscaler." + name for name in DEPTHS}, "scale": SCALE, "tile": _TILE, "shared": _SHARED}}
 
 def upscale(held, arm):
     """The reading `upscale`: a picture's `pixels`, larger, by the network of

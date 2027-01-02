@@ -10,14 +10,15 @@ use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency};
-use crate::engine::{CompletionSink, HostRoom, TapGroups, TapSink};
+use crate::engine::{CompletionSink, HostRoom};
 use crate::error::{Error, Result};
+use crate::fill::Fill;
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::live::Live;
 use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
-    BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
-    ProgramId, ProgramRegistration, ReadoutFacts, RingFacts,
+    BindExtents, BoundInstance, GuestState, InstanceBinding, InstanceId, ProgramFacts, ProgramId,
+    ProgramRegistration, ReadoutFacts, RingFacts,
 };
 use crate::transfer::MemoryDomain;
 use crate::wire::{ChannelHoldPolicy, ShardCoord, StepControl};
@@ -30,7 +31,6 @@ pub struct DriverLoaded {
     pub device_facts: Option<DeviceFacts>,
     pub readout_facts: ReadoutFacts,
     pub fire_ceiling: Option<FireCeiling>,
-    pub tap_groups: Option<TapGroups>,
     pub cover_fingerprint: Option<String>,
     pub kernel_consensus_digest: Option<[u8; 32]>,
     pub committed_covers: &'static [&'static str],
@@ -45,7 +45,6 @@ pub struct DriverLoaded {
     pub supports_channels: bool,
     pub channel_hold_policy: ChannelHoldPolicy,
     pub supports_peers: bool,
-    pub supports_taps: bool,
     pub initial_chunk_table: Option<ChunkTable>,
 }
 
@@ -90,10 +89,6 @@ pub trait DeviceDriver: Send {
         None
     }
 
-    fn idle_only_yield(&self) -> bool {
-        false
-    }
-
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         None
     }
@@ -116,6 +111,11 @@ pub trait DeviceDriver: Send {
     /// Where a fault of the device itself goes ([`crate::DeviceFaultSink`]).
     fn on_device_fault(&mut self, _sink: crate::DeviceFaultSink) {}
 
+    /// [`crate::Completion::ask_device`].
+    fn ask_device(&mut self, _told: crate::DeviceAnswer) -> Result<()> {
+        Err(crate::Error::unsupported(self.kind(), "ask_device"))
+    }
+
     fn expect_fire(&mut self, _step: &Step) {}
 
     /// Submits a frame stamped with the shard's `frame_id`. Any completion
@@ -127,6 +127,11 @@ pub trait DeviceDriver: Send {
         Ok(())
     }
 
+    /// [`crate::Engine::await_device`].
+    fn await_device(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn publish_landed(&mut self) -> Result<()> {
         Ok(())
     }
@@ -135,11 +140,7 @@ pub trait DeviceDriver: Send {
         Ok(control)
     }
 
-    // --- 3. Shard-local Physical Pool, Tiers, Weights, Peers & Taps ---
-
-    fn chunk_table(&mut self) -> Result<ChunkTable> {
-        Err(Error::unsupported(self.kind(), "chunk_table"))
-    }
+    // --- 3. Shard-local Physical Pool, Tiers, Weights & Peers ---
 
     fn commit_segments(&mut self, _segments: u32) -> Result<()> {
         Err(Error::unsupported(self.kind(), "commit_segments"))
@@ -199,11 +200,6 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "weights"))
     }
 
-    /// [`crate::WeightCache::merge`].
-    fn merge_loras(&mut self, _merge: &crate::lora::Merge) -> Result<crate::lora::Merged> {
-        Err(Error::unsupported(self.kind(), "merge_loras"))
-    }
-
     fn read_device_kv_bytes(&mut self, _phys_pages: &[u32]) -> Result<Vec<u8>> {
         Err(Error::unsupported(self.kind(), "read_device_kv_bytes"))
     }
@@ -225,15 +221,13 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
     }
 
-    fn on_tapped(&mut self, _sink: TapSink) {}
-
     // --- 4. Guest Programs & Channels ---
 
     fn prewarm_programs(&mut self, _regs: &[ProgramRegistration]) -> Result<()> {
         Err(Error::unsupported(self.kind(), "prewarm_programs"))
     }
 
-    fn register_program(&mut self, _reg: &ProgramRegistration) -> Result<(ProgramId, FireFacts)> {
+    fn register_program(&mut self, _reg: &ProgramRegistration) -> Result<ProgramId> {
         Err(Error::unsupported(self.kind(), "register_program"))
     }
 
@@ -258,7 +252,7 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "bind_instance"))
     }
 
-    fn close_instance(&mut self, _id: InstanceId) -> Result<u64> {
+    fn close_instance(&mut self, _id: InstanceId) -> Result<()> {
         Err(Error::unsupported(self.kind(), "close_instance"))
     }
 
@@ -268,6 +262,10 @@ pub trait DeviceDriver: Send {
 
     fn register_adapter(&mut self, _reg: &AdapterRegistration) -> Result<()> {
         Err(Error::unsupported(self.kind(), "register_adapter"))
+    }
+
+    fn lay(&mut self, _fills: &[Fill]) -> Result<()> {
+        Err(Error::unsupported(self.kind(), "lay"))
     }
 
     fn ring_facts(&self, _reg: &ChannelRegistration) -> Result<Option<RingFacts>> {
@@ -326,9 +324,6 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn own_memory_in_use(&self) -> Option<u64> {
         (**self).own_memory_in_use()
     }
-    fn idle_only_yield(&self) -> bool {
-        (**self).idle_only_yield()
-    }
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         (**self).fire_ceiling()
     }
@@ -347,6 +342,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn on_device_fault(&mut self, sink: crate::DeviceFaultSink) {
         (**self).on_device_fault(sink)
     }
+    fn ask_device(&mut self, told: crate::DeviceAnswer) -> Result<()> {
+        (**self).ask_device(told)
+    }
     fn expect_fire(&mut self, step: &Step) {
         (**self).expect_fire(step)
     }
@@ -356,14 +354,14 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
         (**self).settle_frame(ticket)
     }
+    fn await_device(&mut self) -> Result<()> {
+        (**self).await_device()
+    }
     fn publish_landed(&mut self) -> Result<()> {
         (**self).publish_landed()
     }
     fn resolve_step_control(&mut self, step: &Step, control: StepControl) -> Result<StepControl> {
         (**self).resolve_step_control(step, control)
-    }
-    fn chunk_table(&mut self) -> Result<ChunkTable> {
-        (**self).chunk_table()
     }
     fn commit_segments(&mut self, segments: u32) -> Result<()> {
         (**self).commit_segments(segments)
@@ -406,9 +404,6 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
         (**self).set_weight_residency(residency)
     }
-    fn merge_loras(&mut self, merge: &crate::lora::Merge) -> Result<crate::lora::Merged> {
-        (**self).merge_loras(merge)
-    }
     fn read_device_kv_bytes(&mut self, phys_pages: &[u32]) -> Result<Vec<u8>> {
         (**self).read_device_kv_bytes(phys_pages)
     }
@@ -421,13 +416,10 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn write_device_kv_bytes(&mut self, phys_pages: &[u32], bytes: &[u8]) -> Result<()> {
         (**self).write_device_kv_bytes(phys_pages, bytes)
     }
-    fn on_tapped(&mut self, sink: TapSink) {
-        (**self).on_tapped(sink)
-    }
     fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
         (**self).prewarm_programs(regs)
     }
-    fn register_program(&mut self, reg: &ProgramRegistration) -> Result<(ProgramId, FireFacts)> {
+    fn register_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> {
         (**self).register_program(reg)
     }
     fn close_program(&mut self, id: ProgramId) -> Result<()> {
@@ -447,7 +439,7 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
         (**self).bind_instance(binding)
     }
-    fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+    fn close_instance(&mut self, id: InstanceId) -> Result<()> {
         (**self).close_instance(id)
     }
     fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
@@ -455,6 +447,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn register_adapter(&mut self, reg: &AdapterRegistration) -> Result<()> {
         (**self).register_adapter(reg)
+    }
+    fn lay(&mut self, fills: &[Fill]) -> Result<()> {
+        (**self).lay(fills)
     }
     fn ring_facts(&self, reg: &ChannelRegistration) -> Result<Option<RingFacts>> {
         (**self).ring_facts(reg)
@@ -515,14 +510,11 @@ pub fn driver_loaded_from_engine(
     let supports_programs = eng.programs_ref().is_some();
     let supports_channels = eng.channels_ref().is_some();
     let supports_peers = eng.peers().is_some();
-    let supports_taps = eng.taps().is_some();
-    let tap_groups = eng.taps().and_then(|t| t.groups());
     Ok(DriverLoaded {
         loaded,
         device_facts,
         readout_facts,
         fire_ceiling: eng.fire_ceiling(),
-        tap_groups,
         cover_fingerprint: eng.cover_fingerprint(),
         kernel_consensus_digest: eng.kernel_consensus_digest(),
         committed_covers: eng.committed_covers(),
@@ -537,7 +529,6 @@ pub fn driver_loaded_from_engine(
         supports_channels,
         channel_hold_policy,
         supports_peers,
-        supports_taps,
         initial_chunk_table,
     })
 }
@@ -579,9 +570,6 @@ macro_rules! impl_device_driver_for_engine {
             fn own_memory_in_use(&self) -> Option<u64> {
                 $crate::Engine::own_memory_in_use(self)
             }
-            fn idle_only_yield(&self) -> bool {
-                $crate::Engine::idle_only_yield(self)
-            }
             fn fire_ceiling(&self) -> Option<$crate::load::FireCeiling> {
                 $crate::Engine::fire_ceiling(self)
             }
@@ -604,6 +592,13 @@ macro_rules! impl_device_driver_for_engine {
                     c.on_device_fault(sink);
                 }
             }
+            fn ask_device(&mut self, told: $crate::DeviceAnswer) -> $crate::Result<()> {
+                let kind = $crate::Engine::kind(self);
+                match $crate::Engine::completion(self) {
+                    Some(c) => c.ask_device(told),
+                    None => Err($crate::Error::unsupported(kind, "ask_device")),
+                }
+            }
             fn expect_fire(&mut self, step: &$crate::fire::Step) {
                 if let Some(c) = $crate::Engine::completion(self) {
                     c.expect_fire(step);
@@ -620,6 +615,9 @@ macro_rules! impl_device_driver_for_engine {
             fn settle_frame(&mut self, ticket: &mut $crate::fire::FrameTicket) -> $crate::Result<()> {
                 $crate::Engine::settle_frame(self, ticket)
             }
+            fn await_device(&mut self) -> $crate::Result<()> {
+                $crate::Engine::await_device(self)
+            }
             fn publish_landed(&mut self) -> $crate::Result<()> {
                 if let Some(c) = $crate::Engine::completion(self) {
                     c.publish_landed()
@@ -633,12 +631,6 @@ macro_rules! impl_device_driver_for_engine {
                 control: $crate::wire::StepControl,
             ) -> $crate::Result<$crate::wire::StepControl> {
                 $crate::Engine::resolve_step_control(self, step, control)
-            }
-            fn chunk_table(&mut self) -> $crate::Result<$crate::chunk::ChunkTable> {
-                let k = $crate::Engine::kind(self);
-                $crate::Engine::pool(self)
-                    .ok_or_else(|| $crate::Error::unsupported(k, "chunk_table"))?
-                    .chunk_table()
             }
             fn commit_segments(&mut self, segments: u32) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
@@ -719,12 +711,6 @@ macro_rules! impl_device_driver_for_engine {
                     .ok_or_else(|| $crate::Error::unsupported(k, "weights"))?
                     .set_residency(residency)
             }
-            fn merge_loras(&mut self, merge: &$crate::lora::Merge) -> $crate::Result<$crate::lora::Merged> {
-                let k = $crate::Engine::kind(self);
-                $crate::Engine::weights(self)
-                    .ok_or_else(|| $crate::Error::unsupported(k, "merge_loras"))?
-                    .merge(merge)
-            }
             fn read_slots(
                 &mut self,
                 slots: &[($crate::chunk::ShapeId, u32)],
@@ -756,11 +742,6 @@ macro_rules! impl_device_driver_for_engine {
                     .ok_or_else(|| $crate::Error::unsupported(k, "write_device_kv_bytes"))?
                     .write_device_kv_bytes(phys_pages, bytes)
             }
-            fn on_tapped(&mut self, sink: $crate::TapSink) {
-                if let Some(t) = $crate::Engine::taps(self) {
-                    t.subscribe(sink);
-                }
-            }
             fn prewarm_programs(&mut self, regs: &[$crate::ProgramRegistration]) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
                 $crate::Engine::programs(self)
@@ -770,15 +751,11 @@ macro_rules! impl_device_driver_for_engine {
             fn register_program(
                 &mut self,
                 reg: &$crate::ProgramRegistration,
-            ) -> $crate::Result<($crate::ProgramId, $crate::FireFacts)> {
+            ) -> $crate::Result<$crate::ProgramId> {
                 let k = $crate::Engine::kind(self);
-                let id = $crate::Engine::programs(self)
+                $crate::Engine::programs(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "register_program"))?
-                    .register(reg)?;
-                let fire_facts = $crate::Engine::programs_ref(self)
-                    .and_then(|p| p.fire_facts(id, &$crate::BindExtents::default()).ok())
-                    .unwrap_or_default();
-                Ok((id, fire_facts))
+                    .register(reg)
             }
             fn close_program(&mut self, id: $crate::ProgramId) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
@@ -809,7 +786,7 @@ macro_rules! impl_device_driver_for_engine {
                     .ok_or_else(|| $crate::Error::unsupported(k, "bind_instance"))?
                     .bind(binding)
             }
-            fn close_instance(&mut self, id: $crate::InstanceId) -> $crate::Result<u64> {
+            fn close_instance(&mut self, id: $crate::InstanceId) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
                 $crate::Engine::programs(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "close_instance"))?
@@ -826,6 +803,12 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::programs(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "register_adapter"))?
                     .adapter(reg)
+            }
+            fn lay(&mut self, fills: &[$crate::Fill]) -> $crate::Result<()> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::programs(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "lay"))?
+                    .lay(fills)
             }
             fn ring_facts(&self, reg: &$crate::ChannelRegistration) -> $crate::Result<Option<$crate::RingFacts>> {
                 match $crate::Engine::channels_ref(self) {

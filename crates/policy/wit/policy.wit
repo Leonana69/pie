@@ -1,4 +1,4 @@
-package pie:policy@0.2.0;
+package pie:policy@0.7.0;
 
 /// What a policy exports.
 interface policy {
@@ -30,7 +30,6 @@ world cluster {
     import terminate;
     import placement-workers;
     import placement-helpers;
-    import replication-workers;
     import share-groups;
     import memory-budgets;
 

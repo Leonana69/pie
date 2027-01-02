@@ -19,7 +19,7 @@ use inferlet::latent::prelude::*;
 use inferlet::preview::Preview;
 use inferlet::serve::SseStream;
 
-use crate::Failed;
+use crate::{Drawn, Failed};
 
 /// A request's stream: begun with its first event, so that whatever is
 /// refused before it is a plain answer of its own status.
@@ -140,16 +140,13 @@ impl Stream {
         Ok(())
     }
 
-    /// Ends with the pictures drawn, of `size`.
-    pub fn finish(
-        mut self,
-        pngs: &[Vec<u8>],
-        size: (u32, u32),
-        trace: Option<Trace>,
-    ) -> std::result::Result<Response, Response> {
-        let trace = (trace.map(serde_json::to_value).transpose()).map_err(|e| e.to_string())?;
-        for (at, png) in pngs.iter().enumerate() {
-            let mut event = self.events.completed(png, size, at as u32);
+    /// Ends with the pictures `drawn`, at the request's `seed`.
+    pub fn finish(mut self, drawn: &Drawn, seed: u32) -> std::result::Result<Response, Response> {
+        let trace = (drawn.trace.as_ref()).map(serde_json::to_value);
+        let trace = trace.transpose().map_err(|e| e.to_string())?;
+        for (at, png) in drawn.pngs.iter().enumerate() {
+            let mut event = self.events.completed(png, drawn.size, at as u32);
+            event["seed"] = seed.into();
             if let Some(trace) = &trace {
                 event["trace"] = trace.clone();
             }

@@ -72,8 +72,6 @@ pub struct Context {
     ordinal: i32,
     stream: *mut c_void,
     notify: *mut c_void,
-    /// Where taps read pages out, behind the layers that wrote them.
-    tap: *mut c_void,
     /// Where kv pages move between the device and the host tier, beside
     /// the fires: a move waits on the fires that wrote its pages, and a fire
     /// on the moves that hold its own.
@@ -151,22 +149,9 @@ impl Context {
                     });
                 }
 
-                let mut tap: rt::cudaStream_t = core::ptr::null_mut();
-                let status = rt::cudaStreamCreateWithFlags(&raw mut tap, 1);
-                if status != rt::cudaError::cudaSuccess {
-                    let _ = rt::cudaStreamDestroy(notify);
-                    give_blas(ordinal, handle.cast());
-                    destroy_stream(ordinal, stream.cast());
-                    return Err(Fault::Device {
-                        call: "cudaStreamCreateWithFlags",
-                        code: status as i32,
-                    });
-                }
-
                 let mut swap: rt::cudaStream_t = core::ptr::null_mut();
                 let status = rt::cudaStreamCreateWithFlags(&raw mut swap, 1);
                 if status != rt::cudaError::cudaSuccess {
-                    let _ = rt::cudaStreamDestroy(tap);
                     let _ = rt::cudaStreamDestroy(notify);
                     give_blas(ordinal, handle.cast());
                     destroy_stream(ordinal, stream.cast());
@@ -178,7 +163,6 @@ impl Context {
 
                 let stream: *mut c_void = stream.cast();
                 let notify: *mut c_void = notify.cast();
-                let tap: *mut c_void = tap.cast();
                 let swap: *mut c_void = swap.cast();
                 let cublas: *mut c_void = handle.cast();
                 let slabs = Slabs::open();
@@ -226,7 +210,6 @@ impl Context {
                     ordinal,
                     stream,
                     notify,
-                    tap,
                     swap,
                     cublas,
                     ctx,
@@ -272,11 +255,6 @@ impl Context {
     #[must_use]
     pub fn notify_stream(&self) -> *mut c_void {
         self.notify
-    }
-
-    #[must_use]
-    pub fn tap_stream(&self) -> *mut c_void {
-        self.tap
     }
 
     #[must_use]
@@ -458,38 +436,20 @@ impl Context {
         self.capability
     }
 
+    /// Waits until what each of its streams holds now has landed.
     pub fn synchronize(&self) -> Result<()> {
-        #[cfg(feature = "device")]
-        {
-            // SAFETY: the handles are live for this context's lifetime.
-            unsafe {
-                check(
-                    "cudaStreamSynchronize",
-                    crate::device::rt::cudaStreamSynchronize(self.stream.cast()),
-                )?;
-                check(
-                    "cudaStreamSynchronize",
-                    crate::device::rt::cudaStreamSynchronize(self.swap.cast()),
-                )?;
-                check(
-                    "cudaStreamSynchronize",
-                    crate::device::rt::cudaStreamSynchronize(self.tap.cast()),
-                )?;
-                check(
-                    "cudaStreamSynchronize",
-                    crate::device::rt::cudaStreamSynchronize(self.notify.cast()),
-                )
-            }
-        }
-        #[cfg(not(feature = "device"))]
-        {
-            Err(Fault::Runtimeless)
-        }
+        [self.stream, self.swap, self.notify]
+            .into_iter()
+            .try_for_each(sync)
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
+        #[cfg(feature = "device")]
+        if crate::device::silence::standing() {
+            return;
+        }
         #[cfg(feature = "device")]
         {
             // SAFETY: the shell is being torn down, so nothing else holds
@@ -512,7 +472,6 @@ impl Drop for Context {
                     destroy_stream(self.ordinal, self.stream);
                 }
                 crate::device::held::destroy_unadopted_stream(self.notify);
-                crate::device::held::destroy_unadopted_stream(self.tap);
                 crate::device::held::destroy_unadopted_stream(self.swap);
             }
         }
@@ -587,11 +546,18 @@ pub fn host_fn_on(stream: *mut c_void, work: Box<dyn FnOnce() + Send + 'static>)
 
         #[cfg(windows)]
         host_runner::start();
+        let ordinal = current()?;
+        if let Some(lost) = crate::device::health::lost(ordinal, "cudaLaunchHostFunc") {
+            return Err(lost);
+        }
+        let owed = crate::device::silence::owe(ordinal);
+        let work: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            owed.landed();
+            drop(owed);
+            work();
+        });
         let carried: *mut Box<dyn FnOnce() + Send + 'static> = Box::into_raw(Box::new(work));
-        let mut device = 0i32;
-        // SAFETY: a live local the call only writes.
-        let _ = unsafe { rt::cudaGetDevice(&raw mut device) };
-        posted().push((device, carried as usize));
+        posted().push((ordinal, carried as usize));
         // SAFETY: carried is a live leaked allocation, reclaimed exactly
         // once — here on the failure path, or by whoever claims it from
         // `POSTED` (the trampoline, or `run_stranded`).
@@ -854,22 +820,9 @@ pub fn bind_thread(ordinal: i32) -> Result<()> {
     }
 }
 
+/// Waits until what `stream` holds now has landed.
 pub fn sync(stream: *mut c_void) -> Result<()> {
-    #[cfg(feature = "device")]
-    {
-        // SAFETY: the handle is the caller's, live for the call.
-        unsafe {
-            check(
-                "cudaStreamSynchronize",
-                crate::device::rt::cudaStreamSynchronize(stream.cast()),
-            )
-        }
-    }
-    #[cfg(not(feature = "device"))]
-    {
-        let _ = stream;
-        Err(Fault::Runtimeless)
-    }
+    crate::device::silence::stream(stream)
 }
 
 /// Destroys a context's compute stream, out of the reach of the memory held
@@ -947,6 +900,24 @@ fn give_blas(ordinal: i32, handle: *mut c_void) {
     BLAS.lock()
         .expect("blas lock poisoned")
         .push((ordinal, handle as usize));
+}
+
+/// `make`'s `bytes` of page-locked memory, asked again where the driver
+/// refuses it and the host has plenty ([`engine::reclaim::with_room`]).
+#[cfg(feature = "device")]
+pub(crate) fn pinned<T>(bytes: usize, make: impl FnMut() -> Result<T>) -> Result<T> {
+    let refused = crate::device::rt::cudaError::cudaErrorMemoryAllocation as i32;
+    let short = |fault: &Fault| matches!(fault, Fault::Device { code, .. } if *code == refused);
+    engine::reclaim::with_room("page-locked memory", bytes as u64, short, make).map_err(
+        |(fault, host)| match (fault, host) {
+            (Fault::Device { call, .. }, Some(host)) => Fault::Unpinned {
+                call,
+                need: bytes as u64,
+                host,
+            },
+            (fault, _) => fault,
+        },
+    )
 }
 
 #[cfg(feature = "device")]

@@ -11,7 +11,7 @@ pub mod wave;
 use std::collections::BTreeMap;
 
 use engine::channel::ChannelId;
-use engine::guest_claims::{Claims, Holder, Joined, PairClaim, Run};
+use engine::guest_claims::{Claims, Holder, PairClaim, Run};
 use engine::ports::Envelope;
 use engine::program::{InstanceId, ProgramId, ProgramRegistration};
 use eta_exec::{Boundaries, ExecPlan, Extents, Versions, adopt_launch_package_with};
@@ -98,7 +98,9 @@ impl Program {
         // sized by its bind's depth ([`Plane::pair_room`]), not here: one
         // program binds searches of many depths.
         let sink_planes = sink_only_channels(&self.plan.package);
-        let held = Held::of(&self.plan.package.channels, &sink_planes);
+        let held = Held::of(&self.plan.package.channels, &sink_planes, &|channel| {
+            read_by_its_host_alone(&self.plan, channel)
+        });
         if self.reads_scores() {
             held.with_scores(score_bytes)
         } else {
@@ -302,6 +304,8 @@ pub struct Plane {
     /// The most bytes one run of a guest's state holds: a segment's
     /// (`store::Pools::guest_state`); 0 where unbounded.
     run_bytes: u64,
+    /// The bytes guests' state may take of the pool ([`Plane::set_room`]).
+    room: u64,
     /// The engine's lane arenas, where a sampler's blocks meet
     /// ([`launch::Arenas`]): laid at load ([`Plane::set_arenas`]).
     arenas: launch::Arenas,
@@ -396,6 +400,26 @@ impl PairRoom {
         let fit = u32::try_from(place / self.flight.a_lane).unwrap_or(u32::MAX);
         PairRoom {
             lanes: self.lanes.min(fit).max(1),
+            ..self
+        }
+    }
+
+    /// This room, laid for the lanes whose tables take no more than an eighth
+    /// of the pool's `room` for guests (0: unstated), or no more than their
+    /// instance does, and one at least: laid for every lane of a flight, those
+    /// of one sentence of 24,000 samples a second took a pool it was alone in.
+    #[must_use]
+    pub fn beside(self, room: u64) -> PairRoom {
+        let share = room / 8;
+        if room == 0 || self.bytes() <= share || self.flight.a_lane == 0 {
+            return self;
+        }
+        let tables = share.saturating_sub(self.wave + self.flight.fixed);
+        let fit = tables.max(self.place_bytes()) / self.flight.a_lane;
+        PairRoom {
+            lanes: (self.lanes)
+                .min(u32::try_from(fit).unwrap_or(u32::MAX))
+                .max(1),
             ..self
         }
     }
@@ -521,6 +545,7 @@ impl Plane {
             fire_lanes: 0,
             fire_readouts: 0,
             run_bytes: 0,
+            room: 0,
             arenas: launch::Arenas::default(),
             score_bytes: 0,
             beam_bounds: (0, 1),
@@ -595,6 +620,11 @@ impl Plane {
         self.run_bytes = bytes;
     }
 
+    /// The bytes of the pool its guests' state may take, once it is fitted.
+    pub fn set_room(&mut self, bytes: u64) {
+        self.room = bytes;
+    }
+
     /// What a (program, extents) pair holds while bound ([`PairRoom`]):
     /// a flight of its most lanes, no more than a fire carries, and the
     /// wave's tables for a fire of the most lanes at the program's
@@ -602,19 +632,6 @@ impl Plane {
     /// and 136 more, a lane, and the room they are aligned in). A fire lays
     /// its wave's tables in one pair's room, the widest of those it
     /// carries: every lane of it names no more channels than that pair's.
-    /// Whether the (program, extents) pair's state is laid again at its
-    /// next fire; `None` where no instance of it ever bound. For a test.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pair_stale(&self, program_id: ProgramId, extents: Extents) -> Option<bool> {
-        self.programs
-            .get(&program_id)?
-            .batches
-            .iter()
-            .find(|batch| batch.extents == extents)
-            .map(|batch| batch.stale)
-    }
-
     pub fn pair_room(&self, program_id: ProgramId, extents: Extents) -> Result<PairRoom> {
         let program = self
             .programs
@@ -675,7 +692,8 @@ impl Plane {
             lanes: flight.max_lanes.min(fire_lanes).min(readable).max(1),
             wave: (lane * u64::from(fire_lanes) + fixed).next_multiple_of(launch::SPAN_ALIGN),
         }
-        .within(self.run_bytes))
+        .within(self.run_bytes)
+        .beside(self.room))
     }
 
     /// What [`Plane::pair_room`] holds: each instance's scratch, its
@@ -995,8 +1013,6 @@ impl Plane {
                 scores,
                 scratch,
                 resident,
-                parked: false,
-                kept: false,
             },
         );
         Ok(id)
@@ -1021,61 +1037,38 @@ impl Plane {
             engine::guest_claims::say(
                 "cuda: an evacuation's rebase claims every live instance where it lies now",
                 format_args!(
-                    "instances={} parked={:?} kept={:?} closing={:?}",
+                    "instances={} closing={:?}",
                     self.instances.len(),
-                    self.instances
-                        .iter()
-                        .filter(|(_, bound)| bound.parked)
-                        .map(|(id, _)| id.0)
-                        .collect::<Vec<_>>(),
-                    self.instances
-                        .iter()
-                        .filter(|(_, bound)| bound.kept)
-                        .map(|(id, _)| id.0)
-                        .collect::<Vec<_>>(),
                     self.closing.iter().map(|id| id.0).collect::<Vec<_>>(),
                 ),
             );
         }
         for (id, bound) in &self.instances {
-            // A parked instance that shed its state holds nothing here
-            // (`engine::Rebind::Parked`): repointed and claimed at its
-            // rebind. One whose park kept its tables and rings in place
-            // holds them, where the evacuation moved them. A closing one is
-            // repointed and claims nothing.
-            if bound.parked && !bound.kept {
-                continue;
-            }
+            // A closing one is repointed and claims nothing.
             let Some(program) = self.programs.get(&bound.program_id) else {
                 continue;
             };
             let held = program.held(self.score_bytes, self.beam_bounds);
             let place = bound.slots.place(&held, span)?;
-            // A kept park's scratch went back with its park: nothing of it
-            // is repointed until its rebind names fresh room.
             // Its place is its resident state (a beam group's), then its
             // scratch: both repointed where the evacuation moved them.
-            let scratch = if bound.parked {
-                None
-            } else {
-                let room = program.bound_room(bound.session.extents())?;
-                let piece = piece_at(&bound.slots.scratch, room.place_bytes(), span)?;
-                Some((piece, room.place_bytes(), room.lay(piece)))
-            };
+            let room = program.bound_room(bound.session.extents())?;
+            let scratch = piece_at(&bound.slots.scratch, room.place_bytes(), span)?;
             if !self.closing.contains(id) {
-                let runs = match scratch {
-                    Some((scratch, bytes, _)) => {
-                        own_runs(&held, &place, &bound.slots.scratch, scratch, bytes)
-                    }
-                    None => own_runs(&held, &place, &engine::ScratchPlace::None, 0, 0),
-                };
+                let runs = own_runs(
+                    &held,
+                    &place,
+                    &bound.slots.scratch,
+                    scratch,
+                    room.place_bytes(),
+                );
                 moved.push((Holder::Instance(id.0), runs));
             }
             let cells = bound.session.ring_cells(&place)?;
             instances.push(Rebased {
                 id: *id,
                 scores: held.score_at.map(|at| place.instance + at),
-                laid: scratch.map(|(_, _, laid)| laid),
+                laid: room.lay(scratch),
                 place,
                 cells,
             });
@@ -1083,12 +1076,10 @@ impl Plane {
         let live: Vec<(ProgramId, Extents)> = self
             .instances
             .values()
-            .filter(|bound| !bound.parked)
             .map(|bound| (bound.program_id, bound.session.extents()))
             .collect();
-        // Every bound pair's base where the evacuation left its runs, its
-        // members parked or not: a member that binds or comes back at the
-        // same taking finds its tables laid where its runs lie now, never at
+        // Every bound pair's base where the evacuation left its runs: a
+        // member that binds at the same taking finds its tables laid where its runs lie now, never at
         // bytes the move handed on. A pair none live holds may lie in slots
         // given back; where they no longer resolve, it is laid again at the
         // next bind that names them.
@@ -1153,10 +1144,7 @@ impl Plane {
             };
             bound.move_scores(planned.scores, score_bytes);
             bound.session.rebase_to(&planned.place, planned.cells);
-            if let Some((resident, scratch)) = planned.laid {
-                bound.resident = resident;
-                bound.scratch = scratch;
-            }
+            (bound.resident, bound.scratch) = planned.laid;
         }
         for (program_id, at, base) in rebase.batches {
             let Some(batch) = self
@@ -1177,174 +1165,6 @@ impl Plane {
                 batch.stale = true;
             }
         }
-    }
-
-    /// Instance `id`'s process parked (`engine::Rebind::Parked`): nothing
-    /// of it is repointed or fired until [`Self::rebind`] names where it
-    /// lies, and it claims only its tables and rings, where they stayed in
-    /// place (`kept`), its scratch and its share of its pair given back.
-    pub fn park(&mut self, id: InstanceId, kept: bool, span: Span<'_>) -> Result<()> {
-        let bound = self
-            .instances
-            .get_mut(&id)
-            .ok_or_else(|| Fault::program("program::plane", format!("no instance {id}")))?;
-        let runs = match (kept, self.programs.get(&bound.program_id)) {
-            (true, Some(program)) => {
-                let held = program.held(self.score_bytes, self.beam_bounds);
-                let place = bound.slots.place(&held, span)?;
-                own_runs(&held, &place, &engine::ScratchPlace::None, 0, 0)
-            }
-            _ => Vec::new(),
-        };
-        if engine::guest_claims::saying() {
-            engine::guest_claims::say(
-                "cuda: park",
-                format_args!(
-                    "instance={} kept={} was_parked={} was_kept={} instance_refs={:?}",
-                    id.0, kept, bound.parked, bound.kept, bound.slots.instance,
-                ),
-            );
-        }
-        self.claims.park(id.0, &runs);
-        bound.parked = true;
-        bound.kept = kept;
-        Ok(())
-    }
-
-    /// Instance `id`'s items lie in `slots` now, where the runtime copied
-    /// them (`Programs::rebind`).
-    pub fn rebind(
-        &mut self,
-        id: InstanceId,
-        slots: Slots,
-        span: Span<'_>,
-        stream: *mut core::ffi::c_void,
-    ) -> Result<()> {
-        let bound = self
-            .instances
-            .get_mut(&id)
-            .ok_or_else(|| Fault::program("program::plane", format!("no instance {id}")))?;
-        let program = self.programs.get(&bound.program_id).ok_or_else(|| {
-            Fault::program("program::plane", format!("instance {id}'s program is gone"))
-        })?;
-        // Every address the new slots lie at, before anything changes: a
-        // rebind refused here leaves the instance as it stood, never half
-        // pointed at the new slots and half at the old.
-        let held = program.held(self.score_bytes, self.beam_bounds);
-        let place = slots.place(&held, span)?;
-        let scores = held.score_at.map(|at| place.instance + at);
-        let extents = bound.session.extents();
-        let program_id = bound.program_id;
-        let room = program.bound_room(extents)?;
-        let scratch_piece = piece_at(&slots.scratch, room.place_bytes(), span)?;
-        // Its place where the runtime copied it, its resident state's bytes
-        // with it; its scratch past them is dead and cleared.
-        let (resident, scratch) = room.lay(scratch_piece);
-        let scratch_at = scratch_piece + room.resident_bytes();
-        // The pair's state where the rebind names it: fresh room, whether
-        // or not where it lay before, since what another item wrote there
-        // meanwhile is staged over.
-        let pair_base = piece_at(&slots.pair, room.bytes(), span)?;
-        // The instance's own state claimed where the rebind names it, before
-        // a byte there is cleared or a ring pointed there: onto another live
-        // instance's is refused by name, the instance as it stood. Its pair's
-        // state is its group's: joined as it stands, laid anew at a new
-        // taking, and never moved by this member alone while another is
-        // bound on it. One closed while a fire of it flies holds nothing.
-        let own = own_runs(
-            &held,
-            &place,
-            &slots.scratch,
-            scratch_piece,
-            room.place_bytes(),
-        );
-        if engine::guest_claims::saying() {
-            engine::guest_claims::say(
-                "cuda: rebind claims",
-                format_args!(
-                    "instance={} was_parked={} was_kept={} closing={} instance_refs={:?} pair_generation={}",
-                    id.0,
-                    bound.parked,
-                    bound.kept,
-                    self.closing.contains(&id),
-                    slots.instance,
-                    slots.pair_generation,
-                ),
-            );
-        }
-        let fresh_pair = if self.closing.contains(&id) {
-            false
-        } else if slots.pair == engine::ScratchPlace::None {
-            self.claims.claim(id.0, &own)?;
-            false
-        } else {
-            let pair = self
-                .programs
-                .get(&program_id)
-                .and_then(|program| {
-                    program
-                        .batches
-                        .iter()
-                        .find(|batch| batch.extents == extents)
-                })
-                .map(|batch| batch.claim)
-                .ok_or_else(|| {
-                    Fault::program(
-                        "program::plane",
-                        format!("instance {id}'s pair at {extents:?} is gone"),
-                    )
-                })?;
-            let joined = self.claims.claim_with_pair(
-                id.0,
-                &own,
-                &PairClaim {
-                    pair,
-                    taking: slots.pair_generation,
-                    runs: vec![device_run(pair_base, room.bytes())],
-                },
-            )?;
-            joined == Joined::Fresh
-        };
-        // The scratch is fresh room, and the pair's where it is laid anew:
-        // another owner's bytes until cleared, on the stream, behind the
-        // fires before and ahead of every one after. The pair's state the
-        // group holds as it stands is not cleared under its other members.
-        let mut clears = vec![(&slots.scratch, scratch_at, room.instance_bytes())];
-        if fresh_pair {
-            clears.push((&slots.pair, pair_base, room.bytes()));
-        }
-        clear_state(&clears, stream)?;
-        // The rings move ring by ring: one refused partway leaves the
-        // instance between its old slots and its new, and it is failed by
-        // name, never fired so.
-        if let Err(fault) = bound.session.rebase(&place) {
-            bound.session.poison();
-            return Err(Fault::program(
-                "program::plane",
-                format!(
-                    "instance {id}'s rings could not all be rebound, and it is failed: {fault}"
-                ),
-            ));
-        }
-        bound.move_scores(scores, self.score_bytes);
-        bound.scratch = scratch;
-        bound.resident = resident;
-        bound.slots = slots;
-        bound.parked = false;
-        bound.kept = false;
-        let pair = bound.slots.pair.clone();
-        let generation = bound.slots.pair_generation;
-        let batch = self
-            .programs
-            .get_mut(&program_id)
-            .expect("found above")
-            .bound_batch(extents)
-            .expect("its room was found above");
-        batch.base = pair_base;
-        batch.pair = pair;
-        batch.generation = generation;
-        batch.stale = true;
-        Ok(())
     }
 
     pub fn envelope(&self, id: InstanceId) -> Result<Option<Envelope>> {
@@ -1547,15 +1367,6 @@ impl Plane {
         let bound = instances
             .get_mut(&id)
             .ok_or_else(|| Fault::program("program::plane", format!("no instance {id}")))?;
-        if bound.parked {
-            return Err(Fault::program(
-                "program::plane",
-                format!(
-                    "instance {id} is fired while parked: its slots are another owner's until a \
-                     rebind names where it lies"
-                ),
-            ));
-        }
         let program_id = bound.program_id;
         let program = programs.get(&program_id).ok_or_else(|| {
             Fault::program(
@@ -1716,8 +1527,9 @@ impl Plane {
         // flight and fire of it, and rewritten from the host each flight:
         // they are safe only because each flight's restage, launches and
         // reads run in order on one stream that `Fan::join` orders before
-        // main's next wave. A flight captured into a graph would replay
-        // against whatever the tables hold at replay, a later flight's rows.
+        // the main stream's next wave. A flight captured into a graph would
+        // replay against whatever the tables hold at replay, a later
+        // flight's rows.
         // Refused by name rather than raced.
         if crate::device::alloc::is_capturing(stream) {
             return Err(Fault::program(
@@ -1882,13 +1694,7 @@ impl Plane {
         if engine::guest_claims::saying() {
             engine::guest_claims::say(
                 "cuda: close releases",
-                format_args!(
-                    "instance={} parked={} kept={} airborne={}",
-                    id.0,
-                    bound.parked,
-                    bound.kept,
-                    bound.session.airborne(),
-                ),
+                format_args!("instance={} airborne={}", id.0, bound.session.airborne(),),
             );
         }
         self.claims.release(id.0);
@@ -1963,14 +1769,6 @@ struct Bound {
     /// ([`PairRoom::lay`], [`PairRoom::resident_bytes`]): 0 where it keeps
     /// none.
     resident: u64,
-    /// Its process parked (`engine::Rebind::Parked`): its slots are
-    /// another owner's until a rebind names where it lies, so nothing of
-    /// it is repointed or fired meanwhile.
-    parked: bool,
-    /// Its park kept its tables and rings in place (`Rebind::Parked {
-    /// kept }`): they stay claimed, and an evacuation moves them, claim and
-    /// rings, as a live instance's.
-    kept: bool,
 }
 
 impl Bound {
@@ -2009,9 +1807,8 @@ struct Rebased {
     place: launch::Place,
     cells: Vec<u64>,
     scores: Option<u64>,
-    /// Where its resident state and its scratch lie ([`PairRoom::lay`]):
-    /// `None` for a kept park, its place gone back with its park.
-    laid: Option<(u64, u64)>,
+    /// Where its resident state and its scratch lie ([`PairRoom::lay`]).
+    laid: (u64, u64),
 }
 
 /// The address of a guest item of the stated bytes, where it lies now
@@ -2041,8 +1838,7 @@ pub struct Slots {
 /// span is asked for an item of no slots (a plane with no pool lends one;
 /// a pool refuses it by name).
 /// Zeroes each `(place, address, bytes)` of a guest's state on `stream`:
-/// room that changed owner (a bind's scratch, an unpark's fresh room, a
-/// pair's new taking), never per fire. A place of none holds nothing.
+/// room that changed owner (a bind's scratch, a pair's new taking), never per fire. A place of none holds nothing.
 fn clear_state(
     clears: &[(&engine::ScratchPlace, u64, u64)],
     stream: *mut core::ffi::c_void,
@@ -2076,6 +1872,19 @@ fn piece_at(place: &engine::ScratchPlace, bytes: u64, span: Span<'_>) -> Result<
             )),
         },
     }
+}
+
+/// Whether a put of `channel` is read by the host's mirror of it and nothing
+/// on the device, one put at a time: a fire copies the cell to the mirror
+/// before it ends, and the next put waits for the host to take it, so the
+/// device keeps one cell of it.
+fn read_by_its_host_alone(plan: &ExecPlan, channel: u32) -> bool {
+    let package = &plan.package;
+    (package.channels.get(channel as usize)).is_some_and(|declared| {
+        declared.host_role == eta_ir::container::HostRole::Reader && declared.capacity <= 1
+    }) && !plan.ops_read_channel(channel)
+        && !package.inputs.contains(&channel)
+        && !(package.ports.iter()).any(|port| !port.is_const && port.channel == channel)
 }
 
 /// The device-address runs an instance's own state takes at `place`: its
@@ -2290,6 +2099,25 @@ mod tests {
         // and a load stating no run, every pair
         let wide = room(26_215_635, 39_321_856, 205_056);
         assert_eq!(wide.within(0), wide);
+    }
+
+    /// One sentence's sound, 48,000 samples read out a row each, was laid for 64
+    /// lanes, 25 MB, in a pool of 88 MB: it takes a few, and all of them of a
+    /// pool that spares them; a sampler's small tables keep every lane.
+    #[test]
+    fn a_pair_leaves_its_pool_to_its_instances() {
+        const MIB: u64 = 1 << 20;
+        let sound = room(48_000 * super::launch::ROW_BYTES, 48_000 * 4, 94_464);
+        assert!(sound.bytes() > 11 * MIB);
+        let small = sound.beside(88 * MIB);
+        assert!(small.lanes >= 1 && small.bytes() <= 11 * MIB, "{small:?}");
+        assert_eq!(sound.beside(8 << 30), sound);
+        assert_eq!(sound.beside(0), sound);
+        // (a sound of 24 s: a lane at least, whatever the pool)
+        let long = room(576_000 * super::launch::ROW_BYTES, 576_000 * 4, 94_464);
+        assert_eq!(long.beside(30 * MIB).lanes, 1);
+        let sampler = room(338, 768, 94_464);
+        assert_eq!(sampler.beside(88 * MIB), sampler);
     }
 
     /// A clip's decode reading out two 256-pixel tiles of 25 frames a fire

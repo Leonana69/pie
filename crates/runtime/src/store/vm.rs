@@ -102,6 +102,10 @@ struct VmState {
     /// Idle ids their retention lets on the host, still to be stated so
     /// ([`VmTracker::note_movable`]).
     movable: HashSet<(PageKind, u32)>,
+    /// Put out before the shard placed them ([`leave_unplaced`]): nothing
+    /// was written there and the shard knows none, so what brings them back
+    /// allocates them.
+    unplaced: HashSet<(PageKind, u32)>,
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
@@ -118,6 +122,18 @@ impl VmState {
     /// Whether anything waits for a flush.
     fn pending(&self) -> bool {
         !self.ops.is_empty() || !self.movable.is_empty()
+    }
+
+    /// The queue as a flush sends it. Read here and not as a page is put out:
+    /// a flush under way has the allocation then, and brings it back refused.
+    /// `read`: the put out kv pages the fire it goes ahead of names.
+    fn take_ops(&mut self, read: &[u32]) -> Vec<ShardMutation> {
+        let mut ops = std::mem::take(&mut self.ops);
+        for (kind, id) in leave_unplaced(&mut ops, read) {
+            self.idle_set_mut(kind).remove(id);
+            self.unplaced.insert((kind, id));
+        }
+        ops
     }
 
     #[inline]
@@ -175,6 +191,196 @@ fn cancel_freed_allocs(ops: &mut Vec<ShardMutation>) {
                 if pages.is_empty()
         )
     });
+}
+
+/// Makes a `FreePages` of the `UnpinPages(Preserve)` in `ops` of what they
+/// allocate and nothing else in them names, and answers those: put out before
+/// it was placed, a chat's prompt was asked room for ahead of the release that
+/// would give it, and every flush was refused for chats that were away. The
+/// allocation goes in [`cancel_freed_allocs`]; the free stays, for a refused
+/// batch may have placed the page, and is nothing to a shard that has not.
+///
+/// What a copy here writes or reads stays, its content being kept, and so
+/// does what the fire at hand names (`read`). Any other step queued to write
+/// there holds its set's lease, and the set is not put out before that is
+/// back; what a running set reads too, or a pin holds, is not put out at all
+/// ([`crate::store::kv::KvStore::vm_suspend`]).
+fn leave_unplaced(ops: &mut Vec<ShardMutation>, read: &[u32]) -> HashSet<(PageKind, u32)> {
+    let mut fresh: HashSet<(PageKind, u32)> = HashSet::new();
+    let mut left: HashSet<(PageKind, u32)> = HashSet::new();
+    let mut at = 0;
+    while at < ops.len() {
+        let mut free = None;
+        match &mut ops[at] {
+            ShardMutation::AllocPages { kind, pages } => {
+                let ids = pages.iter().map(|&id| (*kind, id));
+                fresh.extend(ids.filter(|(kind, id)| *kind != PageKind::Kv || !read.contains(id)));
+            }
+            ShardMutation::UnpinPages {
+                kind,
+                pages,
+                mode: UnpinMode::Preserve,
+            } => {
+                let (gone, stay) = (pages.iter()).partition(|&&id| fresh.remove(&(*kind, id)));
+                *pages = stay;
+                let gone: Vec<u32> = gone;
+                left.extend(gone.iter().map(|&id| (*kind, id)));
+                free = (!gone.is_empty()).then_some(ShardMutation::FreePages {
+                    kind: *kind,
+                    pages: gone,
+                });
+            }
+            ShardMutation::UnpinPages { kind, pages, .. }
+            | ShardMutation::PinPages { kind, pages }
+            | ShardMutation::FreePages { kind, pages } => {
+                // (let go since, the id may be another page's by now)
+                for &id in pages.iter() {
+                    fresh.remove(&(*kind, id));
+                    left.remove(&(*kind, id));
+                }
+            }
+            ShardMutation::ClonePages { kind, pairs } => {
+                for id in pairs.iter().flat_map(|&(src, dst)| [src, dst]) {
+                    fresh.remove(&(*kind, id));
+                }
+            }
+            _ => {}
+        }
+        if let Some(free) = free {
+            ops.insert(at, free);
+            at += 1;
+        }
+        at += 1;
+    }
+    left
+}
+
+/// The records the lanes of `submission` read or write.
+fn records_of(submission: &FrameSubmission) -> HashSet<u32> {
+    let mut named = HashSet::new();
+    for lane in submission.steps.iter().flat_map(|step| &step.lanes) {
+        let pieces = lane.record.pieces().iter();
+        named.extend(pieces.flat_map(|(_, refs)| refs.iter().flatten()));
+        let landed = lane.rs_snapshots.iter().flat_map(|snap| &snap.fixed);
+        named.extend(landed.flat_map(|(_, ids)| ids));
+    }
+    named
+}
+
+/// The records among `units` (a pin's, a snapshot's), for the caller of a
+/// flush that names them ([`VmTracker::flush_pending_ops`]).
+pub fn records_among<'a>(units: impl IntoIterator<Item = (PageKind, &'a [u32])>) -> HashSet<u32> {
+    (units.into_iter())
+        .filter(|(kind, _)| *kind == PageKind::Record)
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect()
+}
+
+/// The records `ops` allocate that are not `named`, nor copied by another
+/// op: a later fire's, taken when its pass was submitted.
+fn unread_records(ops: &[ShardMutation], named: &HashSet<u32>) -> HashSet<u32> {
+    let mut unread: HashSet<u32> = HashSet::new();
+    for op in ops {
+        if let ShardMutation::AllocPages {
+            kind: PageKind::Record,
+            pages,
+        } = op
+        {
+            unread.extend(pages.iter().filter(|id| !named.contains(id)));
+        }
+    }
+    for op in ops {
+        if let ShardMutation::ClonePages {
+            kind: PageKind::Record,
+            pairs,
+        } = op
+        {
+            for (src, dst) in pairs {
+                unread.remove(src);
+                unread.remove(dst);
+            }
+        }
+    }
+    unread
+}
+
+/// `ops` without what they do to the `unread` records, and that, each in
+/// order.
+fn put_off(
+    ops: Vec<ShardMutation>,
+    unread: &HashSet<u32>,
+) -> (Vec<ShardMutation>, Vec<ShardMutation>) {
+    let (mut now, mut later) = (Vec::with_capacity(ops.len()), Vec::new());
+    for mut op in ops {
+        if let ShardMutation::AllocPages {
+            kind: PageKind::Record,
+            pages,
+        }
+        | ShardMutation::PinPages {
+            kind: PageKind::Record,
+            pages,
+        }
+        | ShardMutation::FreePages {
+            kind: PageKind::Record,
+            pages,
+        }
+        | ShardMutation::UnpinPages {
+            kind: PageKind::Record,
+            pages,
+            ..
+        } = &mut op
+        {
+            let (theirs, ours): (Vec<u32>, Vec<u32>) =
+                pages.iter().copied().partition(|id| unread.contains(id));
+            if !theirs.is_empty() {
+                *pages = theirs;
+                later.push(op.clone());
+                if ours.is_empty() {
+                    continue;
+                }
+                if let ShardMutation::AllocPages { pages, .. }
+                | ShardMutation::PinPages { pages, .. }
+                | ShardMutation::FreePages { pages, .. }
+                | ShardMutation::UnpinPages { pages, .. } = &mut op
+                {
+                    *pages = ours;
+                }
+            }
+        }
+        now.push(op);
+    }
+    (now, later)
+}
+
+/// Applies `ops`; refused room, again without the records they allocate that
+/// are not `named` ([`unread_records`]), whose ops are returned to wait for
+/// the caller that names them, and how many those are.
+fn apply_for(
+    engine: &mut ShardGroup,
+    ops: Vec<ShardMutation>,
+    named: &HashSet<u32>,
+) -> Result<(Vec<ShardMutation>, u64)> {
+    let unread = unread_records(&ops, named);
+    if unread.is_empty() {
+        engine.apply_vm_batch(ops)?;
+        return Ok((Vec::new(), 0));
+    }
+    match engine.apply_vm_batch(ops.clone()) {
+        Err(engine::Error::Exhausted { .. }) => {}
+        applied => return applied.map(|()| (Vec::new(), 0)),
+    }
+    let (mut now, later) = put_off(ops, &unread);
+    // What took ahead of the refused op stays on the shard: those of these
+    // that did give their room back, unwritten.
+    now.insert(
+        0,
+        ShardMutation::FreePages {
+            kind: PageKind::Record,
+            pages: unread.iter().copied().collect(),
+        },
+    );
+    engine.apply_vm_batch(now)?;
+    Ok((later, unread.len() as u64))
 }
 
 /// Splits out `FreePages` and `UnpinPages` for `(kind, id)` entries that do NOT
@@ -311,7 +517,6 @@ impl AskAgain {
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
-    pub(crate) release_idle: AtomicBool,
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
@@ -326,6 +531,10 @@ pub struct VmTracker {
     unpin_preserve_ops: AtomicU64,
     budget_ops: AtomicU64,
     last_budget_gen: AtomicU64,
+    /// The shard said what room its host has: its budget moves with it.
+    host_room_stated: AtomicBool,
+    /// A fire went to the shard since [`Self::idle`] was last asked.
+    fired: AtomicBool,
     state: Mutex<VmState>,
     /// Shared by every take of pages ([`take_pages`]), held alone across
     /// a guest take ([`guest_take`]): see there.
@@ -360,7 +569,6 @@ impl VmTracker {
     #[must_use]
     pub fn new(initial_max_fire_tokens: u32) -> Self {
         Self {
-            release_idle: AtomicBool::new(false),
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
@@ -370,6 +578,8 @@ impl VmTracker {
             unpin_preserve_ops: AtomicU64::new(0),
             budget_ops: AtomicU64::new(0),
             last_budget_gen: AtomicU64::new(0),
+            host_room_stated: AtomicBool::new(false),
+            fired: AtomicBool::new(false),
             state: Mutex::new(VmState::default()),
             take_gate: RwLock::new(()),
             guest_open: AtomicU32::new(0),
@@ -385,6 +595,12 @@ impl VmTracker {
     pub fn over(mut self, chunks: &engine::chunk::ChunkFacts) -> Self {
         self.rungs = Some(chunks.clone());
         self
+    }
+
+    /// Whether shape `id` is the load's kv list.
+    fn lists_kv(&self, id: engine::ShapeId) -> bool {
+        let list = self.rungs.as_ref().and_then(|facts| facts.kv_list());
+        list.is_some_and(|list| list.id == id)
     }
 
     /// The guest chunks open on the shard: read on the lane before a bind or
@@ -483,12 +699,6 @@ impl VmTracker {
         self.take_gate.read().unwrap()
     }
 
-    /// Number of `ShardMutation::UpdateBudget` transitions enacted from `policy::budgets`.
-    #[must_use]
-    pub fn budget_updates(&self) -> u64 {
-        self.budget_ops.load(Ordering::Relaxed)
-    }
-
     /// Registers a handler notified on every `EvictedDroppable` event (invalidates `KvStore` cache).
     pub fn set_eviction_handler(&self, handler: VmEvictionHandler) {
         self.state.lock().unwrap().eviction_handler = Some(handler);
@@ -521,6 +731,7 @@ impl VmTracker {
 
     /// Current active-pin debt (`pinned_pages.saturating_sub(target_capacity_pages)`).
     #[must_use]
+    #[cfg(test)]
     pub fn active_pin_debt(&self) -> u32 {
         let target = self.target_capacity_pages();
         if target == 0 {
@@ -533,6 +744,7 @@ impl VmTracker {
 
     /// Count of logical pages queued/flushed with `UnpinMode::Preserve`.
     #[must_use]
+    #[cfg(test)]
     pub fn unpin_preserve_count(&self) -> u64 {
         self.unpin_preserve_ops.load(Ordering::Relaxed)
     }
@@ -577,6 +789,11 @@ impl VmTracker {
         crate::scheduler::worker::room_freed();
         let mut s = self.state.lock().unwrap();
         self.remove_idle(&mut s, kind, ids);
+        if !s.unplaced.is_empty() {
+            for &id in ids {
+                s.unplaced.remove(&(kind, id));
+            }
+        }
         match s.ops.last_mut() {
             Some(ShardMutation::FreePages { kind: k, pages }) if *k == kind => {
                 pages.extend_from_slice(ids);
@@ -603,6 +820,17 @@ impl VmTracker {
         if !s.movable.is_empty() {
             self.has_pending.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether `id` is put out and was never placed: nothing reads it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_unplaced(&self, kind: PageKind, id: u32) -> bool {
+        self.state.lock().unwrap().unplaced.contains(&(kind, id))
+    }
+
+    #[cfg(test)]
+    pub fn stands_idle(&self, kind: PageKind, id: u32) -> bool {
+        (self.state.lock().unwrap().idle_set_mut(kind)).contains(id)
     }
 
     pub fn note_unpin(&self, kind: PageKind, ids: &[u32], mode: UnpinMode) {
@@ -764,25 +992,42 @@ impl VmTracker {
     }
 
     /// Flushes prior pending ops and then applies explicit `PinPages` ops
-    /// directly without leaving failed pins in the pending queue.
+    /// directly without leaving failed pins in the pending queue. What of
+    /// them was never placed is allocated, ahead of them; refused one, they
+    /// give that back, and it stays unplaced.
     pub fn apply_vm_pins(
         &self,
         engine: &mut ShardGroup,
-        pin_ops: Vec<ShardMutation>,
+        mut pin_ops: Vec<ShardMutation>,
     ) -> Result<()> {
         // Room asked for waits on no allocation queued: one may be short of it.
         if !matches!(pin_ops[..], [ShardMutation::BackMore { .. }]) {
-            let _ = self.flush_pending_ops(engine)?;
+            let pinned = pin_ops.iter().filter_map(|op| match op {
+                ShardMutation::PinPages { kind, pages } => Some((*kind, &pages[..])),
+                _ => None,
+            });
+            self.flush_pending_ops(engine, &records_among(pinned))?;
         }
         if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
         }
-        for op in pin_ops {
+        let anew = self.split_unplaced(&mut pin_ops);
+        let allocs = anew.iter().map(|(kind, pages)| ShardMutation::AllocPages {
+            kind: *kind,
+            pages: pages.clone(),
+        });
+        for op in allocs.chain(pin_ops) {
             let pinned = match &op {
                 ShardMutation::PinPages { kind, pages } => Some((*kind, pages.clone())),
                 _ => None,
             };
-            engine.apply_vm_batch(vec![op])?;
+            if let Err(error) = engine.apply_vm_batch(vec![op]) {
+                let frees = anew
+                    .into_iter()
+                    .map(|(kind, pages)| ShardMutation::FreePages { kind, pages });
+                engine.apply_vm_batch(frees.collect())?;
+                return Err(error);
+            }
             // A later kind may fail. Record this success so release can undo it.
             if let Some((kind, pages)) = pinned {
                 let mut s = self.state.lock().unwrap();
@@ -790,7 +1035,38 @@ impl VmTracker {
                 self.remove_idle(&mut s, kind, &pages);
             }
         }
+        if !anew.is_empty() {
+            let mut s = self.state.lock().unwrap();
+            for (kind, pages) in anew {
+                s.alloc_ops += pages.len() as u64;
+                for id in pages {
+                    s.unplaced.remove(&(kind, id));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Takes out of `pins` what was never placed, kind by kind.
+    fn split_unplaced(&self, pins: &mut Vec<ShardMutation>) -> Vec<(PageKind, Vec<u32>)> {
+        let s = self.state.lock().unwrap();
+        let mut anew = Vec::new();
+        if s.unplaced.is_empty() {
+            return anew;
+        }
+        pins.retain_mut(|op| {
+            let ShardMutation::PinPages { kind, pages } = op else {
+                return true;
+            };
+            let (new, stay): (Vec<u32>, Vec<u32>) =
+                (pages.iter()).partition(|&&id| s.unplaced.contains(&(*kind, id)));
+            *pages = stay;
+            if !new.is_empty() {
+                anew.push((*kind, new));
+            }
+            !pages.is_empty()
+        });
+        anew
     }
 
     /// Whether the device is to be asked again now for the segments it
@@ -805,6 +1081,12 @@ impl VmTracker {
 
     pub fn answered(&self) {
         self.ask_again.lock().unwrap().out = false;
+    }
+
+    /// Whether the pool ends short of what it was stated because the device
+    /// refused it a segment ([`engine::CapacityUpdate::refused_at`]).
+    pub fn device_refuses(&self) -> bool {
+        self.ask_again.lock().unwrap().refused_at.is_some()
     }
 
     /// Whether the device was asked and has not answered.
@@ -827,6 +1109,9 @@ impl VmTracker {
         let stated =
             u64::from(update.target_capacity_pages) | (u64::from(update.guest_chunks) << 32);
         self.guest_open.store(update.guest_open, Ordering::Release);
+        if update.host_room.is_some() {
+            self.host_room_stated.store(true, Ordering::Release);
+        }
         self.ask_again.lock().unwrap().stated(update.refused_at);
         let before = self.stated.swap(stated, Ordering::AcqRel);
         self.pinned_pages
@@ -863,6 +1148,12 @@ impl VmTracker {
     /// If `apply_vm_batch` fails (e.g. `Exhausted` on `PinPages`), all unsent
     /// queued ops, unpinned tracking state, and budget generation are restored
     /// cleanly so no allocation/unpin/free or budget transition is ever lost.
+    ///
+    /// A record is allocated as its pass is submitted, however many fires go
+    /// before it: refused room for one no lane of `submission` names, the
+    /// batch goes again without it, and it waits for its own fire. A clip's
+    /// decode, sent behind its denoiser's steps, would else have the next step
+    /// refused for a record the steps' own room is given back to.
     pub fn flush_before_fire(
         &self,
         engine: &mut ShardGroup,
@@ -871,6 +1162,7 @@ impl VmTracker {
         if !engine.supports_vm_memory() {
             return Ok(());
         }
+        self.fired.store(true, Ordering::Relaxed);
 
         let max_step_rows = submission
             .steps
@@ -896,7 +1188,6 @@ impl VmTracker {
         let (mut queued_ops, mut re_pinned, prev_budget_gen, prev_applied_budget, budget_update) = {
             let mut s = self.state.lock().unwrap();
             self.has_pending.store(false, Ordering::Release);
-            let ops = std::mem::take(&mut s.ops);
             let mut re_pin: Vec<u32> = Vec::new();
 
             // Detect prefix-cache hits or resumed preserved pages: any page in
@@ -911,7 +1202,11 @@ impl VmTracker {
                                 }
                             }
                         }
-                        for &page in &lane.reserve {
+                        // (the kv list's, whose pages the lanes' tables name)
+                        let copied = (lane.slot_copies.iter())
+                            .filter(|(id, _)| self.lists_kv(*id))
+                            .flat_map(|(_, pairs)| pairs.iter().map(|&[src, _]| src));
+                        for page in lane.reserve.iter().copied().chain(copied) {
                             if s.idle_unpinned_kv.remove(page) {
                                 re_pin.push(page);
                             }
@@ -922,6 +1217,8 @@ impl VmTracker {
                     self.has_idle_unpinned.store(false, Ordering::Release);
                 }
             }
+
+            let ops = s.take_ops(&re_pin);
 
             // What is still idle of the cache that may move down, behind
             // the unpins that left it so.
@@ -1071,7 +1368,11 @@ impl VmTracker {
             }
         }
 
-        if let Err(err) = engine.apply_vm_batch(mutations) {
+        let applied = apply_for(engine, mutations, &records_of(submission)).map(|(later, off)| {
+            n_alloc = n_alloc.saturating_sub(off);
+            self.put_back(later);
+        });
+        if let Err(err) = applied {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let said = SAID.fetch_add(1, Ordering::Relaxed);
             if said < 8 || said.is_power_of_two() {
@@ -1172,9 +1473,77 @@ impl VmTracker {
         Ok(())
     }
 
+    /// Whether the shard's budget moves with something no fire tells it: a
+    /// yield to the system's pressure, or its host's room. Where it does
+    /// not, an idle shard is left asleep.
+    fn budget_moves_alone(&self) -> bool {
+        let yields = (self.state.lock().unwrap().last_applied_budget)
+            .is_some_and(|(_, yield_ratio)| yield_ratio > 0.0);
+        yields || self.host_room_stated.load(Ordering::Acquire)
+    }
+
+    /// Whether no fire went since this was last asked: each looks at the
+    /// budget itself.
+    fn idle(&self) -> bool {
+        !self.fired.swap(false, Ordering::Relaxed)
+    }
+
+    /// What a fire does for the budget, with none to do it: the queued
+    /// unpins reach the shard (what a finished request left is idle there
+    /// only then), a budget a policy moved or a lapsed lease left is applied,
+    /// and the shard ticks ([`ShardMutation::TickBudget`]).
+    pub fn look_at_budget(&self, engine: &mut ShardGroup) -> Result<()> {
+        if !engine.supports_vm_memory() {
+            return Ok(());
+        }
+        // A need refused room here waits for its own fire; the budget is
+        // looked at all the same.
+        let flushed = self.flush_pending_ops(engine, &HashSet::new());
+        let mut ops = Vec::with_capacity(2);
+        let mut seen = self.last_budget_gen.load(Ordering::Acquire);
+        if crate::policy::budgets::needs_poll(seen) {
+            let mut s = self.state.lock().unwrap();
+            if let Some(eff) =
+                crate::policy::budgets::poll_change(&mut seen, &mut s.last_applied_budget)
+            {
+                ops.push(ShardMutation::UpdateBudget {
+                    device_bytes: eff.device_bytes,
+                    yield_ratio: eff.yield_ratio,
+                });
+                self.budget_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            self.last_budget_gen.store(seen, Ordering::Release);
+        }
+        ops.push(ShardMutation::TickBudget);
+        // A budget the shard could not come down to stands there, and its
+        // ticks try again.
+        engine.apply_vm_batch(ops)?;
+        flushed.map(|_| ())
+    }
+
+    /// Queues `ops` ahead of what was queued since they were taken.
+    fn put_back(&self, mut ops: Vec<ShardMutation>) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        ops.append(&mut s.ops);
+        s.ops = ops;
+        self.has_pending.store(true, Ordering::Release);
+    }
+
     /// Flushes any queued mutations immediately (without a `FrameSubmission`), e.g.
     /// after active-pin debt preemption enqueues `UnpinPages { mode: Preserve }`.
-    pub fn flush_pending_ops(&self, engine: &mut ShardGroup) -> Result<usize> {
+    ///
+    /// `named` are the records what follows the flush reads or writes: refused
+    /// room for another, a later fire's, it goes again without that one, which
+    /// waits as [`Self::flush_before_fire`] has it wait. One request's pin or
+    /// snapshot is not refused for a record another's decode waits on.
+    pub fn flush_pending_ops(
+        &self,
+        engine: &mut ShardGroup,
+        named: &HashSet<u32>,
+    ) -> Result<usize> {
         if !self.has_pending.load(Ordering::Acquire) || !engine.supports_vm_memory() {
             return Ok(0);
         }
@@ -1182,7 +1551,7 @@ impl VmTracker {
             let mut s = self.state.lock().unwrap();
             self.has_pending
                 .store(!s.movable.is_empty(), Ordering::Release);
-            std::mem::take(&mut s.ops)
+            s.take_ops(&[])
         };
         cancel_freed_allocs(&mut ops);
         let (reclaim, rest) = split_independent_reclaim(ops);
@@ -1192,13 +1561,12 @@ impl VmTracker {
         let count = ordered.len();
         if count > 0 {
             let backup = ordered.clone();
-            if let Err(err) = engine.apply_vm_batch(ordered) {
-                let mut s = self.state.lock().unwrap();
-                let mut restored = backup;
-                restored.append(&mut s.ops);
-                s.ops = restored;
-                self.has_pending.store(true, Ordering::Release);
-                return Err(err);
+            match apply_for(engine, ordered, named) {
+                Ok((later, _)) => self.put_back(later),
+                Err(err) => {
+                    self.put_back(backup);
+                    return Err(err);
+                }
             }
             self.state.lock().unwrap().flushed_batches += 1;
         }
@@ -1215,7 +1583,7 @@ impl VmTracker {
         }
         let reclaim = {
             let mut s = self.state.lock().unwrap();
-            let mut ops = std::mem::take(&mut s.ops);
+            let mut ops = s.take_ops(&[]);
             cancel_freed_allocs(&mut ops);
             let (reclaim, rest) = split_independent_reclaim(ops);
             s.ops = rest;
@@ -1259,6 +1627,7 @@ pub fn register_tracker(engine_idx: usize, tracker: Arc<VmTracker>) {
     trackers().write().unwrap().insert(engine_idx, tracker);
 }
 
+#[cfg(test)]
 pub fn unregister_tracker(engine_idx: usize) {
     trackers().write().unwrap().remove(&engine_idx);
 }
@@ -1287,9 +1656,8 @@ fn shared_line() -> String {
     let shared = shared.lock().unwrap();
     let room = shared.room();
     let line = format!(
-        "{room:?} used_state_chunks={} state_chunks_now={} records_available={}",
+        "{room:?} used_state_chunks={} records_available={}",
         shared.used_state_chunks(),
-        shared.state_chunks_now(),
         shared.records_available()
     );
     drop(shared);
@@ -1343,7 +1711,7 @@ pub fn guest_take<T>(
         return take(engine);
     };
     let _alone = t.take_gate.write().unwrap();
-    if let Err(error) = t.flush_pending_ops(engine) {
+    if let Err(error) = t.flush_pending_ops(engine, &HashSet::new()) {
         tracing::debug!(
             %error,
             engine_idx,
@@ -1356,11 +1724,15 @@ pub fn guest_take<T>(
     take(engine)
 }
 
-pub fn flush_pending_ops(engine_idx: usize, engine: &mut ShardGroup) -> Result<usize> {
+pub fn flush_pending_ops(
+    engine_idx: usize,
+    engine: &mut ShardGroup,
+    named: &HashSet<u32>,
+) -> Result<usize> {
     let Some(t) = tracker(engine_idx) else {
         return Ok(0);
     };
-    t.flush_pending_ops(engine)
+    t.flush_pending_ops(engine, named)
 }
 
 pub fn flush_reclaim_ops(engine_idx: usize, engine: &mut ShardGroup) -> Result<usize> {
@@ -1380,6 +1752,59 @@ pub fn apply_vm_pins(
     };
     t.apply_vm_pins(engine, ops)
 }
+
+pub fn look_at_budget(engine_idx: usize, engine: &mut ShardGroup) -> Result<()> {
+    let Some(t) = tracker(engine_idx) else {
+        return Ok(());
+    };
+    t.look_at_budget(engine)
+}
+
+/// Has `engine_idx`'s shards look at their budget while no fire does: each
+/// [`IDLE_LOOK`] where it moves by itself, else once a policy or a lease
+/// moves it. Ends with the load.
+pub(crate) fn watch_budget(engine_idx: usize) {
+    let Some(watched) = tracker(engine_idx).map(|t| Arc::downgrade(&t)) else {
+        return;
+    };
+    crate::rt::spawn(async move {
+        loop {
+            let current = || {
+                let t = watched.upgrade()?;
+                tracker(engine_idx)
+                    .is_some_and(|now| Arc::ptr_eq(&now, &t))
+                    .then_some(t)
+            };
+            let Some(t) = current() else { return };
+            let (seen, alone) = (
+                t.last_budget_gen.load(Ordering::Acquire),
+                t.budget_moves_alone(),
+            );
+            drop(t);
+            let moved = crate::policy::budgets::until_poll(seen);
+            if alone {
+                let _ = crate::rt::time::timeout(IDLE_LOOK, moved).await;
+            } else {
+                moved.await;
+            }
+            let Some(t) = current() else { return };
+            let idle = t.idle();
+            drop(t);
+            if !idle {
+                // The fires look; a move they have yet to see is theirs.
+                crate::rt::time::sleep(IDLE_LOOK).await;
+                continue;
+            }
+            if let Err(error) = crate::scheduler::look_at_budget(engine_idx).await {
+                tracing::warn!(engine = engine_idx, %error, "an idle engine could not look at its memory budget");
+                crate::rt::time::sleep(IDLE_LOOK).await;
+            }
+        }
+    });
+}
+
+/// How long an idle engine whose budget moves by itself leaves it unread.
+const IDLE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) fn reset() {
     trackers().write().unwrap().clear();
@@ -1411,6 +1836,79 @@ pub(crate) mod tests {
     struct RejectPinBackend {
         reject_pin: Arc<AtomicBool>,
         seen: Arc<Mutex<Vec<ShardMutation>>>,
+        /// The pages and records it has room for, and those that lie there:
+        /// what a batch took before the op refused stays, as a shard's does.
+        room: usize,
+        held: HashSet<(PageKind, u32)>,
+        card: Option<Arc<Mutex<Card>>>,
+    }
+
+    /// What a shard's card holds: an op takes all of its room or none, what
+    /// is unpinned lies below, and what never lay here is not pinned.
+    #[derive(Default)]
+    pub(crate) struct Card {
+        pub(crate) room: usize,
+        pub(crate) held: HashSet<(PageKind, u32)>,
+        pub(crate) below: HashSet<(PageKind, u32)>,
+    }
+
+    impl Card {
+        fn takes(&mut self, op: &ShardMutation) -> Result<()> {
+            let ids = |kind: PageKind, pages: &[u32]| -> Vec<_> {
+                pages.iter().map(|&id| (kind, id)).collect()
+            };
+            match op {
+                ShardMutation::AllocPages { kind, pages }
+                | ShardMutation::PinPages { kind, pages } => {
+                    let pin = matches!(op, ShardMutation::PinPages { .. });
+                    let mut new = ids(*kind, pages);
+                    new.retain(|id| !self.held.contains(id));
+                    if let Some(&(_, id)) = new.iter().find(|id| self.below.contains(id) != pin) {
+                        return Err(Error::NotResident { kind: "Kv", id });
+                    }
+                    if self.held.len() + new.len() > self.room {
+                        return Err(Error::Exhausted {
+                            resource: "kv_pages",
+                            wanted: 1,
+                            available: 0,
+                        });
+                    }
+                    self.below.retain(|id| !new.contains(id));
+                    self.held.extend(new);
+                }
+                ShardMutation::UnpinPages { kind, pages, .. } => {
+                    for id in ids(*kind, pages) {
+                        if self.held.remove(&id) {
+                            self.below.insert(id);
+                        }
+                    }
+                }
+                ShardMutation::FreePages { kind, pages } => {
+                    for id in ids(*kind, pages) {
+                        self.held.remove(&id);
+                        self.below.remove(&id);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    impl RejectPinBackend {
+        fn takes(&mut self, op: &ShardMutation) -> bool {
+            match op {
+                ShardMutation::AllocPages { kind, pages } => pages.iter().all(|&id| {
+                    self.held.contains(&(*kind, id))
+                        || self.held.len() < self.room && self.held.insert((*kind, id))
+                }),
+                ShardMutation::FreePages { kind, pages } => {
+                    self.held.retain(|(k, id)| k != kind || !pages.contains(id));
+                    true
+                }
+                _ => true,
+            }
+        }
     }
 
     impl Backend for RejectPinBackend {
@@ -1452,7 +1950,6 @@ pub(crate) mod tests {
                 },
                 ports: PortMask::NONE,
                 geometry: GeometryClass::Host,
-                kv_handle: None,
                 media_encode: false,
                 rs_verbs: false,
                 windowed_state: false,
@@ -1485,7 +1982,6 @@ pub(crate) mod tests {
                 device_facts: None,
                 readout_facts: ReadoutFacts::default(),
                 fire_ceiling: None,
-                tap_groups: None,
                 cover_fingerprint: None,
                 kernel_consensus_digest: None,
                 committed_covers: Vec::new(),
@@ -1497,8 +1993,8 @@ pub(crate) mod tests {
                 supports_channels: false,
                 channel_hold_policy: ChannelHoldPolicy::None,
                 supports_peers: false,
-                supports_taps: false,
                 supports_vm_memory: true,
+                vm_packs_records: false,
                 vm_swap_pages: 0,
                 vm_host_chunks: 0,
                 vm_disk_chunks: 0,
@@ -1508,14 +2004,20 @@ pub(crate) mod tests {
         fn apply(&mut self, ops: Vec<ShardMutation>) -> Result<ApplyAck> {
             let n = ops.len();
             for op in ops {
-                if self.reject_pin.load(Ordering::Acquire)
-                    && matches!(
-                        op,
-                        ShardMutation::PinPages {
-                            kind: PageKind::Kv,
-                            ..
-                        }
-                    )
+                if let Some(card) = &self.card {
+                    card.lock().unwrap().takes(&op)?;
+                } else if !self.takes(&op)
+                    || self.reject_pin.load(Ordering::Acquire)
+                        && matches!(
+                            op,
+                            ShardMutation::PinPages {
+                                kind: PageKind::Kv,
+                                ..
+                            } | ShardMutation::AllocPages {
+                                kind: PageKind::Record,
+                                ..
+                            }
+                        )
                 {
                     return Err(Error::Exhausted {
                         resource: "kv_pages",
@@ -1542,11 +2044,38 @@ pub(crate) mod tests {
     pub(crate) fn open_mock_vm_group(
         reject_pin: bool,
     ) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
+        open_mock_vm_group_of(reject_pin, usize::MAX)
+    }
+
+    fn open_mock_vm_group_of(
+        reject_pin: bool,
+        room: usize,
+    ) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
+        open_mock(reject_pin, room, None)
+    }
+
+    /// A shard over a card of `room` pages, and that card.
+    pub(crate) fn open_card(room: usize) -> (ShardGroup, Arc<Mutex<Card>>) {
+        let card = Arc::new(Mutex::new(Card {
+            room,
+            ..Card::default()
+        }));
+        (open_mock(false, 0, Some(Arc::clone(&card))).0, card)
+    }
+
+    fn open_mock(
+        reject_pin: bool,
+        room: usize,
+        card: Option<Arc<Mutex<Card>>>,
+    ) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
         let reject = Arc::new(AtomicBool::new(reject_pin));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut group = ShardGroup::solo(Shard::local(Box::new(RejectPinBackend {
             reject_pin: Arc::clone(&reject),
             seen: Arc::clone(&seen),
+            room,
+            held: HashSet::new(),
+            card,
         })));
         let req = LoadRequest {
             trace: poem_ir::Trace {
@@ -1556,10 +2085,9 @@ pub(crate) mod tests {
                 caches: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
-                whole_tokens: Vec::new(),
+                token_rows: Vec::new(),
                 patches: None,
                 ragged_axes: Vec::new(),
-                cover_hints: Vec::new(),
                 covers: Vec::new(),
                 values: Vec::new(),
                 nodes: Vec::new(),
@@ -1578,6 +2106,47 @@ pub(crate) mod tests {
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
+    }
+
+    /// With no fire, a look hands the shard what a finished request left
+    /// idle and then ticks its budget; a floor or a lease moved since is
+    /// applied first, once. An engine whose budget moves with nothing is not
+    /// looked at by the clock, and one that fires is left to its fires.
+    #[test]
+    fn an_idle_shard_looks_at_its_budget_with_no_fire() {
+        let _lock = crate::policy::budgets::TEST_LOCK.lock();
+        crate::policy::budgets::set_static_floor(None, 0.0);
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        tracker.note_alloc(PageKind::Kv, &[1, 2]);
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[1, 2]))
+            .unwrap();
+        assert!(!tracker.idle(), "it fired");
+        assert!(tracker.idle() && !tracker.budget_moves_alone());
+
+        crate::policy::budgets::set_static_floor(None, 1.0);
+        tracker.note_unpin(PageKind::Kv, &[1, 2], UnpinMode::Droppable);
+        for budgets in [1, 0] {
+            seen.lock().unwrap().clear();
+            tracker.look_at_budget(&mut engine).unwrap();
+            let seen = seen.lock().unwrap();
+            let at = |of: fn(&ShardMutation) -> bool| seen.iter().filter(|op| of(op)).count();
+            assert_eq!(
+                at(|op| matches!(op, ShardMutation::UnpinPages { .. })),
+                budgets
+            );
+            assert_eq!(
+                at(|op| matches!(op, ShardMutation::UpdateBudget { .. })),
+                budgets
+            );
+            assert!(matches!(seen.last(), Some(ShardMutation::TickBudget)));
+        }
+        assert!(tracker.budget_moves_alone() && tracker.idle());
+        crate::policy::budgets::set_static_floor(
+            None,
+            crate::policy::budgets::DEFAULT_STATIC_YIELD_RATIO,
+        );
     }
 
     /// While a need is short of a segment the device refused, it is asked at
@@ -1637,6 +2206,7 @@ pub(crate) mod tests {
                 lanes: vec![lane],
                 ..Step::default()
             }],
+            cleared: ::engine::fire::TOP_RUNG,
         }
     }
 
@@ -1755,7 +2325,7 @@ pub(crate) mod tests {
         store.settle(seq);
         let slots = store.slot_hashes(ws, 0, &[token; 16], 16).unwrap().unwrap();
         let keys = store.page_keys(ws, 0, &slots, 16).unwrap().unwrap();
-        store.seal_rows(ws, 0, &slots, 16).unwrap();
+        store.seal_rows(ws, 0, &slots, 16, &[]).unwrap();
         store.keep_checkpoint(ws, 1, None);
         store.release_working_set(ws, seq);
         (page, keys)
@@ -1829,6 +2399,212 @@ pub(crate) mod tests {
         assert_eq!(stated_movable(&seen), vec![page]);
     }
 
+    /// A fire goes though the pool has no room for a record a later fire
+    /// reads, which is asked for again until its own fire, and that one is
+    /// refused without it: a clip's decode, submitted behind 50 steps, had
+    /// the next step refused and the request failed (Wan2 1.3B under 20 GiB).
+    #[test]
+    fn a_later_fires_record_refuses_no_fire_before_it() {
+        let tracker = VmTracker::new(64);
+        let (mut engine, reject, seen) = open_mock_vm_group(true);
+        let record = [7];
+        let laid = |seen: &Mutex<Vec<ShardMutation>>| {
+            let alloc = ShardMutation::AllocPages {
+                kind: PageKind::Record,
+                pages: record.to_vec(),
+            };
+            seen.lock().unwrap().contains(&alloc)
+        };
+        tracker.note_alloc(PageKind::Kv, &[1]);
+        tracker.note_alloc(PageKind::Record, &record);
+        let step = fire_over(&[1]);
+        tracker.flush_before_fire(&mut engine, &step).unwrap();
+        tracker.flush_before_fire(&mut engine, &step).unwrap();
+        assert!(!laid(&seen));
+
+        let mut decode = fire_over(&[1]);
+        decode.steps[0].lanes[0].record = ::engine::fire::LaneRecord::Pieces(vec![(
+            ::engine::chunk::ShapeId(u32::MAX),
+            vec![[7, 7]],
+        )]);
+        assert!(tracker.flush_before_fire(&mut engine, &decode).is_err());
+        reject.store(false, Ordering::Release);
+        tracker.flush_before_fire(&mut engine, &decode).unwrap();
+        assert!(laid(&seen));
+    }
+
+    /// A chat put out before its pages and its record were placed asks no
+    /// room: they are allocated as it comes back, beside a pin of what did lie
+    /// on the card, and given back where that return is refused. What a flush
+    /// refused had placed of them goes too.
+    #[test]
+    fn what_a_chat_put_out_never_had_placed_is_allocated_as_it_returns() {
+        let (kv, record) = (PageKind::Kv, PageKind::Record);
+        let tracker = VmTracker::new(64);
+        let (mut engine, card) = open_card(4);
+        let flush = |engine: &mut ShardGroup| tracker.flush_pending_ops(engine, &HashSet::new());
+        let held = |ids: &[(PageKind, u32)]| {
+            let card = card.lock().unwrap();
+            assert_eq!(card.held, ids.iter().copied().collect());
+        };
+        tracker.note_alloc(kv, &[1]);
+        flush(&mut engine).unwrap();
+        // The record is placed and the pages behind it are not; a flush under
+        // way holds the allocations as the chat is put out.
+        tracker.note_alloc(record, &[7]);
+        tracker.note_alloc(kv, &[2, 3, 4]);
+        tracker.note_alloc(kv, &[9]);
+        let named = HashSet::from([7]);
+        assert!(tracker.flush_pending_ops(&mut engine, &named).is_err());
+        held(&[(kv, 1), (record, 7)]);
+        for (kind, ids) in [(kv, &[1, 2, 3, 4][..]), (record, &[7])] {
+            tracker.note_unpin(kind, ids, UnpinMode::Preserve);
+        }
+        flush(&mut engine).unwrap();
+        held(&[(kv, 9)]);
+        assert_eq!(card.lock().unwrap().below, HashSet::from([(kv, 1)]));
+
+        let back = || {
+            [(kv, &[1, 2, 3, 4][..]), (record, &[7])].map(|(kind, ids)| ShardMutation::PinPages {
+                kind,
+                pages: ids.to_vec(),
+            })
+        };
+        // Refused, at the record or at the pin behind it.
+        for room in [4, 5] {
+            card.lock().unwrap().room = room;
+            assert!(tracker.apply_vm_pins(&mut engine, back().to_vec()).is_err());
+            held(&[(kv, 9)]);
+            assert!(tracker.is_unplaced(kv, 2) && tracker.is_unplaced(record, 7));
+        }
+        card.lock().unwrap().room = 6;
+        tracker.apply_vm_pins(&mut engine, back().to_vec()).unwrap();
+        held(&[(kv, 1), (kv, 2), (kv, 3), (kv, 4), (kv, 9), (record, 7)]);
+        assert!(!tracker.is_unplaced(kv, 2));
+        // Placed now, it lies below as any other put out.
+        tracker.note_unpin(kv, &[2], UnpinMode::Preserve);
+        flush(&mut engine).unwrap();
+        assert!(card.lock().unwrap().below.contains(&(kv, 2)));
+    }
+
+    /// What a queued copy writes or reads keeps its place, and so does idle
+    /// cache; an id given back and taken anew is a new page.
+    #[test]
+    fn what_holds_or_is_to_hold_bytes_is_not_taken_for_unplaced() {
+        let kind = PageKind::Kv;
+        let pages = |ids: &[u32]| ids.to_vec();
+        let alloc = |ids: &[u32]| ShardMutation::AllocPages {
+            kind,
+            pages: pages(ids),
+        };
+        let unpin = |ids: &[u32], mode| ShardMutation::UnpinPages {
+            kind,
+            pages: pages(ids),
+            mode,
+        };
+        let free = |ids: &[u32]| ShardMutation::FreePages {
+            kind,
+            pages: pages(ids),
+        };
+        let copy = ShardMutation::ClonePages {
+            kind,
+            pairs: vec![(1, 2)],
+        };
+        let kept = UnpinMode::Preserve;
+        let mut ops = vec![alloc(&[1, 2, 3]), copy.clone(), unpin(&[1, 2, 3], kept)];
+        assert_eq!(leave_unplaced(&mut ops, &[]), HashSet::from([(kind, 3)]));
+        cancel_freed_allocs(&mut ops);
+        let left = [alloc(&[1, 2]), copy, free(&[3]), unpin(&[1, 2], kept)];
+        assert_eq!(ops, left);
+
+        let cache = vec![alloc(&[1]), unpin(&[1], UnpinMode::Droppable)];
+        let mut ops = cache.clone();
+        assert!(leave_unplaced(&mut ops, &[]).is_empty());
+        assert_eq!(ops, cache);
+
+        // Named by the fire at hand; and let go and taken anew.
+        let mut ops = vec![alloc(&[1]), unpin(&[1], kept)];
+        let named = ops.clone();
+        assert!(leave_unplaced(&mut ops, &[1]).is_empty());
+        assert_eq!(ops, named);
+        ops.extend([free(&[1]), alloc(&[1])]);
+        assert!(leave_unplaced(&mut ops, &[]).is_empty());
+
+        let tracker = VmTracker::new(64);
+        let (mut engine, card) = open_card(1);
+        let mut flush = || tracker.flush_pending_ops(&mut engine, &HashSet::new());
+        tracker.note_alloc(kind, &[1]);
+        tracker.note_unpin(kind, &[1], kept);
+        flush().unwrap();
+        assert!(tracker.is_unplaced(kind, 1));
+        tracker.note_free(kind, &[1]);
+        assert!(!tracker.is_unplaced(kind, 1));
+        tracker.note_alloc(kind, &[1]);
+        flush().unwrap();
+        assert_eq!(card.lock().unwrap().held.len(), 1);
+    }
+
+    /// Records of later fires, taken ahead of the page this fire reads, give
+    /// their room back to it.
+    #[test]
+    fn a_later_fires_record_keeps_no_room_a_fire_was_refused() {
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group_of(false, 2);
+        tracker.note_alloc(PageKind::Record, &[7, 8]);
+        tracker.note_alloc(PageKind::Kv, &[1]);
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[1]))
+            .unwrap();
+        tracker.note_free(PageKind::Kv, &[1]);
+        tracker
+            .flush_pending_ops(&mut engine, &HashSet::new())
+            .unwrap();
+        let laid = ShardMutation::AllocPages {
+            kind: PageKind::Record,
+            pages: vec![7, 8],
+        };
+        assert_eq!(seen.lock().unwrap().last(), Some(&laid));
+    }
+
+    /// While one request's decode waits for room, another's pin and snapshot
+    /// go; what names the record that waits is refused, until there is room.
+    #[test]
+    fn a_record_one_request_waits_for_refuses_nothing_of_another() {
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group_of(false, 3);
+        let (theirs, own) = (7, 3);
+        tracker.note_alloc(PageKind::Kv, &[1, 2]);
+        tracker.note_alloc(PageKind::Record, &[own]);
+        tracker.note_alloc(PageKind::Record, &[theirs]);
+        let step = fire_over(&[1]);
+        tracker.flush_before_fire(&mut engine, &step).unwrap();
+
+        let pin = ShardMutation::PinPages {
+            kind: PageKind::Kv,
+            pages: vec![2],
+        };
+        tracker
+            .apply_vm_pins(&mut engine, vec![pin.clone()])
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().last(), Some(&pin));
+        let snapshot = |id: u32| records_among([(PageKind::Record, &[id][..])]);
+        tracker
+            .flush_pending_ops(&mut engine, &snapshot(own))
+            .unwrap();
+        let waits = tracker.flush_pending_ops(&mut engine, &snapshot(theirs));
+        assert!(matches!(waits, Err(Error::Exhausted { .. })));
+
+        tracker.note_free(PageKind::Kv, &[1]);
+        tracker
+            .flush_pending_ops(&mut engine, &snapshot(theirs))
+            .unwrap();
+        let laid = ShardMutation::AllocPages {
+            kind: PageKind::Record,
+            pages: vec![theirs],
+        };
+        assert_eq!(seen.lock().unwrap().last(), Some(&laid));
+    }
+
     #[test]
     fn evicted_droppable_invalidates_kv_store_prefix_cache_and_pin_failure_restores_state() {
         let kv = Arc::new(Mutex::new(KvStore::new(16, [7u8; 32])));
@@ -1870,7 +2646,7 @@ pub(crate) mod tests {
             store.settle(seq);
             let slots = store.slot_hashes(ws, 0, &[100; 16], 16).unwrap().unwrap();
             let keys = store.page_keys(ws, 0, &slots, 16).unwrap().unwrap();
-            store.seal_rows(ws, 0, &slots, 16).unwrap();
+            store.seal_rows(ws, 0, &slots, 16, &[]).unwrap();
             store.keep_checkpoint(ws, 1, None);
             store.release_working_set(ws, 1);
             assert_eq!(store.cached_run(&keys).len(), 1);
@@ -1881,7 +2657,9 @@ pub(crate) mod tests {
         let (mut engine, reject, seen) = open_mock_vm_group(true);
         tracker.note_alloc(kind, &[page]);
         tracker.note_unpin(kind, &[page], UnpinMode::Droppable);
-        tracker.flush_pending_ops(&mut engine).unwrap();
+        tracker
+            .flush_pending_ops(&mut engine, &HashSet::new())
+            .unwrap();
         tracker.on_evicted(kind, vec![page]);
         assert!(kv.lock().unwrap().cached_run(&keys).is_empty());
         assert_eq!(tracker.try_repin_local_or_build_ops(kind, &[page]).len(), 1);
@@ -1897,7 +2675,9 @@ pub(crate) mod tests {
                 .try_repin_local_or_build_ops(kind, &[page])
                 .is_empty()
         );
-        tracker.flush_pending_ops(&mut engine).unwrap();
+        tracker
+            .flush_pending_ops(&mut engine, &HashSet::new())
+            .unwrap();
 
         let retry_page = 99;
         tracker.note_alloc(kind, &[retry_page]);
@@ -1910,6 +2690,7 @@ pub(crate) mod tests {
                 lanes: vec![lane],
                 ..Step::default()
             }],
+            cleared: ::engine::fire::TOP_RUNG,
         };
         assert!(matches!(
             tracker.flush_before_fire(&mut engine, &sub),
@@ -1941,7 +2722,9 @@ pub(crate) mod tests {
         tracker.note_alloc(record, &[record_page]);
         tracker.note_unpin(record, &[record_page], UnpinMode::Droppable);
         tracker.note_unpin(kind, &[retry_page], UnpinMode::Droppable);
-        tracker.flush_pending_ops(&mut engine).unwrap();
+        tracker
+            .flush_pending_ops(&mut engine, &HashSet::new())
+            .unwrap();
         seen.lock().unwrap().clear();
         reject.store(true, Ordering::Release);
 
@@ -1960,7 +2743,9 @@ pub(crate) mod tests {
         );
 
         tracker.note_unpin(record, &[record_page], UnpinMode::Droppable);
-        tracker.flush_pending_ops(&mut engine).unwrap();
+        tracker
+            .flush_pending_ops(&mut engine, &HashSet::new())
+            .unwrap();
         assert!(seen.lock().unwrap().contains(&ShardMutation::UnpinPages {
             kind: record,
             pages: vec![record_page],

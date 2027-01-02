@@ -9,7 +9,7 @@ use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
     http::{StatusCode, header},
-    middleware::{self, Next},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -19,8 +19,8 @@ use crate::worker::MAX_CLIENT_FRAME_BYTES;
 
 /// The gateway's own paths are under `/_pie/`; every other path, of any
 /// method, is relayed to the driver its route mounts ([`serve::relay`]).
-pub fn router(state: GatewayState, token: Option<blake3::Hash>) -> Router {
-    let router = Router::new()
+pub fn router(state: GatewayState) -> Router {
+    Router::new()
         .route("/_pie/run", post(http::generate)) // REST + SSE, one-shot
         .route("/_pie/ws", get(ws::ws)) // WebSocket, multi-turn
         .route("/_pie/health", get(serve::health))
@@ -41,18 +41,16 @@ pub fn router(state: GatewayState, token: Option<blake3::Hash>) -> Router {
         .fallback(serve::relay)
         // A request is as large here as over the socket.
         .layer(DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES))
-        .with_state(state);
-    // `layer`, not `route_layer`: the relay is the fallback, which a route
-    // layer skips.
-    match token {
-        Some(token) => router.layer(middleware::from_fn_with_state(token, authorized)),
-        None => router,
-    }
+        .with_state(state)
 }
 
-/// A request goes on only with `Authorization: Bearer <token>`, the scheme
-/// in any case; `Hash` compares in constant time.
-async fn authorized(State(token): State<blake3::Hash>, request: Request, next: Next) -> Response {
+/// A request goes on only with Authorization: Bearer <token>, the scheme
+/// in any case. The hash comparison takes constant time.
+pub(super) async fn authorized(
+    State(token): State<blake3::Hash>,
+    request: Request,
+    next: Next,
+) -> Response {
     let given = request
         .headers()
         .get(header::AUTHORIZATION)

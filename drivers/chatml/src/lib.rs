@@ -82,12 +82,9 @@ impl Model {
             prompt.thinking,
             host.short_id.clone(),
             req.choice,
-            !req.callable_tools().is_empty(),
+            &req.callable_tools(),
             t.variant.tools.xml_calls(),
         );
-        if t.variant.tools.xml_calls() {
-            demux.schemas(&req.callable_tools());
-        }
         if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
             demux.verbatim();
         }

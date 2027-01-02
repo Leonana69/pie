@@ -587,31 +587,6 @@ pub fn topk_sqrt_softplus(
     )
 }
 
-pub fn predict_route(
-    f: &mut Func,
-    logits: Operand,
-    bias: Operand,
-    experts: u32,
-    top_k: u32,
-    routes: Landing,
-    weights: Landing,
-) -> Result<(Val, Val), Error> {
-    scored_router(
-        f,
-        "linear.moe_route",
-        Score::SqrtSoftplus,
-        logits,
-        Some(bias),
-        experts,
-        top_k,
-        false,
-        1.0,
-        None,
-        routes,
-        weights,
-    )
-}
-
 /// Sigmoid top-k over the first `experts` scores, then `sink` always-on
 /// experts (`experts..experts + sink`) appended; every weight is scaled by
 /// `scaling * global_scale / (sum + 1e-20)`.
@@ -3030,33 +3005,6 @@ pub fn matmul_select(
         None,
     )?
     .0)
-}
-
-pub fn matmul_select_bias(
-    f: &mut Func,
-    x: Operand,
-    bank: Bank<Operand>,
-    bias: Operand,
-    routes: Operand,
-    y: Operand,
-    tuning: Tuning,
-) -> Result<Val, Error> {
-    const OP: &str = "linear.indexed_matmul";
-    let form = form_of(OP, bank)?;
-    Ok(select_entry(f, OP, x, form, Some(bias), routes, y, tuning, None)?.0)
-}
-
-pub fn matmul_select_quant(
-    f: &mut Func,
-    x: Operand,
-    bank: Bank<Operand>,
-    routes: Operand,
-    y: Operand,
-    tuning: Tuning,
-) -> Result<Val, Error> {
-    const OP: &str = "linear.indexed_matmul";
-    let form = form_of(OP, bank)?;
-    Ok(select_entry(f, OP, x, form, None, routes, y, tuning, None)?.0)
 }
 
 /// A quantized-bank select (with its bias or none) that also answers its

@@ -39,14 +39,11 @@ impl Run<'_> {
             })
     }
 
-    /// A ragged attention's operand: of `clips`, cut to the window's, else
-    /// the fire's whole.
-    fn attended(
-        &self,
-        clips: bool,
-        id: poem_ir::ValueId,
-    ) -> crate::run::Ran<crate::kernels_metal::Tensor> {
-        if clips {
+    /// A ragged attention's operand: a clip's voxels cut to the window's, any
+    /// other the fire's whole. The token rows a clip reads are other lanes'
+    /// than its window's, and their bounds count the fire's rows.
+    fn attended(&self, id: poem_ir::ValueId) -> crate::run::Ran<crate::kernels_metal::Tensor> {
+        if self.voxel_shaped(id) {
             self.tensor(id)
         } else {
             self.uncut(id)
@@ -159,6 +156,25 @@ impl Run<'_> {
                     self.grid_base(*grid, *q)?,
                 )
             }
+            Attn::VoxelWindow {
+                q,
+                k,
+                v,
+                grid,
+                window,
+                head_dim,
+                sm_scale,
+                o,
+            } => attn::voxel_window::attention(
+                self.ctx(),
+                self.tuning(),
+                [self.tensor(*q)?, self.tensor(*k)?, self.tensor(*v)?],
+                (self.tensor(*grid)?, self.grid_base(*grid, *q)?),
+                *window,
+                *head_dim,
+                *sm_scale,
+                self.tensor(*o)?,
+            ),
             Attn::Channel {
                 q,
                 k,
@@ -1224,8 +1240,8 @@ impl Run<'_> {
                         return Err(crate::kernels_metal::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model states \
-                                     none on: only an attention the model text spells \
-                                     `stated_group_mask()` reads a lane's mask"
+                                     none on: only an attention its text gives \
+                                     `mask = True` reads a lane's mask"
                                 .to_string(),
                         });
                     }
@@ -1306,23 +1322,23 @@ impl Run<'_> {
                         attn::ragged::RaggedMask::RelativeBias {
                             table: self.tensor(*table)?,
                             max_len: *max_len,
-                            gate: gate.map(|gate| self.attended(clips, gate)).transpose()?,
+                            gate: gate.map(|gate| self.attended(gate)).transpose()?,
                         }
                     }
                 };
                 attn::ragged::forward(
                     self.ctx(),
                     self.tuning(),
-                    self.attended(clips, *q)?,
-                    self.attended(clips, *k)?,
-                    self.attended(clips, *v)?,
-                    self.attended(clips, *q_indptr)?,
-                    self.attended(clips, *kv_indptr)?,
+                    self.attended(*q)?,
+                    self.attended(*k)?,
+                    self.attended(*v)?,
+                    self.attended(*q_indptr)?,
+                    self.attended(*kv_indptr)?,
                     *head_dim,
                     *kv_heads,
                     *sm_scale,
                     &mask,
-                    self.attended(clips, *o)?,
+                    self.attended(*o)?,
                 )
             }
 
@@ -1517,6 +1533,7 @@ impl Run<'_> {
                 pool: into,
                 write_page,
                 write_offset,
+                ratio: _,
             } => attn::pool::kv_append(
                 self.ctx(),
                 self.tensor(*entries)?,

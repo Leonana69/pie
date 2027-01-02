@@ -10,11 +10,11 @@ pub mod distributed;
 pub mod fact;
 pub mod guard;
 pub mod kernel;
-pub mod lane;
 pub mod operands;
 pub mod ops;
 pub mod packing;
-pub mod regime;
+pub mod reach;
+pub mod reads;
 pub mod request;
 pub mod residency;
 pub mod trace;
@@ -23,7 +23,8 @@ pub mod units;
 pub mod value;
 
 pub use check::classes::{
-    Class, ClassSet, ClassTable, Fault as ClassFault, fact_width, resolve_classes,
+    Class, ClassSet, ClassTable, Fault as ClassFault, MAX_FACT_WORDS, fact_width, fact_word_count,
+    resolve_classes,
 };
 pub use check::{Fault, check, checked};
 pub use cover::{
@@ -40,33 +41,31 @@ pub use decode::{
     decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink, decode_sink_prefix,
     decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
-pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
-pub use fact::{Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl};
+pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute};
+pub use fact::{Builtin, Decode, DefaultFire, Fact, Facts, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
 pub use kernel::{
-    BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue,
-    GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass,
-    MosaicSpec, PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec,
-    StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
+    BlasGemmPass, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue, KernelImpl,
+    KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass, PassOp, PatternAlt,
+    PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, SpecTable, StepPrepareSpec, TensorReq,
+    WhenValue, plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActQuant, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
-    ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
-    NormWeight, Operation, PadMode, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp,
-    Relative, RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn,
-    UnaryOp, VoxelSegment, Yarn,
+    ActQuant, Along, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise,
+    GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis, NormWeight,
+    Operation, PadMode, PixelOrder, Pooling, RaggedMask, Reads, ReduceAxis, ReduceOp, Relative,
+    RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn, UnaryOp,
+    VoxelSegment, Yarn, yarn_ramp,
 };
-pub use packing::{packing_rowed, readout_rowed};
+pub use packing::{packing_rowed, pairs_readouts, readout_rowed};
 pub use poem_ir_macros::Op;
-pub use regime::{
-    PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
-};
+pub use reads::{Bound, Reading, Whole};
 pub use request::Request;
 pub use trace::{
-    BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
+    BankDecl, BankKind, BlockDrafter, CacheRow, ClassReach, ExpertSlots, GuestInput, InputDecl,
     KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
-    Platform, RaggedAxisDecl, RowCount, Split, Trace, WholePass, WholeTokens, gate_up_row,
+    Platform, RaggedAxisDecl, RowCount, Split, TokenRows, Trace, Unread, gate_up_row,
     rows_lie_in_place,
 };
 pub use value::{

@@ -1,11 +1,14 @@
-# What a denoiser reads of a picture's look, beside its prompt (an IP-Adapter:
-# `load("//lib/look.poem", "look_encoder")`): the picture as a CLIP vision
-# encoder sees it, projected into rows as wide as the text context. Which
-# rows those are the denoiser reads by weights of its own (`look` of
-# `//lib/unet.poem`'s `unet`).
+# What a latent U-Net (`./unet.poem`) reads of a picture's look beside its
+# prompt: an IP-Adapter (Ye et al., arXiv 2308.06721), of the plain kind. The
+# picture as a CLIP vision encoder sees it is projected into rows as wide as the
+# text's, which every cross-attention reads by keys and values of their own.
+#
+# A program holds none of these weights, its image encoder's among them: they
+# are a slot (`look_slots`), laid from a file while the program is served.
 
 load("../clip.poem", "clip_vision_encoder")
 load("//lib/nn.poem", "layernorm")
+load("//lib/unet.poem", "attention_blocks")
 
 # Each image encoder an adapter reads a picture by, by the name a program's
 # argument `look` gives it.
@@ -51,45 +54,75 @@ def look_of(name):
         fail("a look is read by one of {}, not `{}`".format(sorted(LOOKS.keys()), name))
     return LOOKS[name] if name else None
 
-def look_meta(c, context_dim, blocks, style):
-    """What a program publishes of the encoder `c` (`meta["look"]`): how a
-    picture is sized for it (`image`), the rows it makes of one, the most
-    pictures of one drawing, and by the name of each way a request may have a
-    picture read, how strongly each attention block (`blocks`, in the order of
-    `look_strength`'s columns) reads it: `all` of it, or its `style`, which
-    the blocks `style` read."""
-    side = c.grid_side * c.patch
+def look_slots(seen):
+    """Where a program of the image encoder `seen`, if any, keeps its adapter
+    (`s.look`)."""
+    return ["look"] if seen else []
+
+def look_meta(c, seen, mid_depth, style):
+    """What a program of the image encoder `seen` publishes of it
+    (`meta["look"]`): the `slot` its adapter is laid in, how a picture is sized
+    for it (`image`), the rows it makes of one, the most pictures of one drawing,
+    and by the name of each way a request may have a picture read, how strongly
+    each attention block (in the order of `look_strength`'s columns) reads it:
+    `all` of it, or its `style`, which the blocks `style` accepts read."""
+    side = seen.grid_side * seen.patch
+    blocks = [name for name, _, _ in attention_blocks(c, mid_depth)]
     return {
-        "image": {"resize": {"shortest_edge": side}, "crop": {"height": side, "width": side}, "filter": "bicubic", "patch": c.patch, "plus": 1},
-        "rows": c.rows,
-        "width": context_dim,
+        "slot": look_slots(seen)[0],
+        "image": {"resize": {"shortest_edge": side}, "crop": {"height": side, "width": side}, "filter": "bicubic", "patch": seen.patch, "plus": 1},
+        "rows": seen.rows,
+        "width": c.context_dim,
         "most": MOST_LOOKS,
         "reads": {
             "all": [1.0 for _ in blocks],
-            "style": [1.0 if block in style else 0.0 for block in blocks],
+            "style": [1.0 if style(block) else 0.0 for block in blocks],
         },
     }
 
-def look_encoder(c, context_dim):
-    """A picture's rows: the encoder of the dimensions `c` (CLIP's vision
-    encoder's, `v_layers` deep, and `rows`), its projected class token by one
-    linear made `rows` rows, `context_dim` wide, each normalized. It outputs
-    them side by side in the lane's one row, as `look`, and what no picture
-    makes of them (a projection of zeros), which an unconditional reads, as
-    `unseen`."""
+def look(c, seen, mid_depth):
+    """The adapter of the U-Net of the dimensions `c` and the image encoder
+    `seen` it reads a picture by. Called on the reading `look`, it makes rows of a
+    picture: the encoder's class token, projected, by one linear made `rows` rows
+    as wide as the text's, each normalized. It outputs them side by side, as
+    `look`, and those no picture makes (a token of zeros), which an unconditional
+    reads, as `unseen`. What the U-Net reads of them is `look_kvs`."""
     s = struct(
-        vision = clip_vision_encoder(c, c.v_layers, quick = False, embeds = False),
-        proj = linear(c.proj_dim, c.rows * context_dim, group = "proj", bias = True),
-        norm = layernorm(context_dim),
+        vision = clip_vision_encoder(seen, seen.v_layers, quick = False, embeds = False),
+        proj = linear(seen.proj_dim, seen.rows * c.context_dim, bias = True),
+        norm = layernorm(c.context_dim),
+        reads = [
+            [struct(k = linear(c.context_dim, ch), v = linear(c.context_dim, ch)) for _ in range(depth)]
+            for _, ch, depth in attention_blocks(c, mid_depth)
+        ],
     )
 
     def forward(s, arm):
-        seen = s.vision(arm)
+        token = s.vision(arm)
 
         def rows_of(x):
-            return ops.gather.concat_cols([s.norm(row) for row in ops.gather.split_cols(s.proj(x), [context_dim] * c.rows)])
+            return ops.gather.concat_cols([s.norm(row) for row in ops.gather.split_cols(s.proj(x), [c.context_dim] * seen.rows)])
 
-        output("look", rows_of(seen))
-        output("unseen", rows_of(fill_like(seen, 0.0).cast(seen.dtype)))
+        output("look", rows_of(token))
+        output("unseen", rows_of(fill_like(token, 0.0).cast(token.dtype)))
 
     return module(s, forward)
+
+def look_kvs(s, c, seen, arm):
+    """The keys and values each block of each attention of a U-Net reads of a
+    picture's look (`s`, a `look`), on the lanes of `arm` of the stream `look`: a
+    row a line (`look`), each as strongly as its `look_strength` states for that
+    attention."""
+    at = arm.on(fact.switch("stream", "look"))
+    rows = most(seen.rows * MOST_LOOKS)
+    read = at.input("look", "row", c.context_dim, rows = rows)
+    strengths = at.input("look_strength", "row", len(s.reads), dtype.f32, rows = rows)
+    strengths = ops.gather.split_cols(strengths, [1] * len(s.reads))
+
+    def value(v, strength):
+        # (what attention reads is linear in its values: they carry how strongly
+        # each row counts)
+        x = v(read)
+        return (x.cast(dtype.f32) * strength).cast(x.dtype)
+
+    return [[(b.k(read), value(b.v, strength)) for b in blocks] for blocks, strength in zip(s.reads, strengths)]

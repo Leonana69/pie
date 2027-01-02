@@ -27,17 +27,19 @@ pub use conv1d::{
 /// it, and a load makes its kernel beforehand ([`FoldKernel::load`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldKernel {
-    Conv1d,
-    GatedDelta,
-    /// The gated delta product's fold, by its state's dtype.
-    GatedDeltaProduct {
-        state: Dtype,
-    },
+    /// A conv window's, over rows of this element.
+    Conv1d(Dtype),
+    /// The gated delta rule's, over rows of this element.
+    GatedDelta(Dtype),
+    /// The gated delta product's, over rows of this element.
+    GatedDeltaProduct(Dtype),
     Mamba2 {
         head_dim: u32,
+        rows: Dtype,
     },
     Kda {
         head_dim: u32,
+        rows: Dtype,
     },
     /// An n-gram window's.
     NgramIds,
@@ -48,12 +50,22 @@ impl FoldKernel {
     /// on the current device, so that no serving fire does.
     pub fn load(self) -> Result<(), Error> {
         match self {
-            FoldKernel::Conv1d => conv1d::fold_kernel(),
+            FoldKernel::Conv1d(rows) => {
+                conv1d::fold_kernel(conv1d::element("ssm.causal_conv1d group fold", rows)?)
+            }
             FoldKernel::NgramIds => super::gather::ngram_fold_kernel(),
-            FoldKernel::GatedDelta => gdn_recurrent::fold_kernel(),
-            FoldKernel::GatedDeltaProduct { state } => gdn_recurrent::product_fold_kernel(state)?,
-            FoldKernel::Mamba2 { head_dim } => mamba2::fold_kernel(head_dim),
-            FoldKernel::Kda { head_dim } => kda::fold_kernel(head_dim),
+            FoldKernel::GatedDelta(rows) => {
+                gdn_recurrent::fold_kernel(conv1d::element("ssm.gated_delta group fold", rows)?)
+            }
+            FoldKernel::GatedDeltaProduct(rows) => gdn_recurrent::product_fold_kernel(
+                conv1d::element("ssm.gated_delta group fold", rows)?,
+            ),
+            FoldKernel::Mamba2 { head_dim, rows } => {
+                mamba2::fold_kernel(head_dim, conv1d::element("ssm.mamba2 group fold", rows)?)
+            }
+            FoldKernel::Kda { head_dim, rows } => {
+                kda::fold_kernel(head_dim, conv1d::element("ssm.kda group fold", rows)?)
+            }
         }
         .load()
     }
@@ -61,8 +73,7 @@ impl FoldKernel {
 #[cfg_attr(not(feature = "device"), allow(unused_imports))]
 pub(crate) use gdn_chunk::stated_scratch as gdn_stated_scratch;
 pub use gdn_chunk::{
-    gated_delta_chunked, gated_delta_chunked_serial, gated_delta_chunked_with_tail, gdn_device,
-    gdn_lands_snapshots,
+    gated_delta_chunked, gated_delta_chunked_with_tail, gdn_device, gdn_lands_snapshots,
 };
 pub use gdn_prep::gdn_gates;
 pub use gdn_recurrent::{
@@ -275,7 +286,7 @@ fn f32_state(op: &'static str, state: &RecurrentPool) -> Result<(), Error> {
         return Err(refuse(
             op,
             format!(
-                "the KDA recurrence keeps an f32 state and this cache row is declared {:?}",
+                "the recurrence keeps an f32 state and this cache row is declared {:?}",
                 state.slab.dtype
             ),
         ));

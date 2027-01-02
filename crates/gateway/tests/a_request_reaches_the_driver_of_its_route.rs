@@ -10,6 +10,7 @@
 //! right one proves its model chose it.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +31,8 @@ use tarpc::server::{BaseChannel, Channel};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+
+mod auth_token;
 
 #[derive(Clone)]
 struct EmbeddedControl(controller::Handle);
@@ -93,6 +96,9 @@ struct DriverWorker {
     model: String,
     gateway: GatewayInboundClient,
     served: Served,
+    cancelled: Arc<AtomicU32>,
+    /// Told to go: its link closes.
+    gone: Arc<tokio::sync::Notify>,
 }
 
 impl DriverWorker {
@@ -189,6 +195,12 @@ impl WorkerControl for DriverWorker {
             blob,
         };
         self.served.lock().unwrap().push(handed.clone());
+        if handed.path == "/custom/lost" {
+            self.gone.notify_one();
+            return Accepted::Ok {
+                worker: self.worker_id,
+            };
+        }
         let answer = self.answer(corr_id, &handed);
         tokio::spawn(async move {
             for message in answer {
@@ -231,7 +243,9 @@ impl WorkerControl for DriverWorker {
             .map(drop)
             .map_err(|why| why.to_string())
     }
-    async fn cancel(self, _: tarpc::context::Context, _: ReqId) {}
+    async fn cancel(self, _: tarpc::context::Context, _: ReqId) {
+        self.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
     async fn set_executors(self, _: tarpc::context::Context, _: ReqId, _: Vec<WorkerId>) {}
     async fn set_priority(
         self,
@@ -242,14 +256,6 @@ impl WorkerControl for DriverWorker {
     }
     async fn end_session(self, _: tarpc::context::Context, _: SessionId) {}
     async fn drain(self, _: tarpc::context::Context) {}
-    async fn replicate(
-        self,
-        _: tarpc::context::Context,
-        _: Vec<[u8; 32]>,
-        _: String,
-    ) -> Result<u32, String> {
-        Ok(0)
-    }
     async fn plex_session(self, _: tarpc::context::Context, _: String, _: Option<String>) {}
     async fn share_groups(self, _: tarpc::context::Context, _: fabric::control::ShareGrants) {}
     async fn memory_budgets(
@@ -263,30 +269,37 @@ impl WorkerControl for DriverWorker {
 struct Rig {
     listen_addr: SocketAddr,
     served: Served,
+    /// The requests a worker was told to end.
+    cancelled: Arc<AtomicU32>,
+    blobs: Arc<gateway::blob::GatewayOriginStore>,
     _gateway: gateway::GatewayHandle,
     _ctrl: controller::Handle,
 }
 
+/// The largest body the rig's gateway takes.
+const MOST: usize = 8 << 20;
+
 /// A gateway with a worker for each of `models`.
 async fn rig(models: &[&str]) -> Rig {
-    rig_with(models, None).await
+    rig_of(models, gateway::Config::default()).await
 }
 
-async fn rig_with(models: &[&str], auth_token_file: Option<std::path::PathBuf>) -> Rig {
+async fn rig_of(models: &[&str], config: gateway::Config) -> Rig {
     let ctrl = controller::embed(controller::Config::default());
     let gw_cfg = gateway::Config {
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        auth_token_file,
-        ..gateway::Config::default()
+        max_upload: MOST,
+        ..config
     };
     let gw = gateway::bind(gw_cfg, EmbeddedControl(ctrl.clone()))
         .await
         .expect("bind gateway");
     let listen_addr = gw.listen_addr;
     let worker_addr = gw.worker_addr;
+    let blobs = gw.state.blobs.clone();
     let gateway = gw.into_handle();
-    let served = Served::default();
+    let (served, cancelled) = (Served::default(), Arc::<AtomicU32>::default());
 
     for model in models {
         let worker_id = ctrl
@@ -331,18 +344,32 @@ async fn rig_with(models: &[&str], auth_token_file: Option<std::path::PathBuf>) 
             model: model.to_string(),
             gateway: inbound,
             served: served.clone(),
+            cancelled: cancelled.clone(),
+            gone: Arc::default(),
         };
-        tokio::spawn(
-            BaseChannel::with_defaults(server_half)
-                .execute(worker.serve())
-                .for_each_concurrent(None, |req| async move {
-                    tokio::spawn(req);
-                }),
-        );
+        let told = worker.gone.clone();
+        // It serves on for a moment, so that the gateway hears it accepted.
+        let gone = async move {
+            told.notified().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let serving = BaseChannel::with_defaults(server_half)
+            .execute(worker.serve())
+            .for_each_concurrent(None, |req| async move {
+                tokio::spawn(req);
+            });
+        tokio::spawn(async move {
+            tokio::select! {
+                () = serving => {}
+                () = gone => {}
+            }
+        });
     }
     Rig {
         listen_addr,
         served,
+        cancelled,
+        blobs,
         _gateway: gateway,
         _ctrl: ctrl,
     }
@@ -412,8 +439,7 @@ async fn send(
     }
     head += "\r\n";
     stream.write_all(head.as_bytes()).await.expect("write head");
-    // A body refused by its length may be cut off: its reply is read anyway.
-    let _ = stream.write_all(body).await;
+    stream.write_all(body).await.expect("write body");
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut buf = [0u8; 64 * 1024];
@@ -523,6 +549,17 @@ async fn a_response_cut_short_is_no_whole_one() {
     assert!(!reply.terminated, "a cut body ended as a whole one");
 }
 
+/// A request whose only worker is lost before its answer began is told so,
+/// not that output was sent.
+#[tokio::test]
+async fn a_request_whose_worker_is_lost_unanswered_is_told_to_come_again() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "GET", "/custom/lost", &[], b"").await;
+    let body = String::from_utf8(reply.body).unwrap();
+    assert_eq!(reply.status, 503, "{body}");
+    assert!(body.contains("before its answer began"), "{body}");
+}
+
 /// A path no route takes is a 404, and the gateway's model list is no
 /// longer its own: `/v1/models` is a driver's path like any other.
 #[tokio::test]
@@ -582,21 +619,65 @@ async fn a_body_past_the_inline_limit_crosses_by_reference() {
     assert_eq!(rig.last().body, small);
 }
 
+/// A body past the limit is taken off the client's hands, never cut off, and
+/// answered with the limit and the key that sets it; one at it goes through.
+#[tokio::test]
+async fn a_body_past_the_limit_is_refused_by_name() {
+    let rig = rig(&["alpha"]).await;
+    let mut body = vec![b' '; MOST];
+    assert_eq!(
+        send(&rig, "POST", "/v1/rerank", &[JSON], &body)
+            .await
+            .status,
+        200
+    );
+    body.push(b' ');
+    let reply = send(&rig, "POST", "/v1/rerank", &[JSON], &body).await;
+    assert_eq!(reply.status, 413);
+    let why = String::from_utf8(reply.body).unwrap();
+    let names = |said: &str| why.contains(said);
+    assert!(
+        names("8388608 bytes") && names("[server] max_upload"),
+        "{why}"
+    );
+}
+
+async fn until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !raw.ends_with(end) {
+            raw.push(stream.read_u8().await.expect("more of the reply"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {end:?} in {raw:?}"));
+    raw
+}
+
+/// A WebSocket at `path`, opened.
+async fn socket_at(rig: &Rig, path: &str) -> TcpStream {
+    let (socket, head) = socket_head(rig, path, None).await;
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    socket
+}
+
+async fn socket_head(rig: &Rig, path: &str, auth: Option<&str>) -> (TcpStream, Vec<u8>) {
+    let mut socket = TcpStream::connect(rig.listen_addr).await.unwrap();
+    let auth = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: x\r\nX-Pie-Identity: t/u\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let head = until(&mut socket, b"\r\n\r\n").await;
+    (socket, head)
+}
+
 /// A body of no stated length and a socket's messages reach the driver as
 /// they come, each answered before the next is sent.
 #[tokio::test]
 async fn a_body_that_streams_is_answered_while_it_comes() {
-    async fn until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
-        let mut raw = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !raw.ends_with(end) {
-                raw.push(stream.read_u8().await.expect("more of the reply"));
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("no {end:?} in {raw:?}"));
-        raw
-    }
     let rig = rig(&["alpha"]).await;
     let mut stream = TcpStream::connect(rig.listen_addr).await.unwrap();
     let head = "POST /live HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -608,12 +689,7 @@ async fn a_body_that_streams_is_answered_while_it_comes() {
         assert_eq!(until(&mut stream, chunk).await, chunk);
     }
 
-    let mut socket = TcpStream::connect(rig.listen_addr).await.unwrap();
-    let head = "GET /live HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-                Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-    socket.write_all(head.as_bytes()).await.unwrap();
-    let head = until(&mut socket, b"\r\n\r\n").await;
-    assert!(head.starts_with(b"HTTP/1.1 101"));
+    let mut socket = socket_at(&rig, "/live").await;
     // A text and a binary message, masked by nothing; each comes back its kind.
     for kind in [0x81u8, 0x82] {
         let sent = [&[kind, 0x82, 0, 0, 0, 0], &b"hi"[..]].concat();
@@ -623,56 +699,44 @@ async fn a_body_that_streams_is_answered_while_it_comes() {
     }
 }
 
-/// The status each client route answers to `auth` as its `Authorization`.
-async fn statuses(addr: SocketAddr, auth: Option<&str>) -> Vec<(&'static str, u16)> {
-    let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-    let json = "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    let auth = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
-    let mut out = Vec::new();
-    for route in [
-        "POST /_pie/run",
-        "GET /_pie/ws",
-        "GET /_pie/health",
-        "GET /_pie/no/such",
-        "GET /v1/models",
-        "GET /_pie/blobs/00",
-    ] {
-        let rest = if route.ends_with("/ws") { ws } else { json };
-        let head = format!("{route} HTTP/1.1\r\nHost: x\r\nx-pie-identity: u\r\n{auth}{rest}");
-        let (mut stream, mut status) = (TcpStream::connect(addr).await.unwrap(), [0u8; 12]);
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.read_exact(&mut status).await.expect("a status line");
-        let status: u16 = String::from_utf8_lossy(&status[9..]).parse().unwrap();
-        out.push((route, status));
-    }
-    out
-}
-
-/// A token file shuts every client route to requests without it, but held bodies.
+/// A client that vanished without a word answers no ping: its socket is ended
+/// for it, and its driver with it, whichever socket it held. One that answers
+/// is kept however quiet it is.
 #[tokio::test]
-async fn a_token_file_closes_every_client_route_to_requests_without_it() {
-    let open = statuses(rig(&["alpha"]).await.listen_addr, None).await;
-    assert!(open.iter().all(|(_, status)| *status != 401), "{open:?}");
-    let file = std::env::temp_dir().join(format!("gateway-token-{}", std::process::id()));
-    std::fs::write(&file, "secret\n").unwrap();
-    let gated = rig_with(&["alpha"], Some(file.clone())).await;
-    for auth in [None, Some("Bearer wrong"), Some("bearer secret")] {
-        let got = statuses(gated.listen_addr, auth).await;
-        for ((route, status), (_, was)) in got.iter().zip(&open) {
-            let passes = auth == Some("bearer secret") || route.contains("/_pie/blobs/");
-            assert_eq!(*status, if passes { *was } else { 401 }, "{route} {auth:?}");
+async fn a_socket_whose_client_answers_no_ping_is_ended() {
+    let beat = gateway::Beat {
+        every: Duration::from_millis(100),
+        within: Duration::from_millis(500),
+    };
+    let rig = rig_of(
+        &["alpha"],
+        gateway::Config {
+            beat,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (mut there, mut gone) = (
+        socket_at(&rig, "/live").await,
+        socket_at(&rig, "/live").await,
+    );
+    let mut idle = socket_at(&rig, "/_pie/ws").await;
+    let answering = async {
+        for _ in 0..15 {
+            until(&mut there, &[0x89, 0]).await;
+            there.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).await.unwrap();
         }
-    }
-    // A file with no token, or none at all, refuses to start, naming the file.
-    std::fs::write(&file, " \n").unwrap();
-    let at = "listen = \"127.0.0.1:0\"\nworker_listen = \"127.0.0.1:0\"\n";
-    for refused in [file.clone(), file.with_extension("missing")] {
-        let cfg = gateway::Config::parse(&format!("{at}auth_token_file = {refused:?}")).unwrap();
-        let ctrl = EmbeddedControl(controller::embed(controller::Config::default()));
-        let why = format!("{:#}", gateway::bind(cfg, ctrl).await.err().unwrap());
-        assert!(why.contains(&*refused.to_string_lossy()), "{why}");
-        assert!(!why.contains("secret"), "{why}");
-    }
-    std::fs::remove_file(&file).unwrap();
+    };
+    let silent = async {
+        for socket in [&mut gone, &mut idle] {
+            let mut raw = Vec::new();
+            let ended = socket.read_to_end(&mut raw);
+            let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+            ended.expect("it is ended").unwrap();
+            let said = String::from_utf8_lossy(&raw);
+            assert!(said.contains("answered no ping"), "{said}");
+        }
+    };
+    tokio::join!(answering, silent);
+    assert_eq!(rig.cancelled.load(Ordering::Relaxed), 1, "its driver alone");
 }

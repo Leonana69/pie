@@ -178,7 +178,9 @@ interface forward {
         /// part is not the mask's: every row attends it under the model's own
         /// bounds. A row attends no row of its lane after it, whatever its
         /// bits say. Where lanes read no kv: per row, its attention group's
-        /// rows in lane order. Set before `program`.
+        /// rows in lane order; a lane whose rows no masked attention reads as
+        /// queries is not narrowed by it, and a model with no such attention
+        /// refuses the lane. Set before `program`.
         mask: func(rows: borrow<channel>) -> result<_, error>;
 
         /// Bind an optional readout-index channel separately from embedding.
@@ -207,6 +209,40 @@ interface forward {
         /// unstated.
         rows: func() -> result<pass-rows, error>;
     }
+
+    /// Every working set this program makes from here on, and every pass that
+    /// binds none, is computed with the served adapter `name`
+    /// (`model.adapters`); with none, by the model alone, as before the first
+    /// call. A set keeps the adapter it was made under, and so do its forks:
+    /// lanes of several may ride one pass. A set shares its rows with those of
+    /// its own adapter alone. Refused where no adapter of the name is served.
+    adapter: func(name: option<string>) -> result<_, error>;
+
+    /// An adapter of the folder the configuration names (`[[adapters]]
+    /// folder`): its file's name there, without the extension, and how
+    /// strongly what it corrects is added (1: as it was trained).
+    record adapter-pick { name: string, strength: f32 }
+
+    /// As `adapter`, with `picks` of the folder together as the one adapter;
+    /// with none, by the model alone. They are read now, where nothing else
+    /// computes with the same ones: call it once, before the sets and passes
+    /// that are to compute with them. Refused where the server names no folder,
+    /// and where one is not in it or does not fit the model.
+    adapters: func(picks: list<adapter-pick>) -> result<_, error>;
+
+    /// A slot of the model's (`control.0`, as its meta names them) laid from
+    /// the file `name`, without its extension, of the folder the configuration
+    /// names (`[slots] folder`). `reads` is the kind of input it is given, for
+    /// a file that reads several (a union ControlNet's `pose`), which is
+    /// refused without one, as any other is with one.
+    record slot-fill { slot: string, name: string, reads: option<string> }
+
+    /// The model's slots laid as `fills` from here on, until the next call or
+    /// this program's end; with none, nothing is held for it. Every program
+    /// reads the one copy of a slot, so this waits while others hold other
+    /// files there: call it once, before the passes that read them. A pass
+    /// with a lane that reads a slot nothing is laid in fails.
+    lay: func(fills: list<slot-fill>) -> result<_, error>;
 
     /// Submit ONE FRAME on `on`: exactly `model.frame-size()` ordered slots.
     /// Slot i executes in wave i of the frame; the composer never moves a

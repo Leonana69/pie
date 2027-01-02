@@ -90,20 +90,6 @@ impl Buffer {
         }
     }
 
-    /// A buffer the caller writes whole before it is read: its pages are
-    /// taken as they are written, not zeroed here first.
-    pub(crate) fn unwritten(device: &super::Context, bytes: u64) -> Result<Buffer> {
-        if bytes == 0 {
-            return Buffer::zeroed(device, 0);
-        }
-        Ok(Buffer {
-            slab: device.reserve(bytes)?,
-            bytes,
-            keep: None,
-            host: true,
-        })
-    }
-
     pub fn mapped(
         device: &super::Context,
         map: std::sync::Arc<crate::mapping::Mapping>,
@@ -208,19 +194,12 @@ impl Buffer {
     }
 
     #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        self.keep.is_some()
-    }
-
-    /// Whether `contents()` names these bytes on the host.
-    #[must_use]
-    pub fn is_host(&self) -> bool {
-        self.host
-    }
-
-    #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    pub(crate) fn private_bytes(&self) -> u64 {
+        if self.keep.is_some() { 0 } else { self.bytes }
     }
 
     pub(crate) fn slab(&self) -> &Slab {
@@ -359,14 +338,6 @@ impl FileWriter {
 }
 
 impl Buffer {
-    /// Its first `len` floats, as the device reads them.
-    pub(crate) fn floats_mut(&mut self, len: usize) -> Result<&mut [f32]> {
-        let bytes = self.as_mut_slice(0, len.saturating_mul(4))?;
-        // SAFETY: a buffer starts on a page, so `bytes` is aligned for the
-        // `len` floats it spans, and any four bytes are an `f32`.
-        Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<f32>(), len) })
-    }
-
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         self.writable("write")?;
         self.span(offset, bytes.len() as u64)?;

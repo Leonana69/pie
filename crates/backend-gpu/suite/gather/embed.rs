@@ -65,6 +65,7 @@ fn the_embeddings_answer_the_reference() {
             table,
             VOCAB as u32,
             yt(y, n, hidden),
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, n, hidden)),
         )
     });
     close(&gpu.down(y, n * hidden), &want, "embed");
@@ -92,6 +93,7 @@ fn the_embeddings_answer_the_reference() {
             table,
             VOCAB as u32,
             yt(y, 2, 3 * hidden),
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, 2, 3 * hidden)),
         )
     });
     close(&gpu.down(y, n * hidden), &want, "embed concat");
@@ -127,6 +129,7 @@ fn the_embeddings_answer_the_reference() {
             table,
             VOCAB as u32,
             yt(y, 2, hidden),
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, 2, hidden)),
         )
     });
     close(&gpu.down(y, 2 * hidden), &want, "embed weighted");
@@ -180,6 +183,7 @@ fn the_embeddings_answer_the_reference() {
                 sb(bank),
                 VOCAB as u32,
                 yt(y, n, hidden),
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, n, hidden)),
             )
         });
         close(
@@ -195,6 +199,7 @@ fn the_embeddings_answer_the_reference() {
                 sb(bank),
                 VOCAB as u32,
                 yt(y, 2, 3 * hidden),
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, 2, 3 * hidden)),
             )
         });
         close(
@@ -250,6 +255,7 @@ fn the_embeddings_answer_the_reference() {
                     first,
                     bank.codes.rows,
                     yt(y, n, hidden),
+                    backend_gpu::kernels_slang::ssm::RowSpan::whole(yt(y, n, hidden)),
                 )?;
             }
             Ok(())
@@ -277,10 +283,144 @@ fn an_f32_table_gathers_its_rows() {
     let landed = Tensor::new(y, ids.len() as u32, hidden as u32, Dtype::F32);
     let ids_t = Tensor::new(at, ids.len() as u32, 1, Dtype::I32);
     gpu.run(|c| {
-        backend_gpu::kernels_slang::gather::embed::embed(c, ids_t, table, VOCAB as u32, landed)
+        backend_gpu::kernels_slang::gather::embed::embed(
+            c,
+            ids_t,
+            table,
+            VOCAB as u32,
+            landed,
+            backend_gpu::kernels_slang::ssm::RowSpan::whole(landed),
+        )
     });
     let want: Vec<f32> = (ids.iter())
         .flat_map(|id| rows[id * hidden..][..hidden].to_vec())
         .collect();
     assert_eq!(gpu.down_f32(y, want.len()), want);
+}
+
+/// Rows bound whole and landed from a row past their first: what the same
+/// ids land from row 0, and no row before them or after.
+#[test]
+fn a_gather_lands_its_window_s_rows_and_no_other() {
+    use backend_gpu::kernels_slang::gather::embed::{embed, embed_concat, embed_weighted};
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const HIDDEN: usize = 8;
+    let (table, values) = gpu.up(&noise(17, VOCAB * HIDDEN));
+    let table = Tensor::new(table, VOCAB as u32, HIDDEN as u32, Dtype::Bf16);
+    let ids = [3i32, 0, 9, 1, 7, 2, 5, 4, 8, 6];
+    for per in [1usize, 2] {
+        let rows = ids.len() / per;
+        let of = |buf, width: usize, dtype| Tensor::new(buf, rows as u32, width as u32, dtype);
+        let taps = of(gpu.up_i32(&ids), per, Dtype::I32);
+        let ones = of(gpu.up_f32(&vec![1.0; ids.len()]), per, Dtype::F32);
+        for (row0, count) in [(0, rows), (1, 3), (3, rows - 3)] {
+            let window = RowSpan {
+                row0: row0 as u32,
+                rows: count as u32,
+            };
+            let inside = |row: usize| (row0..row0 + count).contains(&row);
+            let side: Vec<f64> = (0..ids.len() * HIDDEN)
+                .map(|at| {
+                    let taken = values[ids[at / HIDDEN] as usize * HIDDEN + at % HIDDEN];
+                    f64::from(if inside(at / HIDDEN / per) {
+                        taken
+                    } else {
+                        0.0
+                    })
+                })
+                .collect();
+            let y = gpu.zeros(side.len());
+            let landed = of(y, per * HIDDEN, Dtype::Bf16);
+            gpu.run(|c| match per {
+                1 => embed(c, taps, table, VOCAB as u32, landed, window),
+                _ => embed_concat(c, taps, table, VOCAB as u32, landed, window),
+            });
+            close(&gpu.down(y, side.len()), &side, "a window's rows");
+            let sum: Vec<f64> = (0..rows * HIDDEN)
+                .map(|at| {
+                    let of_tap = |tap| side[(at / HIDDEN * per + tap) * HIDDEN + at % HIDDEN];
+                    (0..per).map(of_tap).sum()
+                })
+                .collect();
+            let y = gpu.zeros(sum.len());
+            let landed = of(y, HIDDEN, Dtype::Bf16);
+            gpu.run(|c| embed_weighted(c, taps, ones, table, VOCAB as u32, landed, window));
+            close(&gpu.down(y, sum.len()), &sum, "a window's weighted rows");
+        }
+    }
+}
+
+/// Rows of 33 values, which start or end mid-word, from the whole table and
+/// from its runs: each lands beside its neighbours, and the values of the
+/// rows around the window stay as they were.
+#[test]
+fn rows_of_an_odd_width_land_beside_their_neighbours() {
+    use backend_gpu::kernels_slang::gather::embed::{embed, embed_rows};
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const WIDE: usize = 33;
+    let half = |rows: usize| Tensor::new(0, rows as u32, WIDE as u32, Dtype::Bf16);
+    let (whole, values) = gpu.up(&noise(23, VOCAB * WIDE));
+    // The table's runs: rows `0..6` and `6..`.
+    let runs = [0, 6].map(|first: usize| {
+        let rows = &values[first * WIDE..][..WIDE * if first == 0 { 6 } else { VOCAB - 6 }];
+        (first as u32, gpu.up(rows).0, rows.len() / WIDE)
+    });
+    let ids = [7i32, 0, 3, 9, -1, 12, 6];
+    let named = Tensor::new(gpu.up_i32(&ids), ids.len() as u32, 1, Dtype::I32);
+    let over = |buf: u32, t: Tensor| Tensor { buf, ..t };
+    for (row0, count) in [(0, ids.len()), (1, 1), (1, 4), (2, 5)] {
+        let window = RowSpan {
+            row0: row0 as u32,
+            rows: count as u32,
+        };
+        let want: Vec<f64> = (0..ids.len() * WIDE)
+            .map(|at| {
+                let id = usize::try_from(ids[at / WIDE]).unwrap_or(VOCAB);
+                let row = if id < VOCAB { id } else { 0 };
+                let inside = (row0..row0 + count).contains(&(at / WIDE));
+                f64::from(if inside {
+                    values[row * WIDE + at % WIDE]
+                } else {
+                    1.0
+                })
+            })
+            .collect();
+        for cut in [false, true] {
+            let y = gpu.up(&vec![1.0; want.len() + 1]).0;
+            let landed = over(y, half(ids.len()));
+            gpu.run(|c| {
+                if !cut {
+                    return embed(
+                        c,
+                        named,
+                        over(whole, half(VOCAB)),
+                        VOCAB as u32,
+                        landed,
+                        window,
+                    );
+                }
+                for (first, buf, rows) in runs {
+                    embed_rows(
+                        c,
+                        named,
+                        over(buf, half(rows)),
+                        first,
+                        VOCAB as u32,
+                        landed,
+                        window,
+                    )?;
+                }
+                Ok(())
+            });
+            close(&gpu.down(y, want.len()), &want, "rows of an odd width");
+        }
+    }
 }

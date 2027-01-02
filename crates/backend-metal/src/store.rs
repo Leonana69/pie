@@ -5,7 +5,6 @@ pub mod layout;
 pub mod pool;
 mod pools;
 pub mod streamed;
-pub mod windowed;
 
 pub use pools::{GuestPiece, Pools, RingRows, Rows, RsRows, TablePaging, WindowRows};
 
@@ -213,11 +212,6 @@ fn compressed_rows(trace: &Trace) -> Vec<(u32, u64)> {
         }
     }
     rows
-}
-
-/// Test-only full-history estimate of `trace`'s KV and state at `paging`.
-pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
-    Ok(PoolDemand::of(trace, paging)?.bytes(paging.pages()))
 }
 
 struct Widths {

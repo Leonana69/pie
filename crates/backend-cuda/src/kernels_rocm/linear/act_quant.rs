@@ -386,31 +386,6 @@ pub const fn fp8_item_rows(rows: u32) -> u32 {
     }
 }
 
-/// `y = act · wᵀ` for an `e4m3tile128` `w` (`codes` e4m3 `[n, k]` made
-/// canonical at load, `factors` f32 a 128x128 block) against `act` (bf16)
-/// quantized as e4m3 under f32 scales a 1x128 block (`amax / 448`), on the
-/// FP8 matrix core (the rows quantized by `quantized_codes` first): each
-/// block's products summed in f32, then folded under the weight's factor
-/// and the row's scale. Up to 64 rows the decode tile, past them the
-/// prefill tile, 128 rows against 128 of the weight. K is sliced while the
-/// tiles are few, each slice's partial summed after.
-#[allow(clippy::too_many_arguments)]
-pub fn matmul_fp8(
-    ctx: &Ctx,
-    op: &'static str,
-    act: Tensor,
-    codes: Tensor,
-    factors: Tensor,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    dtype_dispatch!(op, act.dtype, { Bf16 => () });
-    if act.rows == 0 {
-        return Ok(());
-    }
-    let (q, act_scales) = quantized_codes(ctx, op, act, FP8_BLOCK, false, 1)?;
-    matmul_fp8_quantized(ctx, op, q, act_scales, codes, factors, y)
-}
-
 /// The holds a region keeps for quantized rows (`quantized_codes_held`).
 pub const FP8_HOLDS: usize = 8;
 
@@ -479,7 +454,7 @@ pub fn quantized_codes_held(
     Ok((codes, scales))
 }
 
-/// `y = act · wᵀ` as `matmul_fp8`, the rows already quantized (`act` their
+/// `y = act · wᵀ` over an fp8 bank, the rows already quantized (`act` their
 /// codes, `act_scales` their scales).
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_fp8_quantized(
@@ -609,6 +584,19 @@ pub fn matmul_fp8b32_lanes(
 /// `linear/moe_kit.hip`): a plane read through one must lie under it.
 const FP8_CODES_REACH: u64 = 0xffff_f000;
 
+/// Refuses a product of e4m3 codes on an MI200 (gfx90a), whose matrix core
+/// multiplies none.
+pub(crate) fn fp8_core(op: &'static str) -> Result<(), Error> {
+    use crate::kernels_cuda::jit::{cache, device};
+    if device::current().and_then(cache::arch) == Some("gfx90a") {
+        return Err(refuse(
+            op,
+            "an MI200's matrix core (gfx90a) multiplies no FP8: serve this weight in bf16",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fire_fp8_dense(
     ctx: &Ctx,
@@ -620,6 +608,7 @@ fn fire_fp8_dense(
     y: &mut Tensor,
     sb: u32,
 ) -> Result<(), Error> {
+    fp8_core(op)?;
     let act = q;
     let (n, k) = (codes.rows, codes.width);
     // Both tiles read the codes through one buffer descriptor, whose reach

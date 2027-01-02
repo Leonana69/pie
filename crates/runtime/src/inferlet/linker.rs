@@ -99,8 +99,7 @@ impl Linker {
     }
 
     /// A guest's timer is input from outside: `wasi:clocks`' waits run as
-    /// WASI runs them, the process's lanes parked while one is pending
-    /// ([`crate::inferlet::process::away_while`]).
+    /// WASI runs them, told as such ([`crate::inferlet::process::GuestWaits::outside`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn timers_wait_outside(linker: &mut WasmLinker<ProcessCtx>) -> Result<()> {
         use wasmtime_wasi::clocks::WasiClocksView;
@@ -109,17 +108,14 @@ impl Linker {
         let mut clock = linker.instance("wasi:clocks/monotonic-clock@0.3.0")?;
         clock.func_wrap_concurrent("wait-until", |store, (when,): (u64,)| {
             Box::pin(async move {
-                let (pid, now) = store.with(|mut access| {
+                let (waits, now) = store.with(|mut access| {
                     let ctx = access.get();
-                    let pid = ctx.id();
-                    ctx.clocks().now().map(|now| (pid, now))
+                    let waits = ctx.guest_waits();
+                    ctx.clocks().now().map(|now| (waits, now))
                 })?;
                 if when > now {
-                    crate::inferlet::process::away_while(
-                        pid,
-                        tokio::time::sleep(std::time::Duration::from_nanos(when - now)),
-                    )
-                    .await;
+                    let wait = std::time::Duration::from_nanos(when - now);
+                    waits.outside(tokio::time::sleep(wait)).await;
                 }
                 Ok(())
             })
@@ -127,12 +123,9 @@ impl Linker {
         clock.func_wrap_concurrent("wait-for", |store, (how_long,): (u64,)| {
             Box::pin(async move {
                 if how_long > 0 {
-                    let pid = store.with(|mut access| access.get().id());
-                    crate::inferlet::process::away_while(
-                        pid,
-                        tokio::time::sleep(std::time::Duration::from_nanos(how_long)),
-                    )
-                    .await;
+                    let waits = store.with(|mut access| access.get().guest_waits());
+                    let wait = std::time::Duration::from_nanos(how_long);
+                    waits.outside(tokio::time::sleep(wait)).await;
                 }
                 Ok(())
             })
@@ -153,22 +146,18 @@ impl Linker {
 
     /// componentize-js 0.23 and componentize-py 0.25 still import WASI 0.2
     /// (cli, io and random; JavaScript also clocks, filesystem and http): a
-    /// language component gets it beside 0.3. Delete with them.
-    fn with_wasi_0_2(
-        linker: &WasmLinker<ProcessCtx>,
-        policy: &InstancePolicy,
-    ) -> Result<WasmLinker<ProcessCtx>> {
+    /// language component gets it beside 0.3, its http whatever the sandbox
+    /// lets, as 0.3's: the component imports it whether its program sends or
+    /// not, and the hooks both send through refuse where there is no network
+    /// (`PieHttpHooks`). Delete with them.
+    fn with_wasi_0_2(linker: &WasmLinker<ProcessCtx>) -> Result<WasmLinker<ProcessCtx>> {
         let mut linker = linker.clone();
         #[cfg(not(target_arch = "wasm32"))]
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         #[cfg(target_arch = "wasm32")]
         wasmtime_wasi::p2::add_to_linker(&mut linker)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if policy.network.allow {
-            wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = policy;
+        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
         Ok(linker)
     }
 
@@ -184,7 +173,6 @@ impl Linker {
     /// install or load ([`prepare`]), so a launch finds it linked.
     async fn pre(
         engine: &Engine,
-        policy: &InstancePolicy,
         base_linker_cache: &BaseLinkerCache,
         instance_pre_cache: &InstancePreCache,
         program: &Program,
@@ -196,7 +184,7 @@ impl Linker {
             .get_or_try_init(|| async {
                 let started = crate::rt::Instant::now();
                 let base_linker = Self::base_linker(engine, base_linker_cache).await?;
-                let pre = Self::linker_for(engine, &base_linker, component, language, policy)?
+                let pre = Self::linker_for(engine, &base_linker, component, language)?
                     .instantiate_pre(component)
                     .map_err(|error| anyhow!("Instantiation pre-link error: {error}"))?;
                 tracing::debug!(
@@ -213,7 +201,6 @@ impl Linker {
 
     async fn prepare(
         engine: Engine,
-        policy: InstancePolicy,
         base_linker_cache: BaseLinkerCache,
         instance_pre_cache: InstancePreCache,
         program: &Program,
@@ -224,7 +211,6 @@ impl Linker {
         let language = main.script.is_some();
         Self::pre(
             &engine,
-            &policy,
             &base_linker_cache,
             &instance_pre_cache,
             program,
@@ -260,7 +246,6 @@ impl Linker {
 
         let pre = Self::pre(
             &engine,
-            &policy,
             &base_linker_cache,
             &instance_pre_cache,
             program,
@@ -290,10 +275,9 @@ impl Linker {
         linker: &'a WasmLinker<ProcessCtx>,
         _component: &Component,
         language: bool,
-        policy: &InstancePolicy,
     ) -> Result<std::borrow::Cow<'a, WasmLinker<ProcessCtx>>> {
         Ok(if language {
-            std::borrow::Cow::Owned(Self::with_wasi_0_2(linker, policy)?)
+            std::borrow::Cow::Owned(Self::with_wasi_0_2(linker)?)
         } else {
             std::borrow::Cow::Borrowed(linker)
         })
@@ -305,10 +289,9 @@ impl Linker {
         linker: &'a WasmLinker<ProcessCtx>,
         component: &Component,
         language: bool,
-        policy: &InstancePolicy,
     ) -> Result<std::borrow::Cow<'a, WasmLinker<ProcessCtx>>> {
         let mut linker = if language {
-            Self::with_wasi_0_2(linker, policy)?
+            Self::with_wasi_0_2(linker)?
         } else {
             linker.clone()
         };
@@ -358,12 +341,10 @@ impl ServiceHandler for Linker {
             }
             Message::Prepare { program, response } => {
                 let engine = self.engine.clone();
-                let policy = self.policy.clone();
                 let base_cache = Arc::clone(&self.base_linker_cache);
                 let pre_cache = Arc::clone(&self.instance_pre_cache);
                 crate::rt::spawn(async move {
-                    let result =
-                        Linker::prepare(engine, policy, base_cache, pre_cache, &program).await;
+                    let result = Linker::prepare(engine, base_cache, pre_cache, &program).await;
                     let _ = response.send(result);
                 });
             }

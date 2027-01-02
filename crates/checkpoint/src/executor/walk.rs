@@ -30,7 +30,7 @@ use crate::plan::{
     CONVERT_TILE_MAP_MASK, DestExtent, Extent, GatherSpec, LoadPlan, SourceExtent, StorageInstr,
     TileMapKind, TransformSpec,
 };
-use crate::types::{BufferId, DType, Encoding, QuantScheme, RepackLayout, TILED_BAND, TILED_STEP};
+use crate::types::{BufferId, DType, Encoding, QuantScheme, RepackLayout};
 
 #[derive(Debug, Clone)]
 enum BufferLoc {
@@ -1078,9 +1078,42 @@ fn par_blocks(
     out
 }
 
+/// `bytes`, codes of `from` bits each in one little-endian bit stream, as the
+/// same codes of `to` bits each.
+fn widened_codes(bytes: &[u8], from: u8, to: u8) -> Result<Vec<u8>, Error> {
+    let (from, to) = (usize::from(from), usize::from(to));
+    // Eight codes fill whole bytes at any width.
+    if from == 0 || from >= to || to > 8 || !bytes.len().is_multiple_of(from) {
+        return Err(invalid(format!(
+            "host Transcode widens no {} bytes of {from}-bit codes to {to} bits",
+            bytes.len()
+        )));
+    }
+    Ok(par_blocks(
+        bytes,
+        from,
+        to,
+        |source: &[u8], chunk: &mut [u8]| {
+            for (eight, out) in source.chunks_exact(from).zip(chunk.chunks_exact_mut(to)) {
+                let read =
+                    |bits: u64, (at, &byte): (usize, &u8)| bits | u64::from(byte) << (8 * at);
+                let held = eight.iter().enumerate().fold(0u64, read);
+                let mask = (1u64 << from) - 1;
+                let wide = (0..8).fold(0u64, |wide, code| {
+                    wide | (held >> (from * code) & mask) << (to * code)
+                });
+                out.copy_from_slice(&wide.to_le_bytes()[..to]);
+            }
+        },
+    ))
+}
+
 /// `bytes`, whole blocks of `transform.from`, landed as the blocks of
 /// `transform.to` holding the same weights.
 fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, Error> {
+    if let Some((from, to)) = transform.code_bits {
+        return widened_codes(bytes, from, to);
+    }
     let (Some(from), Some(to)) = (transform.from, transform.to) else {
         return Err(invalid("host Transcode names no source and target scheme"));
     };
@@ -1838,58 +1871,7 @@ impl Walk<'_, '_> {
                              and the fragment map has no column padding"
                         )));
                     }
-                    let row_bytes = cols / 2;
-                    if bytes.len() < rows * row_bytes {
-                        return Err(invalid(format!(
-                            "TiledAffineU4Weight Repack reads {rows} rows of {row_bytes} bytes \
-                             from a {}-byte operand",
-                            bytes.len()
-                        )));
-                    }
-                    let band = TILED_BAND as usize;
-                    if target_rows == rows.div_ceil(band) * band
-                        && cols.is_multiple_of(TILED_STEP as usize)
-                    {
-                        return crate::recipe::pack_u4g64_tiled(bytes, rows, cols);
-                    }
-                    let quad = (TILED_STEP / TILED_BAND) as usize;
-                    let bands = target_rows / band;
-                    let k_tiles = cols / band;
-                    let quads = k_tiles / quad;
-                    let mut out = vec![0u8; target_rows * row_bytes];
-                    let mut at = 0usize;
-                    for b in 0..bands {
-                        for kq in 0..quads {
-                            for lane in 0..32usize {
-                                for word in 0..quad {
-                                    let kt = kq * quad + word;
-                                    let col_of = lane / 4;
-                                    let k_base = kt * band + 2 * (lane % 4);
-                                    let mut res = 0u32;
-                                    for s in 0..4usize {
-                                        let col = b * band + col_of + usize::from(s >= 2) * 8;
-                                        let k_off = usize::from(s % 2 == 1) * 8;
-                                        for h in 0..2usize {
-                                            if col >= rows {
-                                                continue;
-                                            }
-                                            let kk = k_base + k_off + h;
-                                            let byte = bytes[col * row_bytes + kk / 2];
-                                            let code = if kk.is_multiple_of(2) {
-                                                u32::from(byte & 0xF)
-                                            } else {
-                                                u32::from(byte >> 4)
-                                            };
-                                            res |= code << (4 * (s + 4 * h));
-                                        }
-                                    }
-                                    out[at * 4..at * 4 + 4].copy_from_slice(&res.to_le_bytes());
-                                    at += 1;
-                                }
-                            }
-                        }
-                    }
-                    Ok(out)
+                    crate::recipe::pack_u4g64_tiled(bytes, rows, cols)
                 }
                 RepackLayout::TiledAffineFactor => {
                     if target_cols != cols {
@@ -1898,27 +1880,7 @@ impl Walk<'_, '_> {
                              and a band's padding is rows and not groups"
                         )));
                     }
-                    const FACTOR: usize = 2;
-                    if bytes.len() < rows * cols * FACTOR {
-                        return Err(invalid(format!(
-                            "TiledAffineFactor Repack reads {rows} rows of {cols} two-byte \
-                             factors from a {}-byte operand",
-                            bytes.len()
-                        )));
-                    }
-                    let band = TILED_BAND as usize;
-                    let mut out = vec![0u8; target_rows * cols * FACTOR];
-                    for (at, slot) in out.as_chunks_mut::<FACTOR>().0.iter_mut().enumerate() {
-                        let j = at % band;
-                        let rest = at / band;
-                        let g = rest % cols;
-                        let row = rest / cols * band + j;
-                        if row < rows {
-                            let from = (row * cols + g) * FACTOR;
-                            slot.copy_from_slice(&bytes[from..from + FACTOR]);
-                        }
-                    }
-                    Ok(out)
+                    crate::recipe::pack_tiled_factor(bytes, rows, cols, target_rows)
                 }
                 RepackLayout::AwqU4Codes
                 | RepackLayout::AwqU4Zeros
@@ -1970,10 +1932,6 @@ impl Walk<'_, '_> {
                     let width = bytes.len() / count;
                     Ok(crate::recipe::transpose_elems(bytes, rows, cols, width))
                 }
-                other => Err(invalid(format!(
-                    "host storage executor does not implement the {other:?} Repack layout; it \
-                     is the mxfp4 MoE device path's, and no plan in this tree lowers one here"
-                ))),
             }
         };
 
@@ -2739,13 +2697,15 @@ impl Walk<'_, '_> {
         }
         let planes = lead.iter().product::<i64>();
         let (true_rows, scale_rows) = (planes * true_rows, planes * scale_rows);
-        // f32 factors, or e8m0 exponents (a factor of 2^(e - 127) each)
-        let factor_bytes = match scale.encoding {
-            Encoding::Raw(DType::F32) => 4,
-            Encoding::Raw(DType::E8m0) => 1,
+        // factors, or e8m0 exponents (a factor of 2^(e - 127) each)
+        let (width, held) = match scale.encoding {
+            Encoding::Raw(DType::F32) => (4u32, DType::F32),
+            Encoding::Raw(DType::Bf16) => (2, DType::Bf16),
+            // (a release may store its exponents as the bytes they are)
+            Encoding::Raw(DType::E8m0 | DType::U8) => (1, DType::E8m0),
             _ => {
                 return Err(invalid(format!(
-                    "FP8 Encode scale '{}' must be F32 factors or E8M0 exponents",
+                    "FP8 Encode scale '{}' must be F32 or BF16 factors or E8M0 exponents",
                     scale.name
                 )));
             }
@@ -2783,7 +2743,6 @@ impl Walk<'_, '_> {
             )));
         }
 
-        let width: u32 = factor_bytes;
         let factor_bytes = self.read_extent(&SourceExtent {
             file_id: scale.file_id,
             tensor_id: scale.id,
@@ -2798,17 +2757,16 @@ impl Walk<'_, '_> {
                     dst_stride: i64::from(width),
                 }],
             },
-            dtype: if width == 4 { DType::F32 } else { DType::E8m0 },
+            dtype: held,
         })?;
-        let factors: Vec<f32> = if width == 4 {
-            factor_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
+        let factors: Vec<f32> = match held {
+            DType::F32 => (factor_bytes.as_chunks::<4>().0.iter())
                 .map(|le| f32::from_le_bytes(*le))
-                .collect()
-        } else {
-            factor_bytes.iter().map(|&e| exp2_e8m0(e)).collect()
+                .collect(),
+            DType::Bf16 => (factor_bytes.as_chunks::<2>().0.iter())
+                .map(|le| f32::from_bits(u32::from(u16::from_le_bytes(*le)) << 16))
+                .collect(),
+            _ => factor_bytes.iter().map(|&e| exp2_e8m0(e)).collect(),
         };
         if factors.len() != scale_rows * scale_cols {
             return Err(invalid(format!(

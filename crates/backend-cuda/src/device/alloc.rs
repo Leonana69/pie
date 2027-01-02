@@ -70,6 +70,12 @@ fn alloc(bytes: usize) -> Result<*mut core::ffi::c_void> {
             ),
         ));
     }
+    if !crate::device::ctx::present() {
+        return Err(Fault::program(
+            "device::alloc",
+            format!("a device buffer of {bytes} bytes was asked on a machine with no card"),
+        ));
+    }
     let mut base: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: `base` is a live local the call fills.
     let code = unsafe { rt::cudaMalloc(&raw mut base, bytes) };
@@ -669,6 +675,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         #[cfg(feature = "device")]
+        if crate::device::silence::standing() {
+            return;
+        }
+        #[cfg(feature = "device")]
         if self.ptr != 0 && !self.lent {
             if SERVING.get() {
                 // A free waits on the device: never while its load serves.
@@ -763,16 +773,36 @@ impl Pinned {
     /// there, a fraction of `cudaHostAlloc`'s time under its lock and of its
     /// unpinning at exit. [`Pinned::mapped`]'s where that is refused.
     pub fn mapped_faulted(bytes: usize, threads: usize) -> Result<Pinned> {
-        #[cfg(target_os = "linux")]
-        if bytes > 0
-            && let Some(faulted) = Pinning::faulted(bytes, threads)
-            && let Ok(pinned) = faulted.lock()
+        Pinned::faulted_or(bytes, threads, Pinned::mapped)
+    }
+
+    /// [`Pinned::mapped_faulted`]'s, `other`'s where that is refused; both
+    /// asked again together where the host has plenty.
+    pub fn faulted_or(
+        bytes: usize,
+        threads: usize,
+        other: impl Fn(usize) -> Result<Pinned>,
+    ) -> Result<Pinned> {
+        let make = || {
+            #[cfg(target_os = "linux")]
+            if bytes > 0
+                && let Some(faulted) = Pinning::faulted(bytes, threads)
+                && let Ok(pinned) = faulted.lock()
+            {
+                return Ok(pinned);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = threads;
+            other(bytes)
+        };
+        #[cfg(feature = "device")]
         {
-            return Ok(pinned);
+            crate::device::ctx::pinned(bytes, make)
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = threads;
-        Pinned::mapped(bytes)
+        #[cfg(not(feature = "device"))]
+        {
+            make()
+        }
     }
 
     pub fn mapped_uninit(bytes: usize) -> Result<Pinned> {
@@ -822,14 +852,16 @@ impl Pinned {
             let mut host: *mut core::ffi::c_void = core::ptr::null_mut();
             // SAFETY: `host` is a live local; the allocation is this structure's, freed exactly once in `Drop`.
             unsafe {
-                crate::device::ctx::check(
-                    "cudaHostAlloc",
-                    rt::cudaHostAlloc(
-                        &raw mut host,
-                        bytes,
-                        rt::cudaHostAllocMapped | rt::cudaHostAllocPortable,
-                    ),
-                )?;
+                crate::device::ctx::pinned(bytes, || {
+                    crate::device::ctx::check(
+                        "cudaHostAlloc",
+                        rt::cudaHostAlloc(
+                            &raw mut host,
+                            bytes,
+                            rt::cudaHostAllocMapped | rt::cudaHostAllocPortable,
+                        ),
+                    )
+                })?;
                 if zeroed {
                     core::ptr::write_bytes(host.cast::<u8>(), 0, bytes);
                 }
@@ -908,6 +940,9 @@ impl Pinned {
 
 impl Drop for Pinned {
     fn drop(&mut self) {
+        if crate::device::silence::standing() {
+            return;
+        }
         if self.host.is_null() {
             return;
         }
@@ -1055,34 +1090,6 @@ pub struct Pinning {
 unsafe impl Send for Pinning {}
 
 impl Pinning {
-    /// `bytes` (rounded up to whole 2 MiB pages) from the kernel's reserved
-    /// huge pages (`vm.nr_hugepages`), or `None` when the pool cannot hold
-    /// them: reserved pages are set aside whole, so this never compacts, and
-    /// their unpinning when the process dies holds the driver's lock a fifth
-    /// as long as 4 KiB pages'.
-    #[cfg(target_os = "linux")]
-    #[must_use]
-    pub fn huge(bytes: usize) -> Option<Pinning> {
-        const HUGE_PAGE: usize = 2 << 20;
-        let bytes = bytes.max(1).next_multiple_of(HUGE_PAGE);
-        // SAFETY: a fresh private anonymous mapping of a stated length from
-        // the huge page pool; no fd, no offset, owned by nobody else.
-        let at = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB,
-                -1,
-                0,
-            )
-        };
-        (at != libc::MAP_FAILED).then(|| Pinning {
-            host: at.cast(),
-            bytes,
-        })
-    }
-
     /// `bytes` (rounded up to whole 2 MiB pages) of anonymous memory in
     /// transparent huge pages where the kernel has them, every page already
     /// faulted in by `threads` threads: locking it then only pins pages
@@ -1169,10 +1176,12 @@ fn register(host: *mut u8, bytes: usize) -> Result<u64> {
 
     // SAFETY: the caller's own live mapping, unregistered before it unmaps.
     unsafe {
-        crate::device::ctx::check(
-            "cudaHostRegister",
-            rt::cudaHostRegister(host.cast(), bytes, rt::cudaHostRegisterMapped),
-        )
+        crate::device::ctx::pinned(bytes, || {
+            crate::device::ctx::check(
+                "cudaHostRegister",
+                rt::cudaHostRegister(host.cast(), bytes, rt::cudaHostRegisterMapped),
+            )
+        })
     }?;
     let mut device: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: `host` is the mapping just registered.
@@ -1824,6 +1833,10 @@ fn lock_copy_by(at: u64, lock: impl FnOnce(*mut u8, usize) -> Result<u64>) -> Op
 
 #[must_use]
 pub fn is_host_pointer(at: u64) -> bool {
+    // (a test's walk seats its weights where no memory is)
+    if cfg!(test) && crate::sizing::stands_in(usize::try_from(at).unwrap_or(usize::MAX)) {
+        return false;
+    }
     #[cfg(feature = "device")]
     {
         use crate::device::rt;
@@ -1851,11 +1864,37 @@ pub fn is_host_pointer(at: u64) -> bool {
     }
 }
 
+/// Whether `at` is memory the device was given (its own, or host memory
+/// allocated or registered for it), where [`is_host_pointer`] counts pageable
+/// memory too.
+#[must_use]
+pub fn is_mapped(at: u64) -> bool {
+    #[cfg(feature = "device")]
+    {
+        use crate::device::rt;
+        // SAFETY: a zeroed attribute record the call fills; the query reads nothing else.
+        let mut attrs: rt::cudaPointerAttributes = unsafe { core::mem::zeroed() };
+        // SAFETY: as in [`is_host_pointer`]: `at` is only looked up.
+        let asked =
+            unsafe { rt::cudaPointerGetAttributes(&raw mut attrs, at as *const core::ffi::c_void) };
+        asked == rt::cudaError::cudaSuccess
+            && attrs.type_ != rt::cudaMemoryType::cudaMemoryTypeUnregistered
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = at;
+        false
+    }
+}
+
 #[must_use]
 pub fn is_capturing(stream: *mut core::ffi::c_void) -> bool {
     #[cfg(feature = "device")]
     {
         use crate::device::rt;
+        if !crate::device::ctx::present() {
+            return false;
+        }
         let mut status = rt::cudaStreamCaptureStatus::cudaStreamCaptureStatusNone;
         // SAFETY: a live stream handle and a local the query writes.
         let asked = unsafe { rt::cudaStreamIsCapturing(stream.cast(), &raw mut status) };

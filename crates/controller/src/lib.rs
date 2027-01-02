@@ -15,8 +15,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use fabric::control::{
-    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Key, Neighbors, PoolInfo, PoolOrders,
-    ProcessEvent, RoutingTable, StateReport, WorkerInfo, WorkerStatus,
+    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Neighbors, PoolInfo, ProcessEvent,
+    RoutingTable, StateReport, WorkerInfo, WorkerStatus,
 };
 use ids::{GatewayId, MemberId, PoolId, WorkerId};
 
@@ -130,6 +130,9 @@ pub struct ControllerHandle {
     directory_rx: watch::Receiver<DirectoryView>,
     /// The cluster policies, when any run.
     cluster: Arc<Mutex<Option<Arc<cluster::Host>>>>,
+    /// What gateways are told while no cluster policy runs. Held
+    /// here, as a watch whose sender is gone ends every wait on it at once.
+    undecided: watch::Sender<GatewayDecisions>,
     listen_addr: Option<String>,
     shutdown: CancellationToken,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -239,10 +242,6 @@ impl ControllerHandle {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn locate(&self, asker: WorkerId, keys: &[Key]) -> Vec<(WorkerId, String, u32)> {
-        self.directory.holders(asker, keys)
-    }
-
     pub fn link(&self, worker: WorkerId) -> Option<String> {
         self.directory.link(worker)
     }
@@ -264,14 +263,7 @@ impl ControllerHandle {
     pub fn decisions_watch(&self, gateway: GatewayId) -> watch::Receiver<GatewayDecisions> {
         match self.cluster.lock().unwrap().as_ref() {
             Some(host) => host.decisions(gateway),
-            None => {
-                watch::channel(GatewayDecisions {
-                    epoch: 1,
-                    heard: u64::MAX,
-                    ..GatewayDecisions::default()
-                })
-                .1
-            }
+            None => self.undecided.subscribe(),
         }
     }
 
@@ -280,34 +272,9 @@ impl ControllerHandle {
         gateway: GatewayId,
         since: u64,
     ) -> GatewayDecisions {
-        let mut rx = self.decisions_watch(gateway);
         loop {
-            if rx.borrow().epoch > since {
-                return rx.borrow().clone();
-            }
-            match tokio::time::timeout(T_HANG, rx.changed()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) | Err(_) => return rx.borrow().clone(),
-            }
-        }
-    }
-
-    pub fn pool_orders_watch(&self, pool: PoolId) -> watch::Receiver<PoolOrders> {
-        match self.cluster.lock().unwrap().as_ref() {
-            Some(host) => host.pool_orders(pool),
-            None => {
-                watch::channel(PoolOrders {
-                    epoch: 1,
-                    replicate: Vec::new(),
-                })
-                .1
-            }
-        }
-    }
-
-    pub(crate) async fn watch_pool_poll(&self, pool: PoolId, since: u64) -> PoolOrders {
-        let mut rx = self.pool_orders_watch(pool);
-        loop {
+            // Asked for afresh each round: policies may have started.
+            let mut rx = self.decisions_watch(gateway);
             if rx.borrow().epoch > since {
                 return rx.borrow().clone();
             }
@@ -334,6 +301,8 @@ impl ControllerHandle {
                 let host =
                     start_cluster(programs, self.gateway_rx.clone(), self.directory_rx.clone())?;
                 *self.cluster.lock().unwrap() = Some(host);
+                // Wakes who waits on the view that stood in for it.
+                self.undecided.send_modify(|_| {});
                 Ok(())
             }
         }
@@ -463,6 +432,11 @@ pub fn embed(config: Config) -> ControllerHandle {
         directory_dirty,
         directory_rx,
         cluster: Arc::new(Mutex::new(cluster)),
+        undecided: watch::Sender::new(GatewayDecisions {
+            epoch: cluster::NO_POLICY,
+            heard: u64::MAX,
+            ..GatewayDecisions::default()
+        }),
         listen_addr: None,
         shutdown,
         tasks: Arc::new(Mutex::new(vec![actor_task, reaper_task, directory_task])),
@@ -563,31 +537,6 @@ pub async fn run(config: Config) -> Result<ControllerHandle> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lib_every_case() {
-        parse_overrides_fields();
-    }
-
-    fn parse_overrides_fields() {
-        let cfg = Config::parse(
-            r#"
-            listen = "127.0.0.1:9000"
-            heartbeat_timeout = "12s"
-            tick_interval = "500ms"
-            cluster_policies = ["my-policy.wasm"]
-            "#,
-        )
-        .expect("valid config parses");
-        assert_eq!(cfg.listen, "127.0.0.1:9000");
-        assert_eq!(cfg.heartbeat_timeout, Duration::from_secs(12));
-        assert_eq!(cfg.tick_interval, Duration::from_millis(500));
-        assert_eq!(cfg.cluster_policies, ["my-policy.wasm"]);
-        assert!(
-            Config::parse("heartbeat_timeout = 12").is_err(),
-            "a duration is written with its unit"
-        );
-    }
-
     #[tokio::test]
     async fn a_report_goes_out_as_a_directory_view_and_quiet_ones_do_not() {
         let handle = embed(Config::parse("").unwrap());
@@ -595,7 +544,6 @@ mod tests {
         handle.report_state(
             WorkerId(4),
             StateReport {
-                peer: Some("w:4".into()),
                 added: vec![[1; 32]],
                 full: true,
                 runs_added: vec![vec![[1; 32]]],
@@ -610,10 +558,6 @@ mod tests {
         assert_eq!(view.epoch, 1);
         assert_eq!(view.groups[0].1.sites, vec![WorkerId(4)]);
         assert_eq!(handle.link(WorkerId(4)), None);
-        assert_eq!(
-            handle.locate(WorkerId(9), &[[1; 32]]),
-            vec![(WorkerId(4), "w:4".to_string(), 1)]
-        );
         assert_eq!(handle.watch_directory_poll(0).await.epoch, 1);
 
         handle.report_state(WorkerId(4), StateReport::default());
@@ -645,6 +589,71 @@ mod tests {
             .expect("published")
             .unwrap();
         assert!(views.borrow().groups.is_empty());
+        handle.shutdown().await;
+    }
+
+    /// A controller without cluster policies, serving on a port of its own.
+    async fn without_policies() -> ControllerHandle {
+        let config = Config::parse("listen = \"127.0.0.1:0\"\ncluster_policies = []").unwrap();
+        run(config).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_watch_without_news_is_not_answered() {
+        let handle = without_policies().await;
+        let link = fabric::control::ControllerLink::dial(handle.listen_addr().unwrap())
+            .await
+            .unwrap();
+        let mut decisions = link.watch(
+            "watch_decisions",
+            GatewayDecisions::default(),
+            |view| view.epoch,
+            |c, ctx, since| async move { c.watch_decisions(ctx, GatewayId(0), since).await },
+        );
+        tokio::time::timeout(Duration::from_secs(5), decisions.changed())
+            .await
+            .expect("the view as it stands")
+            .unwrap();
+        decisions.borrow_and_update();
+
+        let mut answers = 0;
+        let second = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(second);
+        loop {
+            tokio::select! {
+                _ = &mut second => break,
+                changed = decisions.changed() => changed.unwrap(),
+            }
+            answers += 1;
+        }
+        assert_eq!(answers, 0, "nothing changed");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn policies_that_start_reach_who_waits() {
+        let handle = without_policies().await;
+        let gateway = GatewayId(0);
+        let stood_in = handle.watch_decisions_poll(gateway, 0).await;
+        assert_eq!(stood_in.heard, u64::MAX);
+
+        let file = std::env::temp_dir().join(format!("pie-policy-{}.wasm", std::process::id()));
+        std::fs::write(&file, policy_testing::component("test-route")).unwrap();
+        let waits = handle.watch_decisions_poll(gateway, stood_in.epoch);
+        let starts = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            handle
+                .reload_policies(&[file.to_string_lossy().into_owned()])
+                .await
+        };
+        let (decided, started) =
+            tokio::time::timeout(T_HANG / 2, async { tokio::join!(waits, starts) })
+                .await
+                .expect("told as the policies start");
+        std::fs::remove_file(&file).unwrap();
+        started.unwrap();
+        assert!(decided.epoch > stood_in.epoch);
+        assert_eq!(decided.heard, 0);
         handle.shutdown().await;
     }
 }

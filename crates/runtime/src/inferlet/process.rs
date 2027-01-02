@@ -36,8 +36,8 @@ use self::ordered::{OrderedPermit, OrderedSemaphore};
 use super::linker;
 use super::program::Program;
 
-const RUN_INTERFACE: &str = "pie:inferlet/run@0.3.0";
-const HANDLER_INTERFACE: &str = "pie:inferlet/handler@0.3.0";
+const RUN_INTERFACE: &str = "pie:inferlet/run@0.7.0";
+const HANDLER_INTERFACE: &str = "pie:inferlet/handler@0.7.0";
 
 /// The failure `call_err` is, as a process's result says it: a planner
 /// error in its chain leads the text with its code, found by type.
@@ -485,24 +485,9 @@ pub(crate) fn blocks_on_planner(stage: &str) -> bool {
             | "enqueue: the activation rung"
             | "bind: its pair's move"
             | "seat the lanes"
+            | "submit: the rows before it, counted"
             | "plan: pages another pass computes"
     )
-}
-
-/// Awaits `wait`, input from outside the runtime that `pid`'s guest
-/// blocks on: a session receive, a timer, an HTTP response. Ready at once,
-/// it parks nothing. Pending, the process's lanes are parked first: no
-/// frame waits on a guest that waits on the outside, and each lane rejoins
-/// with its own next submit. A guest that computes, or waits on its own
-/// fires and channels, never comes here and stays awaited.
-pub(crate) async fn away_while<F: std::future::Future>(pid: ProcessId, wait: F) -> F::Output {
-    let mut wait = std::pin::pin!(wait);
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx))).await;
-    if let std::task::Poll::Ready(output) = first {
-        return output;
-    }
-    crate::scheduler::worker::notify_owner_away(pid);
-    wait.await
 }
 
 /// Awaits `step`, saying once [`STEP_SAYS_AFTER`] has passed that process
@@ -876,30 +861,9 @@ pub(crate) fn reset() {
     residency::reset();
 }
 
-/// `ctx` reads the weights with `set` merged in until it is torn down. Taken
-/// before any seat, never after, its prewarm permit given back first: one
-/// that waits here holds nothing that a process reading the weights waits
-/// on, or is ordered behind, at a gate.
-pub(crate) async fn read_weights(
-    ctx: &mut ProcessCtx,
-    set: crate::model::loras::Set,
-) -> Result<()> {
-    if crate::model::loras::served() {
-        drop(ctx.take_prewarm_permit());
-    }
-    let lease = said("loras", ctx.id(), crate::model::loras::lease(set)).await?;
-    ctx.set_weights_read(lease);
-    Ok(())
-}
-
-/// Admits `ctx` to bind, reading the model's own weights where it asked for
-/// no LoRAs before.
-pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) -> Result<()> {
+pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
     if ctx.execution_admitted() {
-        return Ok(());
-    }
-    if ctx.weights_read().is_none() {
-        read_weights(ctx, crate::model::loras::Set::default()).await?;
+        return;
     }
     let pid = ctx.id();
     if let Some(gate) = BIND_ADMISSION.get().flatten() {
@@ -915,20 +879,19 @@ pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) -> Result<()> {
         }
     }
     drop(ctx.take_prewarm_permit());
-    Ok(())
 }
 
-pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) -> Result<()> {
-    ensure_bind_admitted(ctx).await?;
+pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
+    ensure_bind_admitted(ctx).await;
     if ctx.execution_admitted() {
-        return Ok(());
+        return;
     }
     let started = Instant::now();
     let pid = ctx.id();
     let planner = crate::planner::planner_of(pid);
     let bind = seats_held().get_mut(&pid).and_then(|seat| seat.bind.take());
     let Some(seat) = take_seat(pid, planner.as_deref(), bind, admission_gates()).await else {
-        return Ok(());
+        return;
     };
     let seated = seat.exec.is_some();
     if let Some(gate) = ADMISSION.get().flatten()
@@ -943,7 +906,6 @@ pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) -> Result<()
     }
     crate::store::waiting::left(ctx.id());
     crate::policy::report(crate::policy::Event::Started(ctx.id()));
-    Ok(())
 }
 
 #[allow(
@@ -1411,6 +1373,7 @@ impl Process {
                     Some(session) => crate::policy::share::SessionId::Named(session.clone()),
                     None => crate::policy::share::SessionId::Process(process_id),
                 },
+                adapter: None,
             }),
         };
         crate::policy::report(crate::policy::Event::Arrived(process_id, arrival));
@@ -1462,7 +1425,8 @@ impl Process {
             store.data_mut().set_files(files);
             if let Some(lease) = lease {
                 let mut lease = lease;
-                lease.prepare()?;
+                let who = store.data().reads_as();
+                lease.prepare(who).await?;
                 lease.claim().await?;
                 let (bag, bound) = lease.bind(store.data_mut());
                 store.data_mut().set_handles(bag);

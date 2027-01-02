@@ -15,42 +15,10 @@ pub(crate) struct TestLane {
     /// be answered with how many went ([`crate::scheduler::give_back_held`]):
     /// unanswered by the next take, none did.
     pub(crate) give_backs: Vec<(ProcessId, tokio::sync::oneshot::Sender<usize>)>,
-}
-
-/// One copy handed to the lane, unlanded.
-pub(crate) struct LaneCopy {
-    /// Down to the disk tier.
-    pub(crate) to_disk: bool,
-    /// Up from the disk tier.
-    pub(crate) from_disk: bool,
-    /// The slots it copies, shape by shape (a shared pool's every copy).
-    pub(crate) slots: Option<::engine::chunk::SlotCopy>,
-    completion: ControlCompletion,
-}
-
-impl LaneCopy {
-    /// The copy lands: its completion resolves.
-    pub(crate) fn land(self) {
-        self.completion.resolve(&Ok(()));
-    }
-
-    /// The copy did not land (`engine::Landing::Failed`): its
-    /// destination is not to be trusted, its sources hold what they
-    /// held.
-    pub(crate) fn fail_landing(self, why: &str) {
-        self.completion.resolve(&Err(anyhow::Error::new(
-            crate::engine::completion::CopyLandingFailed(why.to_string()),
-        )));
-    }
-
-    /// The tier it copies down to is full (`engine::Error::TierFull`):
-    /// nothing on the device changed.
-    pub(crate) fn refuse_tier_full(self) {
-        self.completion
-            .resolve(&Err(anyhow::Error::new(::engine::Error::TierFull(
-                "the disk tier's slot file is full (test lane)".into(),
-            ))));
-    }
+    /// What the next pins are refused with, one each; none: they land.
+    pub(crate) pins_refused: std::collections::VecDeque<::engine::Error>,
+    /// The shard its flushes and pins go to, and what they go through.
+    pub(crate) shard: Option<(Arc<crate::store::vm::VmTracker>, ::shard::group::ShardGroup)>,
 }
 
 impl TestLane {
@@ -66,10 +34,6 @@ impl TestLane {
                 program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::new(SchedulerStats::default()),
-                device_domain: ::engine::MemoryDomain::Device {
-                    ordinal: 0,
-                    reach: ::engine::DeviceReach::Peer,
-                },
                 codegen_backend: None,
             }),
         };
@@ -82,46 +46,17 @@ impl TestLane {
             slot_turns: Default::default(),
             ended: Vec::new(),
             give_backs: Vec::new(),
+            pins_refused: Default::default(),
+            shard: None,
         }
     }
 
-    /// The copies submitted since the last take, in order; every pool
-    /// request is answered, a rebind by `rebind` as the lane runs it
-    /// (`store::roles::rebind`), every other item dropped.
-    pub(crate) fn take(
-        &mut self,
-        rebind: &mut dyn FnMut(::engine::Rebind) -> Result<()>,
-    ) -> Vec<LaneCopy> {
-        let mut copies = Vec::new();
+    /// Answers every pool and snapshot request made since the last take; any
+    /// other item is dropped.
+    pub(crate) fn take(&mut self) {
         self.give_backs.clear();
         while let Ok(item) = self.rx.try_recv() {
             match item {
-                SchedulerItem::CopyTracked { plan, completion } => {
-                    let disk = ::engine::MemoryDomain::LocalDisk;
-                    let (to_disk, from_disk) = match &plan {
-                        PreLaunchCopy::Slots(copy) => (copy.dst == disk, copy.src == disk),
-                        PreLaunchCopy::Kv(copy) => (copy.dst == disk, copy.src == disk),
-                        PreLaunchCopy::State(_) | PreLaunchCopy::ClonePages { .. } => {
-                            (false, false)
-                        }
-                    };
-                    let slots = match &plan {
-                        PreLaunchCopy::Slots(copy) => Some(copy.clone()),
-                        _ => None,
-                    };
-                    copies.push(LaneCopy {
-                        to_disk,
-                        from_disk,
-                        slots,
-                        completion,
-                    });
-                }
-                SchedulerItem::Pool {
-                    op: PoolOp::Rebind(change),
-                    response,
-                } => {
-                    let _ = response.send(rebind(change));
-                }
                 SchedulerItem::Pool {
                     op: PoolOp::ReadMemory(answer),
                     response,
@@ -137,7 +72,12 @@ impl TestLane {
                         ::engine::wire::ShardMutation::BackMore { chunks } => Some(*chunks),
                         _ => None,
                     }));
-                    let _ = response.send(Ok(()));
+                    let done = match (self.pins_refused.pop_front(), &mut self.shard) {
+                        (Some(why), _) => Err(why),
+                        (None, Some((tracker, shard))) => tracker.apply_vm_pins(shard, ops),
+                        (None, None) => Ok(()),
+                    };
+                    let _ = response.send(done.map_err(Into::into));
                 }
                 SchedulerItem::Pool { response, .. } => {
                     let _ = response.send(Ok(()));
@@ -155,7 +95,6 @@ impl TestLane {
                 _ => {}
             }
         }
-        copies
     }
 }
 

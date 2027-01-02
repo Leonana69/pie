@@ -27,9 +27,9 @@ use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
 use crate::control::Control;
-use crate::init::Start;
 use crate::preview::{self, Shown};
 use crate::reference::Sights;
+use crate::skips::{Branch, Skips};
 use crate::stored::Stored;
 use crate::{Failed, encode, encode_seen, lane, on};
 
@@ -131,19 +131,18 @@ pub fn streams(
 }
 
 /// What each of `texts` makes of the streams' inputs, by name: what the
-/// model states (`conditions`), each encoding reading the prompt as given;
+/// model states (`conditions`), each encoding reading the prompt alone;
 /// and, where a stream reads `context` and no condition makes it, its
 /// `text` reading's rows over the prompt in its format's `template` as
 /// `context` (and their count as `length`), and what else the reading reads
 /// out of each row by the name of an input. Nothing where neither does.
-/// `seen`, an edit's pictures the reading reads before each text. A
-/// CLIP is read at its layer `clip_skip` ([`model::ClipSkip`]), where given.
+/// `seen`, an edit's pictures the reading reads before each text. A text is
+/// first cleaned as the model's release cleans one (`text.clean`).
 pub fn prompted(
     pipe: &Pipeline,
     streams: &[Stream],
     template: &PromptTemplate,
     texts: &[&str],
-    clip_skip: Option<u32>,
     seen: Option<&Sights>,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
@@ -153,7 +152,7 @@ pub fn prompted(
         streams,
         template,
         texts,
-        (clip_skip, seen),
+        (seen, None),
         trace,
     )?;
     fires.submit(pipe)?;
@@ -178,15 +177,21 @@ impl Fires {
 }
 
 /// [`prompted`], its `text` reading's passes left in `fires` for the caller
-/// to send; the model's `conditions` are encoded on `pipe`.
+/// to send; the model's `conditions` are encoded on `pipe`, a CLIP of theirs
+/// read at its layer `clip_skip` ([`model::ClipSkip`]) where given.
 pub fn prompt_fires(
     (pipe, fires): (&Pipeline, &mut Fires),
     streams: &[Stream],
     template: &PromptTemplate,
     texts: &[&str],
-    (clip_skip, seen): (Option<u32>, Option<&Sights>),
+    (seen, clip_skip): (Option<&Sights>, Option<u32>),
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
+    let steps = compat::clean::stated(&model::meta_value()?)?;
+    let cleaned: Vec<_> = (texts.iter())
+        .map(|text| compat::clean::clean(text, &steps))
+        .collect();
+    let texts: &[&str] = &cleaned.iter().map(AsRef::as_ref).collect::<Vec<_>>();
     let mut stated = model::conditions()?;
     if let Some(at) = clip_skip {
         model::ClipSkip::read(&mut stated, at);
@@ -279,8 +284,9 @@ impl Scalar {
 }
 
 /// A loop to run: the streams laid out a lane each, what each group's
-/// prompt makes (`items` items, each `1 + cfg` groups: its prompt's, and
-/// its negative's under guidance), the schedule over a latent of `cells`
+/// prompt makes (`items` items, each `1 + cfg` of them: its prompt's, and
+/// its negative's under guidance; a group each, and one more of the prompt's
+/// under skip-layer guidance: [`Branch`]), the schedule over a latent of `cells`
 /// cells, and the constants the lanes bind by name.
 pub struct Denoise<'a> {
     pub streams: &'a [Stream],
@@ -297,12 +303,11 @@ pub struct Denoise<'a> {
     /// where every step runs at `guidance` ([`step_guidance`]).
     pub by_expert: Vec<f32>,
     pub cfg: bool,
-    pub constants: Vec<(&'static str, f32)>,
-    /// The picture its clips start from, at the first sigma of `sched`, in
-    /// place of noise alone.
-    pub start: Option<Start>,
+    /// The blocks its lanes skip, where the program reads them.
+    pub skips: Option<Skips>,
     /// The pictures it is told what to draw by, each in its part of the steps.
     pub controls: &'a [Control],
+    pub constants: Vec<(&'static str, f32)>,
     /// Channels of `made` the loop's prologue fills with zeros (a negative
     /// a model reads as zeros where a prompt's inputs go).
     pub zeroed: Vec<Channel>,
@@ -315,8 +320,25 @@ pub struct Denoise<'a> {
     /// edit's, over a stored sequence.
     pub edit: Option<&'a str>,
     /// Each group's sequence already read, over which its steps draw
-    /// ([`stored`](crate::stored)); empty for groups read whole each step.
+    /// ([`stored`](crate::stored), [`sequence`](crate::sequence)); empty for
+    /// groups read whole each step.
     pub stored: Vec<Stored>,
+}
+
+impl<'a> Denoise<'a> {
+    /// What each of an item's groups denoises, in their order.
+    fn branches(&self) -> Vec<Branch> {
+        let skipped = self.skips.as_ref().is_some_and(|s| s.beside.is_some());
+        Branch::all(self.cfg, skipped)
+    }
+
+    /// The reading its lanes run on for a step of the schedule's `reading`.
+    fn reading<'r>(&self, reading: &'r str) -> &'r str
+    where
+        'a: 'r,
+    {
+        self.edit.unwrap_or(reading)
+    }
 }
 
 /// A latent `from` of `shape`, mixed as a flow does with `sigma` of noise
@@ -338,8 +360,9 @@ pub struct Denoised {
 }
 
 /// A latent a drawing starts from, noised to its schedule's first sigma, and
-/// the cells drawn anew (`[rows, 1]`, 1 or 0) where a mask names them: the
-/// others are the latent's after every step, noised to where it lands.
+/// the cells drawn anew where a mask names them (`[rows, 1]`, from 1, over all
+/// the steps, by way of the last of them alone, to 0, not at all): until then
+/// each is the latent's after every step, noised to where it lands.
 #[derive(Clone, Copy)]
 pub struct Started {
     pub latent: Channel,
@@ -550,51 +573,52 @@ enum Bound {
     Timestep(InputAxis),
     Target(InputAxis),
     Constant(usize, InputAxis),
+    /// The blocks its group skips.
+    Skips,
 }
 
-/// Binds the lanes of `part`'s groups (of `d`'s, `1 + cfg` an item) on `pass` for `reading`, a stream a
+/// Binds the lanes of `part`'s groups (of `d`'s, a branch each) on `pass` for `reading`, a stream a
 /// lane: each input a stream is given, else what the loop makes of it
 /// ([`Bound`], from `chan`: a group, a stream, what it binds), else what its
 /// group's prompt makes. `constant` names a constant's index; `lands`,
 /// whether the step's landing timestep is bound. Returns the lanes placed
-/// and the voxel clips bound: one each voxel input a lane is given, as the
-/// engine counts a pass's clips (`model.max-pass-clips()`), and their rows
-/// (`model.max-pass-voxels()`). Every lane is drawn
-/// under the controls `under`, whose hints lie on its sample's own voxels.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one place binds a pass, real or weighed"
-)]
+/// and the voxel clips they carry, as the engine counts a pass's
+/// (`model.max-pass-clips()`), and their rows (`model.max-pass-voxels()`).
+/// Every lane is drawn under those of `d`'s controls that count (`under`),
+/// whose hints lie on its sample's own voxels.
 fn bind_part(
     pass: &ForwardPass,
-    reading: &str,
+    (reading, under): (&str, Under),
     part: &[u32],
     d: &Denoise<'_>,
     constant: impl Fn(&str) -> Option<usize>,
     mut chan: impl FnMut(u32, usize, Bound) -> std::result::Result<Channel, Failed>,
     lands: bool,
-    under: &[&Control],
 ) -> std::result::Result<(Vec<Placed>, Clips), Failed> {
-    let (per, variants) = (d.streams.len() as u32, 1 + u32::from(d.cfg));
+    let (per, branches) = (d.streams.len() as u32, d.branches());
+    let variants = branches.len() as u32;
     let (mut placed, mut clips) = (Vec::new(), Clips::default());
     for (pos, &g) in part.iter().enumerate() {
         let pos = pos as u32;
-        let made = (d.made.get(g as usize))
+        // (a skipped group reads what its prompt's does)
+        let negative = branches[(g % variants) as usize] == Branch::Unconditional;
+        let of = g / variants * (1 + u32::from(d.cfg)) + u32::from(negative);
+        let made = (d.made.get(of as usize))
             .ok_or_else(|| format!("no prompt's inputs for group {g} of {variants} an item"))?;
         for (s, stream) in d.streams.iter().enumerate() {
             let at = pos * per + s as u32;
-            on(pass, at, d.edit.unwrap_or(reading), &stream.name)?;
+            on(pass, at, d.reading(reading), &stream.name)?;
             for (switch, value) in &stream.switches {
                 pass.switch(at, switch, value)?;
             }
-            for control in under {
+            if d.stored.is_empty() {
+                pass.group(at, pos)?;
+            }
+            for control in under.of(d.controls) {
                 control.on(pass, at)?;
                 if stream.sample.is_some() {
                     control.bind(pass, at)?;
                 }
-            }
-            if d.stored.is_empty() {
-                pass.group(at, pos)?;
             }
             // A stream holding no sample and given nothing conditions its
             // group: the context rows the prompt made. A given latent's rows
@@ -612,10 +636,9 @@ fn bind_part(
                     let dims = shape.dims();
                     dims[..dims.len().saturating_sub(1)].iter().product()
                 }
-                (None, None) => (made
-                    .get(stream.name.as_str())
-                    .or_else(|| made.get("context")))
-                .map_or(0, |rows| rows.shape().dims()[0]),
+                (None, None) => (made.get(stream.name.as_str()))
+                    .or_else(|| made.get("context"))
+                    .map_or(0, |rows| rows.shape().dims()[0]),
             };
             placed.push(Placed {
                 lane: at,
@@ -623,9 +646,10 @@ fn bind_part(
                 context,
                 rows,
             });
+            let mut reads = Vec::new();
             for input in &stream.decl.inputs {
                 if let Some(ch) = given(&input.name) {
-                    clips.count(input.axis, ch);
+                    reads.push((input.axis, ch.shape()));
                     pass.input(at, &input.name, ch)?;
                     continue;
                 }
@@ -641,6 +665,7 @@ fn bind_part(
                     "latents" => Some(Bound::Sample),
                     "timestep" => Some(Bound::Timestep(input.axis)),
                     "target_timestep" if lands => Some(Bound::Target(input.axis)),
+                    _ if d.skips.as_ref().is_some_and(|s| s.input == name) => Some(Bound::Skips),
                     _ => constant(name).map(|at| Bound::Constant(at, input.axis)),
                 };
                 let ch = match bound {
@@ -648,9 +673,10 @@ fn bind_part(
                     None if made.contains_key(name) => made[name],
                     None => return Err(unbound(&stream.name, name)),
                 };
-                clips.count(input.axis, &ch);
+                reads.push((input.axis, ch.shape()));
                 pass.input(at, name, &ch)?;
             }
+            clips.carry(reads.iter().map(|(axis, shape)| (*axis, shape.dims())));
         }
     }
     Ok((placed, clips))
@@ -664,29 +690,39 @@ struct Clips {
 }
 
 impl Clips {
-    /// Counts `ch` where it is bound to an input over `axis` voxels: its
-    /// last dimension a voxel's values.
-    fn count(&mut self, axis: InputAxis, ch: &Channel) {
-        if axis == InputAxis::Voxel {
-            let shape = ch.shape();
-            let dims = shape.dims();
-            let rows: u32 = dims[..dims.len().saturating_sub(1)].iter().product();
+    /// Counts the clip of a lane whose inputs lie over `inputs` (each its
+    /// axis and dimensions, the last a voxel's values): one, however many of
+    /// them are its voxels', which lie over the same clip (its latents, and
+    /// the picture it opens on beside them).
+    fn carry<'a>(&mut self, inputs: impl IntoIterator<Item = (InputAxis, &'a [u32])>) {
+        let clip = (inputs.into_iter())
+            .filter(|(axis, _)| *axis == InputAxis::Voxel)
+            .map(|(_, dims)| dims[..dims.len().saturating_sub(1)].iter().product::<u32>())
+            .max();
+        if let Some(rows) = clip {
             self.bound += 1;
             self.voxels = self.voxels.saturating_add(rows);
         }
     }
 }
 
+/// The stream of a sequence that is its model's own whose one row, the
+/// sequence's last before the picture drawn, is the step's timestep: read
+/// before each step's latents, which read it as they do the rest.
+const CLOCK: &str = "timestep";
+
 /// Lays `pass`'s lanes, `placed` for the groups of `part`, over the
 /// sequences those groups store: each lane's rows in the slots after its
-/// sequence's, all at the place the picture drawn stands at, reading the
-/// sequence and one another. What a fire takes of them and its epilogue puts
-/// back for the next: its ids, slots and positions.
+/// sequence's (`clock`: in its last), at the place the sequence states or
+/// their own, reading the sequence and one another. What a fire takes of
+/// them and its epilogue puts back for the next: its ids, slots and
+/// positions.
 fn drawn_over(
     pass: &ForwardPass,
     placed: &[Placed],
     part: &[u32],
     stored: &[Stored],
+    clock: bool,
 ) -> std::result::Result<[Channel; 3], String> {
     let (mut indptr, mut slots, mut positions) = (vec![0u32], Vec::new(), Vec::new());
     let (mut reach, mut sets) = (Vec::new(), Vec::new());
@@ -694,9 +730,10 @@ fn drawn_over(
         let over = (part.get(lane.group as usize))
             .and_then(|&g| stored.get(g as usize))
             .ok_or("a group draws over no stored sequence")?;
-        let to = over.slots + lane.rows;
-        slots.extend(over.slots..to);
-        positions.extend(std::iter::repeat_n(over.position, lane.rows as usize));
+        let from = over.slots - u32::from(clock);
+        let to = from + lane.rows;
+        slots.extend(from..to);
+        positions.extend((from..to).map(|slot| over.position.unwrap_or(slot)));
         indptr.push(slots.len() as u32);
         reach.push(to);
         sets.push(&over.set);
@@ -719,22 +756,26 @@ fn drawn_over(
     Ok([words, slots, positions])
 }
 
+/// A fire that fits this deployment, or the refusal of one that doesn't.
+type Fitted = std::result::Result<(), ApiError>;
+
 /// Whether a fire of `(total, widest)` rows, as a pass counts them, and of
-/// its clips fits this deployment, whose fire carries `most`
-/// ([`most_clips`]): no more rows than one fire carries, and no lane past a
-/// sequence where a lane of `streams` reads a state (a kv cache, a recurrent
-/// state); a stateless one, no more than a fire and its inputs' stated most;
-/// no more clips, nor rows of them, than one fire binds. A size past it is
-/// the request's to fix: a 400 naming both figures.
+/// its clips fits this deployment for a step of `d` on `reading`: no more
+/// rows than one fire carries, and no lane past a sequence where a lane of
+/// its streams reads a state (a kv cache, a recurrent state); a stateless
+/// one, no more than a fire and its inputs' stated most; no more clips, nor
+/// rows of them, than one fire binds ([`most_clips`]). A size past it is the
+/// request's to fix: a 400 naming both figures.
 fn fit(
-    streams: &[Stream],
-    most: Clips,
-) -> impl Fn((u32, u32), Clips) -> std::result::Result<(), ApiError> {
+    d: &Denoise<'_>,
+    reading: &str,
+) -> std::result::Result<impl Fn((u32, u32), Clips) -> Fitted, Failed> {
     let seat = sequence_seat(
-        streams.iter().any(|s| s.decl.state),
+        d.streams.iter().any(|s| s.decl.state),
         model::max_sequence_tokens(),
     );
-    fits(model::max_pass_rows(), seat, most)
+    let most = most_clips(d.streams, d.reading(reading))?;
+    Ok(fits(model::max_pass_rows(), seat, most))
 }
 
 /// The clips one fire binds (`model.max-pass-clips()`), and the most rows of
@@ -757,11 +798,7 @@ fn most_clips(streams: &[Stream], reading: &str) -> std::result::Result<Clips, F
 
 /// [`fit`] for a deployment carrying `max` rows a fire, `seat` a lane's
 /// sequence and `most` voxel clips a fire, and rows of them (0: unbounded).
-fn fits(
-    max: u32,
-    seat: u32,
-    most: Clips,
-) -> impl Fn((u32, u32), Clips) -> std::result::Result<(), ApiError> {
+fn fits(max: u32, seat: u32, most: Clips) -> impl Fn((u32, u32), Clips) -> Fitted {
     move |(total, widest), clips| {
         images::rows_fit(total, widest, max, seat)?;
         images::clips_fit(clips.bound, most.bound)?;
@@ -780,7 +817,7 @@ type Built = (ForwardPass, Option<Channel>);
 /// pair's, where one fire of the deployment binds one clip: fired apart).
 fn split<P>(
     groups: &[u32],
-    fits: &impl Fn((u32, u32), Clips) -> std::result::Result<(), ApiError>,
+    fits: &impl Fn((u32, u32), Clips) -> Fitted,
     mut pass_of: impl FnMut(
         &[u32],
         Option<usize>,
@@ -806,20 +843,19 @@ fn split<P>(
 /// builds and splits them, stand-ins of the samples' shapes bound, nothing
 /// submitted. `None` where every fire fits.
 pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<ApiError>, Failed> {
-    let variants = 1 + u32::from(d.cfg);
-    let groups: Vec<u32> = (0..d.items * variants).collect();
+    let groups: Vec<u32> = (0..d.items * d.branches().len() as u32).collect();
     let constants: Vec<&str> = std::iter::once("guidance")
         .chain(d.constants.iter().map(|(name, _)| *name))
         .collect();
     let lands =
         (d.streams.iter()).any(|s| s.decl.inputs.iter().any(|i| i.name == "target_timestep"));
-    let fits = fit(d.streams, most_clips(d.streams, reading)?);
+    let fits = fit(d, reading)?;
     let built = split(&groups, &fits, |part, _| {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|c| *c == name);
         let (_, clips) = bind_part(
             &pass,
-            reading,
+            (reading, Under::all(d.controls)),
             part,
             d,
             constant,
@@ -832,10 +868,10 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
                     Bound::Timestep(axis) | Bound::Target(axis) | Bound::Constant(_, axis) => {
                         *Scalar::new(false).of(axis)
                     }
+                    Bound::Skips => skips_of(d, Branch::Prompt, false)?,
                 })
             },
             lands,
-            &d.controls.iter().collect::<Vec<_>>(),
         )?;
         let rows = pass.rows()?;
         Ok(((), (rows.total, rows.widest_lane.unwrap_or(0)), clips))
@@ -869,14 +905,19 @@ pub async fn denoise(
     // (a lane drawn over a stored sequence keeps its set from step to step)
     let stateful = d.stored.is_empty() && d.streams.iter().any(|s| s.decl.state);
     let per = d.streams.len() as u32;
-    let variants = 1 + u32::from(d.cfg);
-    if d.made.len() != (d.items * variants) as usize {
+    let branches = d.branches();
+    let variants = branches.len() as u32;
+    let texts = 1 + u32::from(d.cfg);
+    if d.made.len() != (d.items * texts) as usize {
         return Err(format!(
-            "{} prompts' inputs for {} items of {variants} groups",
+            "{} prompts' inputs for {} items of {texts} each",
             d.made.len(),
             d.items
         )
         .into());
+    }
+    if !d.stored.is_empty() && branches.contains(&Branch::Skipped) {
+        return Err("a denoiser drawing over a stored sequence skips no block".into());
     }
 
     // The model's grid, then each sample's stream's own where the schedule
@@ -919,11 +960,6 @@ pub async fn denoise(
                 t: Some(Scalar::new(true)),
             });
         }
-    }
-    let begun = d.start;
-    if begun.is_some() && (grids.len() > 1 || matches!(grids[0].tables, Tables::Dpm(..))) {
-        let why = "this model starts from no picture: what it steps is not one flow's";
-        return Err(ApiError::openai(why, Some("init_image")).into());
     }
     let samples: Vec<Seeded> = (0..d.items)
         .flat_map(|item| {
@@ -1034,27 +1070,20 @@ pub async fn denoise(
                 sample.x.put(start);
                 continue;
             }
-            // The picture started from under the first sigma's noise, which
-            // is that sigma's whatever a sample of noise alone starts at.
-            let pictured = begun.map(|begun| {
-                let picture = sample.shape.reshaped(begun.latent.read());
-                &(&picture * (1.0 - first)) + &(&noise * first)
-            });
-            let begins = |alone: Tensor| sample.x.put(pictured.clone().unwrap_or(alone));
             match grid.tables {
                 // (the noise at the grid's first sigma: 1 for a flow from
                 // pure noise, below it for an epsilon model's flow)
-                Tables::Euler | Tables::Ancestral(_) if grid.first == 1.0 => begins(noise),
-                Tables::Euler | Tables::Ancestral(_) => begins(&noise * grid.first),
+                Tables::Euler | Tables::Ancestral(_) if grid.first == 1.0 => sample.x.put(noise),
+                Tables::Euler | Tables::Ancestral(_) => sample.x.put(&noise * grid.first),
                 Tables::FlowDpm(_) => {
                     sample.last.expect("a DPM sample's last").put(&noise * 0.0);
-                    begins(&noise * grid.first);
+                    sample.x.put(&noise * grid.first);
                 }
                 Tables::K(_) => {
                     for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
                         state.put(&noise * 0.0);
                     }
-                    begins(&noise * grid.first);
+                    sample.x.put(&noise * grid.first);
                 }
                 Tables::Dpm(tables, init) => {
                     let x0 = &noise * init;
@@ -1067,7 +1096,7 @@ pub async fn denoise(
                     for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
                         state.put(&noise * 0.0);
                     }
-                    begins(noise);
+                    sample.x.put(noise);
                 }
             }
         }
@@ -1087,9 +1116,26 @@ pub async fn denoise(
     // group (a picture's conditional, its unconditional) is a pass of its
     // own, as the release runs each its own forward, its velocity kept
     // (`kept`) for the step the last pass takes.
-    let groups: Vec<u32> = (0..d.items * variants).collect();
-    // (an unguided step's: each item's conditional group alone)
-    let conditional: Vec<u32> = (0..d.items).map(|item| item * variants).collect();
+    // (of an unguided step no unconditional, and of one that skips nothing no
+    // group that would)
+    let groups_of = |how: How| -> Vec<u32> {
+        (0..d.items * variants)
+            .filter(|g| match branches[(g % variants) as usize] {
+                Branch::Prompt => true,
+                Branch::Unconditional => how.guided.is_some(),
+                Branch::Skipped => how.skipping,
+            })
+            .collect()
+    };
+    let beside = branches.iter().position(|b| *b == Branch::Skipped);
+    let push = d.skips.as_ref().and_then(|s| Some(s.beside.as_ref()?.1));
+    // Each branch's skips, at a step that skips none and one that does.
+    let skips: Vec<[Channel; 2]> = match &d.skips {
+        None => Vec::new(),
+        Some(_) => (branches.iter())
+            .map(|&b| Ok([skips_of(&d, b, false)?, skips_of(&d, b, true)?]))
+            .collect::<std::result::Result<_, String>>()?,
+    };
     let guidance = step_guidance(d.guidance, &d.by_expert, sched, denoisers())?;
     let kept: Vec<Vec<Channel>> = (samples.iter())
         .map(|sample| {
@@ -1108,8 +1154,6 @@ pub async fn denoise(
                 .unwrap_or_default()
         })
         .collect();
-    // (`guided`: the scale the step's velocity is guided at beside its
-    // unconditional; none where it runs its conditional alone)
     // What each step keeps for a stream of the clips (`j` 0, one frame).
     let shown = match (&stream, samples.first().map(|sample| sample.shape)) {
         (Some(stream), Some(Shape::Clip([1, h, w, c]))) => {
@@ -1118,7 +1162,7 @@ pub async fn denoise(
         _ => None,
     };
     // (`seen`: how many steps the pass is sent for)
-    let epilogue_of = |part: Vec<u32>, last: bool, guided: Option<f32>, seen: u32| {
+    let epilogue_of = |part: Vec<u32>, last: bool, how: How, seen: u32| {
         let see = (shown.as_ref().filter(|_| last)).map(|shown| shown.keep(seen));
         let (stepped, grids_ep, velocities, kept, seeds) = (
             samples.clone(),
@@ -1157,36 +1201,23 @@ pub async fn denoise(
             for (n, sample) in stepped.iter().enumerate() {
                 let grid = &grids_ep[sample.grid];
                 let (rows, ch) = sample.shape.rows_and_width();
-                let v = velocity_of(n, sample, 0);
-                let v = match guided {
-                    Some(scale) => {
-                        let uncond = velocity_of(n, sample, 1);
-                        cfg_combine(&v, &uncond, &Tensor::constant([scale]))
+                let prompt = velocity_of(n, sample, 0);
+                let guided = how.guided.map(|scale| {
+                    let uncond = velocity_of(n, sample, 1);
+                    cfg_combine(&prompt, &uncond, &Tensor::constant([scale]))
+                });
+                // (pushed away from the prompt's without some blocks, from
+                // which it is guided where no unconditional runs)
+                let v = match beside.zip(push).filter(|_| how.skipping) {
+                    None => guided.unwrap_or(prompt),
+                    Some((at, scale)) => {
+                        let skipped = velocity_of(n, sample, at as u32);
+                        let from = guided.unwrap_or_else(|| &skipped * 1.0f32);
+                        &from + &(&(&prompt - &skipped) * scale)
                     }
-                    None => v,
                 };
                 let sig = grid.sigmas.read();
                 let xs = reshape(sample.x.take(), [rows, ch]);
-                // What a mask keeps is denoised to the picture started from.
-                let v = match begun {
-                    Some(Start {
-                        latent,
-                        repaint: Some(repaint),
-                    }) => {
-                        let sigma = broadcast(at(&sig, &step), [rows, ch]);
-                        let kept = &(&xs - &reshape(latent.read(), [rows, ch])) / &sigma;
-                        // A latent is let go once the part of the steps left
-                        // is down to its own: 1 from the first, 0 never.
-                        let left =
-                            1.0f32 - &((&cast(&step, dtype::f32) + 0.5f32) / num_steps as f32);
-                        let free = gt(
-                            broadcast(repaint.read(), [rows, ch]),
-                            broadcast(left, [rows, ch]),
-                        );
-                        select(free, &v, &kept)
-                    }
-                    _ => v,
-                };
                 let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
                 if let Some(see) = see.as_ref().filter(|_| sample.j == 0) {
                     let denoised = match grid.tables {
@@ -1307,8 +1338,11 @@ pub async fn denoise(
                     Some((from, drawn)) => {
                         let noise = sample.shape.noise(seeds[sample.item as usize].read());
                         let kept = from.noised(noise, at(&sig, &next), [rows, ch]);
-                        let drawn = broadcast(drawn.read(), [rows, ch]);
-                        &(&kept * &(1.0f32 - &drawn)) + &(&x1 * &drawn)
+                        // (drawn in the last `ceil(drawn · steps)` steps)
+                        let left = (num_steps as f32 - 1.0) - &cast(&step, dtype::f32);
+                        let share = &drawn.read() * num_steps as f32;
+                        let free = gt(&share, broadcast(left, [rows, 1]));
+                        select(broadcast(free, [rows, ch]), &x1, &kept)
                     }
                 };
                 sample.x.put(sample.shape.reshaped(x1));
@@ -1335,15 +1369,14 @@ pub async fn denoise(
                    first: bool,
                    part: &[u32],
                    last: bool,
-                   guided: Option<f32>,
-                   under: &[&Control],
+                   how: How,
                    seen: u32|
      -> std::result::Result<(Built, (u32, u32), Clips), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
         let (mut placed, clips) = bind_part(
             &pass,
-            reading,
+            (reading, how.under),
             part,
             &d,
             constant,
@@ -1361,10 +1394,10 @@ pub async fn denoise(
                     (Bound::Timestep(axis), None) => *t.of(axis),
                     (Bound::Target(axis), _) => *lands.as_ref().expect("lands").of(axis),
                     (Bound::Constant(at, axis), _) => *constants[at].1.of(axis),
+                    (Bound::Skips, _) => skips[(g % variants) as usize][usize::from(how.skipping)],
                 })
             },
             lands.is_some(),
-            under,
         )?;
         if causal_context {
             let (bits, cols) = causal_context_mask(&mut placed);
@@ -1373,14 +1406,14 @@ pub async fn denoise(
             }
         }
         let over = (!d.stored.is_empty())
-            .then(|| drawn_over(&pass, &placed, part, &d.stored))
+            .then(|| drawn_over(&pass, &placed, part, &d.stored, false))
             .transpose()?;
         let rows = pass.rows()?;
         let rows = (rows.total, rows.widest_lane.unwrap_or(0));
         if first {
             pass.prologue(prologue.clone());
         }
-        let step = epilogue_of(part.to_vec(), last, guided, seen);
+        let step = epilogue_of(part.to_vec(), last, how, seen);
         let landed = stateful.then(|| Channel::new([1], dtype::u32));
         pass.epilogue(move || {
             step();
@@ -1394,67 +1427,78 @@ pub async fn denoise(
         });
         Ok(((pass, landed), rows, clips))
     };
-    // A step's passes: every group's where it is guided, else each item's
-    // conditional alone, its unconditional not run (the release's guidance
-    // at 1 runs none).
+    // The pass before a part's: its sequences' timestep, a lane a group.
+    let clocked = !d.stored.is_empty() && crate::lane("denoise", CLOCK).is_ok();
+    let clock_of = |part: &[u32], first: bool| -> std::result::Result<Built, Failed> {
+        let pass = ForwardPass::new();
+        let placed: Vec<Placed> = (0..part.len() as u32)
+            .map(|at| Placed {
+                lane: at,
+                group: at,
+                context: false,
+                rows: 1,
+            })
+            .collect();
+        for lane in &placed {
+            on(&pass, lane.lane, "denoise", CLOCK)?;
+            pass.input(lane.lane, "timestep", t.of(InputAxis::Lane))?;
+        }
+        let over = drawn_over(&pass, &placed, part, &d.stored, true)?;
+        if first {
+            pass.prologue(prologue.clone());
+        }
+        pass.epilogue(move || {
+            for again in &over {
+                again.put(again.take());
+            }
+        });
+        Ok((pass, None))
+    };
+    // A step's passes: the groups it runs (the release's guidance at 1 runs
+    // no unconditional).
     let parts_of = |reading: &str,
                     first: bool,
-                    guided: Option<f32>,
-                    under: &[&Control],
+                    how: How,
                     seen: u32|
      -> std::result::Result<Vec<Built>, Failed> {
-        let groups = if guided.is_some() {
-            &groups
-        } else {
-            &conditional
-        };
-        let fits = fit(d.streams, most_clips(d.streams, reading)?);
-        Ok(split(groups, &fits, |part, at| match at {
-            None => pass_of(reading, first, part, true, guided, under, seen),
-            Some(i) => pass_of(
-                reading,
-                first && i == 0,
-                part,
-                i + 1 == groups.len(),
-                guided,
-                under,
-                seen,
-            ),
-        })??)
+        let groups = &groups_of(how);
+        let fits = fit(&d, reading)?;
+        let parts = split(groups, &fits, |part, at| {
+            let first = first && at.is_none_or(|i| i == 0);
+            let last = at.is_none_or(|i| i + 1 == groups.len());
+            let clock = clocked.then(|| clock_of(part, first)).transpose()?;
+            let (pass, rows, clips) =
+                pass_of(reading, first && clock.is_none(), part, last, how, seen)?;
+            Ok((clock.into_iter().chain([pass]), rows, clips))
+        })??;
+        Ok(parts.into_iter().flatten().collect())
     };
-    // (a step's passes, by its reading, whether it is the first, the scale it
-    // is guided at, and which controls it is drawn under)
-    type Key = (String, bool, Option<u32>, Vec<bool>);
-    let key_of = |step: u32| -> Key {
-        (
-            sched.reading(step),
-            step == 0,
-            guided(cfg, guidance[step as usize]).map(f32::to_bits),
-            (d.controls.iter())
-                .map(|control| control.counts(step, num_steps))
-                .collect(),
-        )
-    };
-    let newest = || shown.as_ref().map_or(0, Shown::newest);
+    // (a step's passes, by its reading, whether it is the first, and how it
+    // is guided)
+    type Key = (String, bool, How);
     let mut passes: Vec<(Key, Vec<Built>, usize)> = Vec::new();
+    let newest = || shown.as_ref().map_or(0, Shown::newest);
     let mut flying = VecDeque::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
+    let key_of = |step: u32| -> Key {
+        // (a step the schedule halves is one of the release's)
+        let whole = num_steps / d.sched.steps().max(1);
+        let how = How {
+            guided: guided(cfg, guidance[step as usize]),
+            skipping: (d.skips.as_ref())
+                .is_some_and(|s| s.at(step / whole.max(1), d.sched.steps())),
+            under: Under::at(d.controls, step / whole.max(1), d.sched.steps()),
+        };
+        (sched.reading(step), step == 0, how)
+    };
     for step in 0..num_steps {
-        let guided = guided(cfg, guidance[step as usize]);
         let key = key_of(step);
-        let under: Vec<&Control> = (d.controls.iter().zip(&key.3))
-            .filter_map(|(control, counts)| counts.then_some(control))
-            .collect();
         if stateful {
             // A lane that keeps a state (a recurrence over its rows) reads
             // each evaluation's rows from none: a pass and sets of its own,
             // held till it lands, two in flight.
-            let parts = parts_of(&key.0, key.1, guided, &under, 1)?;
-            let run = if guided.is_some() {
-                &groups
-            } else {
-                &conditional
-            };
+            let parts = parts_of(&key.0, key.1, key.2, 1)?;
+            let run = groups_of(key.2);
             let lanes = run.len() * d.streams.len() / parts.len();
             for (pass, landed) in parts {
                 let sets: Vec<WorkingSet> = (0..lanes).map(|_| WorkingSet::new()).collect();
@@ -1479,8 +1523,8 @@ pub async fn denoise(
         let i = match passes.iter().position(|(k, ..)| *k == key) {
             Some(i) => i,
             None => {
-                let sends = (step..num_steps).filter(|&s| key_of(s) == key);
-                let parts = parts_of(&key.0, key.1, guided, &under, sends.count() as u32)?;
+                let sends = (step..num_steps).filter(|&later| key_of(later) == key);
+                let parts = parts_of(&key.0, key.1, key.2, sends.count() as u32)?;
                 passes.push((key.clone(), parts, newest()));
                 passes.len() - 1
             }
@@ -1491,6 +1535,9 @@ pub async fn denoise(
         if let Some(shown) = &shown {
             shown.sent(passes[i].2);
         }
+        // A pass no later step fires goes now: it closes as its last fire
+        // lands, and its program's memory with it.
+        passes.retain(|(k, ..)| (step + 1..num_steps).any(|later| key_of(later) == *k));
         readings.push(key.0);
     }
     if let (Some(stream), Some(shown)) = (stream, &shown) {
@@ -1505,6 +1552,13 @@ pub async fn denoise(
             stream.show(shown, step as usize).await?;
         }
     }
+    // What the solver carried and the velocities kept end with the loop: a
+    // process keeps every channel it does not release, and the decode's
+    // state wants their room (a fire in flight holds its own until it lands).
+    let carried = (samples.iter()).flat_map(|x| [x.x_in, x.last, x.d1, x.d2]);
+    for ch in (carried.flatten()).chain(kept.into_iter().flatten()) {
+        ch.release();
+    }
     let mut out = vec![vec![None; d.streams.len()]; d.items as usize];
     for sample in &samples {
         out[sample.item as usize][sample.s as usize] = Some(sample.x);
@@ -1513,6 +1567,55 @@ pub async fn denoise(
         samples: out,
         readings,
     })
+}
+
+/// How a step makes its velocity of its groups': the scale it is guided at
+/// beside its unconditional, none where it runs none, whether its lanes skip
+/// what their branches do, and the controls it is drawn under.
+#[derive(Clone, Copy, PartialEq)]
+struct How {
+    guided: Option<f32>,
+    skipping: bool,
+    under: Under,
+}
+
+/// Those of a drawing's controls that count in a step, a bit each.
+#[derive(Clone, Copy, PartialEq)]
+struct Under(u32);
+
+impl Under {
+    fn all(controls: &[Control]) -> Under {
+        Under::those(controls, |_| true)
+    }
+
+    fn at(controls: &[Control], step: u32, steps: u32) -> Under {
+        Under::those(controls, |control| control.counts(step, steps))
+    }
+
+    fn those(controls: &[Control], count: impl Fn(&Control) -> bool) -> Under {
+        let bits =
+            (controls.iter().enumerate()).map(|(at, control)| u32::from(count(control)) << at);
+        Under(bits.sum())
+    }
+
+    fn of(self, controls: &[Control]) -> impl Iterator<Item = &Control> {
+        (controls.iter().enumerate())
+            .filter(move |(at, _)| self.0 >> at & 1 == 1)
+            .map(|(_, control)| control)
+    }
+}
+
+/// What a lane of `branch` binds of the blocks it skips.
+fn skips_of(
+    d: &Denoise<'_>,
+    branch: Branch,
+    skipping: bool,
+) -> std::result::Result<Channel, String> {
+    let skips = d
+        .skips
+        .as_ref()
+        .ok_or("no block of this model is skipped")?;
+    Ok(Channel::from(skips.row(branch, skipping)))
 }
 
 /// The model's denoisers, its experts: its `denoise` reading and each
@@ -1625,6 +1728,20 @@ mod tests {
         assert!(format!("{:?}", past.unwrap_err()).contains("17867"));
     }
 
+    /// A clip and the picture it opens on lie over one clip of their lane,
+    /// counted once; a lane of rows carries none, and each lane its own.
+    #[test]
+    fn a_lane_carries_its_clip_once_however_many_inputs_read_it() {
+        use InputAxis::{Lane, Row, Voxel};
+        let mut clips = Clips::default();
+        let clip = [49, 44, 80, 16];
+        clips.carry([(Voxel, &clip[..]), (Voxel, &clip[..]), (Lane, &[1][..])]);
+        clips.carry([(Row, &[403, 128][..]), (Lane, &[1][..])]);
+        assert_eq!((clips.bound, clips.voxels), (1, 49 * 44 * 80));
+        clips.carry([(Voxel, &clip[..])]);
+        assert_eq!((clips.bound, clips.voxels), (2, 2 * 49 * 44 * 80));
+    }
+
     /// A guided pair (a prompt's group and its negative's, a clip each)
     /// where one fire of the deployment binds one clip goes as two fires,
     /// each its own group in order, the last its step's; where it binds two,
@@ -1705,27 +1822,6 @@ mod tests {
             why.message().contains("`step_id` in its `latents` stream"),
             "{}",
             why.message()
-        );
-    }
-
-    #[test]
-    fn a_causal_context_mask_reads_the_lanes_as_placed() {
-        // Group 0 its latents lane ahead of its context lane, group 1 the
-        // other way round and one row wider, stated out of lane order.
-        let mut placed = [
-            lane(3, 1, false, 2),
-            lane(0, 0, false, 2),
-            lane(2, 1, true, 2),
-            lane(1, 0, true, 1),
-        ];
-        assert_eq!(
-            laid(&mut placed),
-            [
-                // group 0: its context row past its latents', itself alone
-                "..1", "..1", "..1",
-                // group 1: context rows causal over themselves, latents rows all of them
-                "1..", "11.", "11.", "11.",
-            ]
         );
     }
 

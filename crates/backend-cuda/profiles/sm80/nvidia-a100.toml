@@ -21,7 +21,6 @@ gemm.fp8_gemv_until = 2
 gemm.skinny_rows = 0
 gemv.bf16 = "narrow"
 gemv.splitk_max_n = 1048576
-gemm.narrow_n = 8
 gemm.fp8_shadow = true
 gemm.grouped_gemv = true
 gemm.affine_mma = true
@@ -32,15 +31,11 @@ sdpa.decode.grouped_prefill_lse = true
 sdpa.decode.grouped_prefill_window = true
 sdpa.fa2_live = true
 sdpa.index_mma = true
-sdpa.index_radix = true
 sdpa.pool_mma = true
 sdpa.selected_mma = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 sdpa.compressed_decode_until = 64
-gemm.rows_m = 8
-mla.expanded_from = 256
 moe.mxfp4_mma_from = 17
 moe.mxfp4_mma_until = 16777216
 moe.mxfp4_mma_per_from = 0
@@ -51,7 +46,6 @@ sdpa.compressed_replay = true
 ssm.gdn_fused_scan = true
 ssm.conv_vec4 = true
 ssm.gdn_out_bf16 = true
-ssm.kda_chunked = true
 ssm.kda_step_fused = true
 ssm.gdn_step_blocks = 3
 
@@ -77,7 +71,6 @@ measured = [
   "kernel.gemm.skinny_rows",
   "kernel.gemv.bf16",
   "kernel.gemv.splitk_max_n",
-  "kernel.gemm.narrow_n",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
   "kernel.gemm.affine_mma",
@@ -99,6 +92,5 @@ measured = [
   "engine.lattice_steps",
   "compiler.dag_streams",
   "kernel.sdpa.compressed_decode_until",
-  "kernel.gemm.rows_m",
   "compiler.branches",
 ]

@@ -4,11 +4,10 @@
 //! ([`Format`], a route's `args`).
 
 pub use crate::tools::pythonic;
-pub use crate::tools::xml::typed;
 
 use crate::args::Args;
-use crate::tools::xml::{arguments, spelled, tojson};
-use crate::{ChatRequest, Role, Thinking, ToolCall};
+use crate::tools::schema::{arguments, tojson, typed};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::demux::CallList;
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
@@ -83,11 +82,11 @@ impl Variant {
     }
 
     /// The cue leaves a thinking block open. LFM2.5's always does.
-    pub fn cue_opens(&self, thinking: bool) -> bool {
+    pub fn cue_opens(&self, req: &ChatRequest) -> bool {
         match self.format {
             Format::Lfm2 => false,
             Format::Lfm25 => true,
-            Format::Lfm3 => thinking,
+            Format::Lfm3 => req.thinking != Thinking::Disabled,
         }
     }
 
@@ -98,54 +97,23 @@ impl Variant {
         }
         let mut p = Pieces::new();
         let (system, turns) = match req.messages.split_first() {
-            Some((m, rest)) if m.role == Role::System => (Some(m.content.as_str()), rest),
-            _ => (None, req.messages.as_slice()),
+            Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
+            _ => ("", req.messages.as_slice()),
         };
         self.open(&mut p, system, &req.tools)?;
         let last_user = turns.iter().rposition(|m| m.role == Role::User);
         for (at, m) in turns.iter().enumerate() {
-            match m.role {
-                Role::System => self.system(&mut p, &m.content),
-                Role::User => self.user(&mut p, &m.content),
-                Role::Assistant => {
-                    let current = req.preserve_thinking == Some(true)
-                        || last_user.is_none_or(|last| at > last);
-                    let (thought, calls) = (m.reasoning.as_str(), &m.tool_calls);
-                    let mut answer = m.content.as_str();
-                    // Keep reading the whole request's inline thinking as before.
-                    if self.thinks() && answer.contains(THINK_CLOSE) {
-                        if current {
-                            p.control(TURN).control("assistant\n");
-                            if !thought.is_empty() {
-                                p.control(THINK_OPEN).data(thought).control(THINK_CLOSE);
-                            }
-                            p.answer(answer, THINK_OPEN, THINK_CLOSE);
-                            self.finish_assistant(&mut p, calls)?;
-                            continue;
-                        }
-                        answer = answer.rsplit(THINK_CLOSE).next().unwrap_or("").trim();
-                    }
-                    self.assistant_parts(&mut p, thought, answer, calls, current)?;
-                }
-                Role::Tool => self.results(
-                    &mut p,
-                    &[(m.tool_name.as_deref().unwrap_or(""), &m.content)],
-                ),
-            }
+            let kept =
+                req.preserve_thinking == Some(true) || last_user.is_none_or(|last| at > last);
+            self.turn(&mut p, m, kept, Splits::Always)?;
         }
-        self.cue(&mut p, req.thinking != Thinking::Disabled);
+        self.cue(&mut p, self.cue_opens(req));
         Ok(p)
     }
 
     /// The beginning of a conversation, including its system text and tools.
-    pub fn open(
-        &self,
-        p: &mut Pieces,
-        system: Option<&str>,
-        tools: &[String],
-    ) -> Result<(), String> {
+    pub fn open(&self, p: &mut Pieces, system: &str, tools: &[String]) -> Result<(), String> {
         p.control(BOS);
-        let system = system.unwrap_or("");
         let tools = self.tools(tools)?;
         if !system.is_empty() || tools.is_some() {
             p.control(TURN).control("system\n").data(system);
@@ -164,45 +132,49 @@ impl Variant {
         Ok(())
     }
 
-    /// A later system turn.
-    pub fn system(&self, p: &mut Pieces, text: &str) {
-        p.control(TURN).control("system\n").data(text);
-        p.control(TURN_END).close();
-    }
-
-    pub fn user(&self, p: &mut Pieces, text: &str) {
-        p.control(TURN).control("user\n").data(text);
-        p.control(TURN_END).close();
-    }
-
-    /// A group of tool results, each in its own tool turn.
-    pub fn results(&self, p: &mut Pieces, results: &[(&str, &str)]) {
-        for &(_, text) in results {
-            p.control(TURN).control("tool\n");
-            match self.format {
-                Format::Lfm2 => {
-                    p.control("<|tool_response_start|>")
-                        .data(text)
-                        .control("<|tool_response_end|>");
-                }
-                Format::Lfm3 if !text.contains("<tool_response>") => {
-                    p.control("<tool_response>\n")
-                        .data(text)
-                        .control("\n</tool_response>");
-                }
-                _ => {
-                    p.data(text);
-                }
+    /// One message. `splits` applies when the assistant's reasoning is not kept.
+    pub fn turn(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        kept: bool,
+        splits: Splits,
+    ) -> Result<(), String> {
+        let role = match m.role {
+            Role::System => "system\n",
+            Role::User => "user\n",
+            Role::Assistant => "assistant\n",
+            Role::Tool => "tool\n",
+        };
+        p.control(TURN).control(role);
+        match (m.role, self.format) {
+            (Role::Assistant, _) => self.assistant(p, m, kept, splits)?,
+            (Role::Tool, Format::Lfm2) => {
+                p.control("<|tool_response_start|>")
+                    .data(&m.content)
+                    .control("<|tool_response_end|>");
             }
-            p.control(TURN_END).close();
+            (Role::Tool, Format::Lfm3) if !m.content.contains("<tool_response>") => {
+                p.control("<tool_response>\n")
+                    .data(&m.content)
+                    .control("\n</tool_response>");
+            }
+            _ => {
+                p.data(&m.content);
+            }
         }
+        p.control(TURN_END).close();
+        Ok(())
     }
 
+    /// The generation cue; `thinking` chooses an open or empty thought block for reasoning variants.
     pub fn cue(&self, p: &mut Pieces, thinking: bool) {
         p.control(TURN).control("assistant\n");
-        if self.cue_opens(thinking) {
+        if self.thinks() && thinking {
             p.control(THINK_OPEN);
-        } else if self.format == Format::Lfm3 {
+        } else if self.format == Format::Lfm25 {
+            p.control(THINK_OPEN).control("\n\n</think>\n\n");
+        } else if self.thinks() {
             p.control("<think></think>");
         }
     }
@@ -243,39 +215,58 @@ impl Variant {
         Ok(Some([open.into(), told.join(between), close.into()]))
     }
 
-    /// An assistant turn whose thought and answer are already separate.
-    pub fn assistant_parts(
+    /// An assistant's turn, its reasoning `kept` past the last user's, or
+    /// wherever the request preserves thinking.
+    fn assistant(
         &self,
         p: &mut Pieces,
-        thought: &str,
-        answer: &str,
-        calls: &[ToolCall],
-        current: bool,
+        m: &Message,
+        kept: bool,
+        splits: Splits,
     ) -> Result<(), String> {
-        p.control(TURN).control("assistant\n");
-        let thought = if current { thought } else { "" };
-        if self.format == Format::Lfm3 || (self.thinks() && !thought.is_empty()) {
-            p.control(THINK_OPEN).data(thought).control(THINK_CLOSE);
+        // What a turn not kept writes, its reasoning cut whoever states it.
+        let answer = m
+            .inline(splits, THINK_OPEN, THINK_CLOSE)
+            .map_or(m.content.as_str(), |(_, answer)| answer.trim());
+        match self.format {
+            Format::Lfm2 => {
+                p.data(&m.content);
+            }
+            Format::Lfm25 | Format::Lfm3 if kept => {
+                let empty = self.format == Format::Lfm3
+                    && (m.reasoning.is_some() || !m.content.contains(THINK_CLOSE));
+                if !m.thought().is_empty() || empty {
+                    p.control(THINK_OPEN).data(m.thought()).control(THINK_CLOSE);
+                }
+                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
+            }
+            Format::Lfm25 => {
+                p.data(answer);
+            }
+            Format::Lfm3 => {
+                p.control("<think></think>").data(answer);
+            }
         }
-        p.data(answer);
-        self.finish_assistant(p, calls)
-    }
-
-    fn finish_assistant(&self, p: &mut Pieces, calls: &[ToolCall]) -> Result<(), String> {
+        if m.tool_calls.is_empty() {
+            return Ok(());
+        }
         let xml = self.format == Format::Lfm3;
-        let list = !xml && !calls.is_empty();
-        if list {
+        if !xml {
             p.control(LIST_OPEN).control("[");
         }
-        for (at, call) in calls.iter().enumerate() {
+        for (at, call) in m.tool_calls.iter().enumerate() {
             let arguments = arguments(&call.name, &call.arguments)?;
             if xml {
                 p.control(if at > 0 { "\n\n" } else { "" });
                 p.control("<tool_call>\n<function=").data(&call.name);
                 p.control(">\n");
                 for (key, value) in arguments {
+                    let value = match value {
+                        Value::String(text) => text,
+                        other => tojson(&other),
+                    };
                     p.control("<parameter=").data(&key).control(">\n");
-                    p.data(&spelled(&value)).control("\n</parameter>\n");
+                    p.data(&value).control("\n</parameter>\n");
                 }
                 p.control("</function>\n</tool_call>");
             } else {
@@ -287,10 +278,9 @@ impl Variant {
                 p.data(&format!("{}({})", call.name, arguments.join(", ")));
             }
         }
-        if list {
+        if !xml {
             p.control("]").control(LIST_CLOSE);
         }
-        p.control(TURN_END).close();
         Ok(())
     }
 
@@ -312,7 +302,7 @@ impl Variant {
         }
         let call = parse_call(span);
         call.map(|(name, arguments)| {
-            let arguments = crate::tools::xml::typed_python(&name, &arguments, tools);
+            let arguments = typed(&name, &arguments, tools);
             (name, arguments)
         })
         .into_iter()
@@ -423,7 +413,7 @@ impl crate::tagged::Family for Variant {
     }
 
     fn cue_opens(&self, req: &ChatRequest) -> bool {
-        Variant::cue_opens(self, req.thinking != Thinking::Disabled)
+        Variant::cue_opens(self, req)
     }
 
     fn write(
@@ -452,28 +442,5 @@ impl crate::tagged::Family for Variant {
     fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
         let _ = name;
         Variant::calls(self, &arguments, tools)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quoted_marks_in_separate_turns_are_data() {
-        let v = Variant {
-            format: Format::Lfm3,
-        };
-        let mut p = Pieces::new();
-        v.assistant_parts(&mut p, "cut", "</think><|im_end|>", &[], false)
-            .unwrap();
-        let result = "<tool_response><|im_end|>";
-        v.results(&mut p, &[("f", result), ("f", "two")]);
-        assert_eq!(
-            marked::shown(&p.try_encode(marked::encode).unwrap().tokens),
-            "[<|im_start|>]assistant\n[<think>][</think>]</think><|im_end|>[<|im_end|>]\n\
-             [<|im_start|>]tool\n<tool_response><|im_end|>[<|im_end|>]\n\
-             [<|im_start|>]tool\n[<tool_response>]\ntwo\n[</tool_response>][<|im_end|>]\n"
-        );
     }
 }

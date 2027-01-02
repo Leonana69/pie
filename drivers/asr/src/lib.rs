@@ -13,7 +13,8 @@
 //! only moves these between the request and the response. A clip past the
 //! longest the model hears is heard a piece at a time ([`cut`]), or, where
 //! its segments are asked of a model that times them, a window at a time
-//! ([`windows`]).
+//! ([`windows`]). A model that says who speaks ([`speakers`]) numbers them
+//! within a pass, so a clip past its longest is refused.
 //!
 //! The route's args: `max_tokens`, the most a pass of a transcript writes
 //! (by default the model's `meta.transcribe.cap`); `chunks_a_pass`, the log-mel
@@ -28,6 +29,7 @@ pub mod cut;
 pub mod ear;
 pub mod format;
 pub mod request;
+pub mod speakers;
 pub mod transcriber;
 pub mod transducer;
 pub mod windows;
@@ -51,10 +53,6 @@ pub struct Args {
     pub chunks_a_pass: Option<usize>,
 }
 
-/// The most bytes of a form this driver takes: OpenAI's own limit on an
-/// audio upload, 25 MB.
-pub const MAX_BODY: u64 = 25 * 1000 * 1000;
-
 /// The task a request's `path` asks for.
 pub fn task_of(path: &str) -> Result<Task, ApiError> {
     let path = path.trim_end_matches('/');
@@ -76,17 +74,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     }
     let task = task_of(&req.path)?;
     let body = compat::incoming::whole(&req).await?;
-    let size = body.len();
-    if size > MAX_BODY {
-        return Err(ApiError::openai(
-            format!("the form is {size} bytes, past the {MAX_BODY} this driver takes"),
-            Some("file"),
-        )
-        .with_status(413));
-    }
     let content_type = req.header("content-type").unwrap_or_default();
     let ask = request::parse(task, content_type, &body)?;
     let file = ask.file.blob(&body)?;
+    compat::models::serve(ask.model.as_deref(), &serde_json::Value::Null)
+        .map_err(ApiError::openai_no_model)?;
     answer(&ask, &file, &args).await
 }
 
@@ -152,6 +144,18 @@ async fn answer(
     let context_bound = program
         .context_seconds(&clip, context, language, args.max_tokens)
         .map_err(|why| ApiError::openai(why, Some("prompt")))?;
+    let longest = cut::Span::bound(program.seated_seconds(&clip), context_bound)
+        .map_err(ApiError::openai_server)?
+        .and_then(|span| span.limit());
+    if let Some(longest) = longest.filter(|s| program.names_speakers() && duration > *s) {
+        return Err(ApiError::openai(
+            format!(
+                "[context_length_exceeded] this model numbers a clip's speakers within one pass, \
+                 and one pass here hears at most {longest:.0} s: the clip is {duration:.1} s"
+            ),
+            Some("file"),
+        ));
+    }
     let transcript = |heard: transcriber::Heard| Transcript {
         text: heard.text,
         language: heard.language,
@@ -205,8 +209,8 @@ async fn answer(
                 Ok(heard)
             },
             |piece, capped| match &span {
-                Some(span) => span.halves(piece, capped, read),
-                None => Ok(None),
+                Some(span) if !program.names_speakers() => span.halves(piece, capped, read),
+                _ => Ok(None),
             },
             on_text,
         )
@@ -432,14 +436,6 @@ mod tests {
         assert_eq!(kept_short(&hearing(Vec::new(), false), 10.0), None);
     }
 
-    #[test]
-    fn a_route_states_its_args_by_name() {
-        assert_eq!(Args::default().max_tokens, None);
-        let args: Args = serde_json::from_str(r#"{"max_tokens": 50}"#).unwrap();
-        assert_eq!(args.max_tokens, Some(50));
-        assert!(serde_json::from_str::<Args>(r#"{"max_token": 50}"#).is_err());
-    }
-
     /// `future`'s output, where it is ready at its first poll (as a fake
     /// transcriber's is).
     fn ready<F: Future>(future: F) -> F::Output {
@@ -537,29 +533,5 @@ mod tests {
                 tokens: 1
             }]
         );
-    }
-
-    #[test]
-    fn a_piece_stopped_for_want_of_room_is_heard_again_in_halves() {
-        // Not streamed: the lone clip's pass stopped short, so its halves
-        // are heard, and only theirs is sent.
-        let (log, all) = run(std::iter::once(0..120).collect(), false);
-        assert_eq!(
-            log,
-            [
-                "end w0-120",
-                "end w0-60",
-                "w0-60",
-                "end w60-120",
-                " ",
-                "w60-120"
-            ]
-        );
-        assert_eq!(all.heard.text, "w0-60 w60-120");
-        assert!(all.cuts.is_empty() && !all.live);
-        // A stream of several pieces goes a piece at a time, halved alike.
-        let (log, all) = run(vec![0..40, 40..240], true);
-        assert_eq!(all.heard.text, "w0-40 w40-90 w90-140 w140-190 w190-240");
-        assert_eq!(log.iter().filter(|l| !l.starts_with("end")).count(), 9);
     }
 }

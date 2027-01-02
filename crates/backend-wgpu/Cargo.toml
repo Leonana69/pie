@@ -17,7 +17,6 @@ toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 engine = { path = "../engine" }
 backend-gpu = { path = "../backend-gpu" }
-poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", default-features = false }
 profile = { package = "pie-profile", path = "../profile" }
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
@@ -34,12 +33,15 @@ naga = { version = "30", default-features = false, features = ["wgsl-in", "wgsl-
 # each backend's native handles state the device memory. macOS has no wgpu
 # backend: on wgpu's Metal backend a large first submission never completes,
 # so a load there is refused by name.
+# `std`: an error scope is its thread's own, and the guest steps' pipelines
+# are built over many.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["star"] }
 wgpu = { version = "30", default-features = false, features = [
     "wgsl",
     "vulkan",
     "dx12",
+    "std",
 ], optional = true }
 
 # wgpu's Vulkan backend, off Apple.
@@ -58,6 +60,9 @@ wgpu = { version = "30", default-features = false, features = [
     "webgpu",
     "fragile-send-sync-non-atomic-wasm",
 ], optional = true }
+wasm-bindgen = { version = "0.2.127", optional = true }
+wasm-bindgen-futures = { version = "0.4.77", optional = true }
+js-sys = { version = "0.3.104", optional = true }
 
 [dev-dependencies]
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
@@ -69,6 +74,7 @@ eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 # The CPU oracle the score capture is held against.
 backend-cpu = { path = "../backend-cpu" }
+poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 shard = { path = "../shard" }
 ztensor = { workspace = true }
@@ -77,9 +83,15 @@ ztensor-compat = { workspace = true }
 [features]
 default = []
 # A test's device that binds less (`DeviceBoot::max_buffer`): test builds only.
-test-limits = []
+test-limits = ["backend-gpu/test-limits"]
+# A served process loses its device at a stated frame, for the test of how it
+# ends: test builds only.
+fault-injection = ["backend-gpu/fault-injection"]
 wgpu = [
     "dep:wgpu",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
     "dep:naga",
     "dep:ash",
     "dep:windows",

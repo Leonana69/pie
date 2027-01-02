@@ -25,7 +25,6 @@ pub(crate) fn extent(op: &'static str, n: u64) -> Result<u32, Error> {
 pub enum OffsetKind {
     Post,
     PreInt,
-    PreReal,
     PreConst,
 }
 
@@ -34,7 +33,6 @@ impl OffsetKind {
         match self {
             Self::Post => "::pie::linear::kOffPost",
             Self::PreInt => "::pie::linear::kOffPreInt",
-            Self::PreReal => "::pie::linear::kOffPreReal",
             Self::PreConst => "::pie::linear::kOffPreConst",
         }
     }
@@ -43,7 +41,6 @@ impl OffsetKind {
         match self {
             Self::Post => "a post-offset arm (`s·c + b`)",
             Self::PreInt => "an integer pre-offset arm (`s·(c − z)`)",
-            Self::PreReal => "a real pre-offset arm (`s·(c − z)`)",
             Self::PreConst => "a constant pre-offset arm (`s·(c − 2^(bits−1))`)",
         }
     }
@@ -147,7 +144,7 @@ pub(crate) fn affine(
                 ),
             ));
         }
-        (OffsetKind::Post | OffsetKind::PreInt | OffsetKind::PreReal, None) => {
+        (OffsetKind::Post | OffsetKind::PreInt, None) => {
             return Err(refuse(
                 op,
                 format!(
@@ -575,7 +572,7 @@ impl Tile {
         let off_bytes = match offset {
             OffsetKind::PreConst => 0,
             OffsetKind::PreInt => 1,
-            OffsetKind::Post | OffsetKind::PreReal => 2,
+            OffsetKind::Post => 2,
         };
         let lds = bn * (row_bytes + 16)
             + bm * (ks + 8) * 2
@@ -709,9 +706,10 @@ impl Decode {
         // lanes, four weight rows by four activation rows, and a lane's
         // codes one group's. Past eight, the 16 x 16 x 16 core, whose
         // product spans four lanes' codes, so a lane holds a quarter group
-        // at most.
-        let (shape, rs, nt, most) = if rows <= 8 {
-            (4, rows.div_ceil(4), 4, group)
+        // at most: a group whose quarter is no whole word (32 codes of two
+        // bits) stays on the first, eight rows a launch row.
+        let (shape, rs, nt, most) = if rows <= 8 || group * bits < 128 {
+            (4, rows.div_ceil(4).min(2), 4, group)
         } else {
             let rs = rows.div_ceil(16).min(4);
             (16, rs, if rs <= 2 { 2 } else { 1 }, group / 4)
@@ -746,6 +744,28 @@ impl Decode {
             rs,
             split,
             round,
+        }
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::Decode;
+
+    /// Every plan's lane reads one 4-, 8- or 16-byte access inside one group
+    /// (a quarter of one on the 16-wide core), as the kernel asserts.
+    #[test]
+    fn a_decode_lane_reads_whole_words_of_one_group() {
+        for bits in [2, 4, 8] {
+            for group in [16, 32, 64, 128] {
+                for rows in 1..=64 {
+                    let d = Decode::plan(bits, group, 4096, 2048, rows, 304);
+                    let share = d.lane * if d.shape == 4 { 1 } else { 4 };
+                    let what = format!("{bits} bits, groups of {group}, {rows} rows: {d:?}");
+                    assert!(matches!(d.lane * bits, 32 | 64 | 128), "{what}");
+                    assert!(group % share == 0 && d.lane.is_multiple_of(4), "{what}");
+                }
+            }
         }
     }
 }

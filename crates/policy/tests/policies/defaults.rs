@@ -2,8 +2,8 @@
 
 use ::policy::runtime::wit::Tier;
 use ::policy::tables::{
-    COLUMNS, PLACEMENT_HELPERS, PLACEMENT_WORKERS, REPLICATION_WORKERS, RETENTION_PRIORITY,
-    RETENTION_TIERS, SCHEDULE_HOLD, SCHEDULE_PRIORITY, Value,
+    COLUMNS, PLACEMENT_HELPERS, PLACEMENT_WORKERS, RETENTION_PRIORITY, RETENTION_TIERS,
+    SCHEDULE_HOLD, SCHEDULE_PRIORITY, Value,
 };
 
 use crate::rig::{Rig, process, whole, worker};
@@ -67,16 +67,13 @@ pub fn hold_on_a_worker(policy: &str, early: &[(&str, i64)], late: &[(&str, i64)
     assert_eq!(rig.tiers.rows.get(&prompt), Some(&3), "or on the host");
 }
 
-/// Under a cluster `policy`: every pool keeps copies and every worker that
+/// Under a cluster `policy`: every worker that
 /// serves others' passes helps; a session's turn goes first where its
 /// others are; a tied launch goes to its worker, whatever it names; with
 /// every worker full a launch is held, and placed once there is room.
 pub fn hold_in_the_cluster(policy: &str) {
     let mut rig = Rig::new(policy);
-    writes_only(
-        &rig,
-        &[PLACEMENT_WORKERS, PLACEMENT_HELPERS, REPLICATION_WORKERS],
-    );
+    writes_only(&rig, &[PLACEMENT_WORKERS, PLACEMENT_HELPERS]);
     rig.decode("1", false);
     rig.decode("2", false);
     rig.host
@@ -86,7 +83,6 @@ pub fn hold_in_the_cluster(policy: &str) {
     rig.host
         .put_worker("9", false, vec![(Tier::Host, None, 0)], 0, 0, None);
     rig.at(0);
-    assert_eq!(rig.copies.default, Some(vec!["9".into()]));
     assert_eq!(rig.helpers.default, Some(vec!["3".into()]));
 
     for (at, other) in [("1", "2"), ("2", "1")] {
@@ -118,39 +114,4 @@ pub fn hold_in_the_cluster(policy: &str) {
     rig.at(1030);
     let row = rig.row("0.4").expect("a row");
     assert!(row.contains(&"2"), "placed once there is room: {row:?}");
-}
-
-/// Only confirmed outside demand lets idle cache go, prompt included.
-#[test]
-fn outside_demand_lets_idle_cache_go_until_it_ends() {
-    let mut rig = Rig::new("default");
-    rig.host
-        .put_worker("self", false, vec![(Tier::Device, None, 0)], 0, 0, None);
-    let rows = |rig: &Rig, id: &str| {
-        [whole(id), (id.to_string(), Some(100))].map(|p| rig.tiers.rows.get(&p).copied())
-    };
-    rig.at_worker("a", "t", None, &[]);
-    rig.host.started("a");
-    rig.completed("a", None);
-    rig.at(0);
-    let report = |rig: &mut Rig, at, ms| {
-        rig.attr(worker("self"), "pie/outside-pressure-ms", Value::Int(ms));
-        rig.host.run(true);
-        rig.at(at);
-    };
-    report(&mut rig, 100, 100);
-    assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "unconfirmed");
-    report(&mut rig, 200, 0);
-    rig.at(700);
-    assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "cleared");
-    report(&mut rig, 800, 600);
-    assert_eq!(rows(&rig, "a"), [Some(0), Some(0)], "its prompt too");
-    rig.at_worker("b", "t", None, &[]);
-    rig.host.started("b");
-    rig.completed("b", None);
-    rig.at(850);
-    report(&mut rig, 900, 0);
-    assert_eq!(rows(&rig, "a"), [Some(1), Some(3)], "written again");
-    assert_eq!(rig.priority.rows.get(&whole("b")), Some(&-1));
-    assert_eq!(rig.priority.rows.get(&("b".into(), Some(100))), Some(&0));
 }

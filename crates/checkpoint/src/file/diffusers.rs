@@ -144,9 +144,7 @@ fn pair(entry: &serde_json::Value) -> Option<(String, String)> {
     Some((library.as_str()?.to_string(), class.as_str()?.to_string()))
 }
 
-/// The weight files of the component whose folder is `dir`: none where it
-/// holds none under the names diffusers writes.
-pub fn weight_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
+fn weight_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let here = weight_files_in(dir)?;
     if !here.is_empty() {
         return Ok(here);

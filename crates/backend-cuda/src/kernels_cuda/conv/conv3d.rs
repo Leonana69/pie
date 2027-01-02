@@ -56,23 +56,6 @@ impl Conv3d {
     pub const fn taps(&self) -> u32 {
         self.k[0] * self.k[1] * self.k[2]
     }
-
-    #[must_use]
-    pub fn out_extent(&self, [t, h, w]: [u32; 3]) -> Option<[u32; 3]> {
-        let axis = |n: u32, k: u32, s: u32, front: u32, back: u32| {
-            (n + front + back)
-                .checked_sub(k)
-                .map(|span| span / s.max(1) + 1)
-        };
-        let back_t = if self.causal_t { 0 } else { self.pad_back[0] };
-        // The taps spread `dilation` apart span `(k - 1) · dilation + 1`.
-        let spread = |a: usize| (self.k[a] - 1) * self.dilation[a] + 1;
-        Some([
-            axis(t, spread(0), self.stride[0], self.pad[0], back_t)?,
-            axis(h, spread(1), self.stride[1], self.pad[1], self.pad_back[1])?,
-            axis(w, spread(2), self.stride[2], self.pad[2], self.pad_back[2])?,
-        ])
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,9 +133,9 @@ pub fn conv3d_on(
     o_grid: Tensor,
     bases: [u32; 2],
 ) -> Result<(), Error> {
-    // bf16 planes, or f16 ones (torch's half convolution), weight and result
-    // at the input's width; the tensor-core kernel stamps bf16 alone
-    let elem = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    // weight and result at the input's width; the tensor-core kernel stamps
+    // bf16 alone
+    let elem = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     if w.dtype != x.dtype || o.dtype != x.dtype {
         return Err(refuse(
             OP,
@@ -278,7 +261,8 @@ pub fn conv3d_on(
         );
     }
 
-    let vectorised = x.width.is_multiple_of(8)
+    let vectorised = x.dtype != Dtype::F32
+        && x.width.is_multiple_of(8)
         && aligned16(x.ptr)
         && aligned16(w.ptr)
         && cache.is_none_or(|c| aligned16(c.ptr))
@@ -335,8 +319,7 @@ pub fn conv_weight_taps_major(
 ) -> Result<(), Error> {
     const OP: &str = "conv.conv_weight_taps_major";
     const BLOCK: u32 = 256;
-    // a relabelling moves each 2-byte element as it is, bf16 or f16
-    dtype_dispatch!(OP, src.dtype, { Bf16 => (), F16 => () });
+    let elem = dtype_dispatch!(OP, src.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
     debug_assert_eq!(dst.dtype, src.dtype, "`{OP}` lands what it reads");
     let c_in = count(OP, "the input channels", c_in)?;
     let taps = count(OP, "the tap count", taps)?;
@@ -357,8 +340,11 @@ pub fn conv_weight_taps_major(
     let (blocks, _) = crate::kernels_cuda::voxels::flat_elements(OP, src, BLOCK)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::conv::conv_weight_taps_major"))
-            .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::conv::conv_weight_taps_major<{elem}>"),
+        ))
+        .apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),
         &[src.arg(), dst.arg(), c_out.arg(), c_in.arg(), taps.arg()],
     )
 }

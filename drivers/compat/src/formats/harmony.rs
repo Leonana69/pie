@@ -7,7 +7,8 @@
 pub mod demux;
 pub mod forced;
 
-use crate::{ChatRequest, Effort, Message, Role, ToolCall};
+use crate::tools::schema::{tojson, truthy};
+use crate::{ChatRequest, Effort, Message, Role, Splits, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
 use serde_json::Value;
@@ -39,7 +40,7 @@ pub fn read_args(args: &Value) -> Result<(), String> {
 
 /// The level written for what the request asks. The release has three; one
 /// past `high` is `high`.
-fn level(effort: Option<Effort>) -> &'static str {
+fn effort(effort: Option<Effort>) -> &'static str {
     match effort {
         Some(Effort::Low) => "low",
         None | Some(Effort::Medium) => "medium",
@@ -47,13 +48,12 @@ fn level(effort: Option<Effort>) -> &'static str {
     }
 }
 
-/// The dated system and optional developer message. After an error, `p`
-/// holds a part of them.
+/// The dated system and optional developer message.
 pub fn open(
     p: &mut Pieces,
-    system: Option<&str>,
+    developer: &str,
     tools: &[String],
-    effort: Option<Effort>,
+    level: Option<Effort>,
     time: u64,
 ) -> Result<(), String> {
     let (year, month, day) = ymd(time);
@@ -67,14 +67,13 @@ pub fn open(
              Reasoning: {}\n\n\
              # Valid channels: analysis, commentary, final. Channel must be included for every \
              message.",
-            level(effort)
+            effort(level)
         ));
     if !tools.is_empty() {
         p.control("\nCalls to these tools must go to the commentary channel: 'functions'.");
     }
     p.control(END).close();
 
-    let developer = system.unwrap_or_default();
     if !developer.is_empty() || !tools.is_empty() {
         p.control(START).control("developer").control(MESSAGE);
         if !developer.is_empty() {
@@ -87,7 +86,49 @@ pub fn open(
         }
         p.control(END).close();
     }
+
     Ok(())
+}
+
+/// The conversation and the cue, dated by `time` (Unix seconds).
+pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
+    if req.messages.iter().any(|m| !m.images.is_empty()) {
+        return Err("this model takes no pictures".into());
+    }
+    let mut p = Pieces::new();
+    let (developer, turns) = match req.messages.split_first() {
+        Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
+        _ => ("", req.messages.as_slice()),
+    };
+    open(&mut p, developer, &req.tools, req.effort, time)?;
+
+    // The calls the results answer: the latest message's, and how many
+    // results have followed it.
+    let mut calls: &[ToolCall] = &[];
+    let mut results = 0;
+    for (at, m) in turns.iter().enumerate() {
+        match m.role {
+            // The template writes the first system message alone.
+            Role::System => continue,
+            Role::User => user(&mut p, &m.content),
+            Role::Tool => {
+                let call = answered(calls, results, m).ok_or("a tool's result follows no call")?;
+                results += 1;
+                result(&mut p, &call.name, &m.content);
+            }
+            Role::Assistant => {
+                (calls, results) = (m.tool_calls.as_slice(), 0);
+                // An answer since leaves the thinking behind its calls unsaid.
+                let answered = !calls.is_empty()
+                    && turns[at + 1..]
+                        .iter()
+                        .any(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
+                assistant(&mut p, m, answered, Splits::Always)?;
+            }
+        }
+    }
+    cue(&mut p);
+    Ok(p)
 }
 
 pub fn user(p: &mut Pieces, text: &str) {
@@ -95,36 +136,36 @@ pub fn user(p: &mut Pieces, text: &str) {
     p.data(text).control(END).close();
 }
 
-/// Each result under its function's bare name, without [`NAMESPACE`].
-pub fn results(p: &mut Pieces, pairs: &[(&str, &str)]) {
-    for (name, text) in pairs {
-        p.control(START).control(NAMESPACE).data(name);
-        p.control(" to=assistant<|channel|>commentary")
-            .control(MESSAGE)
-            .data(&Value::String((*text).to_string()).to_string())
-            .control(END)
-            .close();
-    }
+/// The result's function name is the name of the call the caller matched it to.
+pub fn result(p: &mut Pieces, name: &str, text: &str) {
+    p.control(START).control(NAMESPACE).data(name);
+    p.control(" to=assistant<|channel|>commentary")
+        .control(MESSAGE)
+        .data(&Value::String(text.to_string()).to_string())
+        .control(END)
+        .close();
 }
 
-/// An assistant's parts, its calls under their functions' bare names.
-/// `answered` means a final answer comes anywhere later in the conversation.
-/// After an error, `p` holds a part of them.
-pub fn assistant_parts(
+/// The caller knows whether a final answer follows this turn's calls,
+/// and whether the separately supplied answer may quote a channel marker.
+pub fn assistant(
     p: &mut Pieces,
-    thought: &str,
-    answer: &str,
-    calls: &[ToolCall],
+    m: &Message,
     answered: bool,
+    splits: Splits,
 ) -> Result<(), String> {
-    if calls.is_empty() {
-        on_channel(p, "final", answer);
+    if splits == Splits::Always || (splits == Splits::Unstated && m.reasoning.is_none()) {
+        plain(&m.content)?;
+        plain(m.thought())?;
+    }
+    if m.tool_calls.is_empty() {
+        on_channel(p, "final", &m.content);
     } else if !answered {
-        thinking(p, thought, answer);
+        thinking(p, m);
     }
     // Every call, each as the template writes one: it writes the
     // first alone, which leaves the others' results without theirs.
-    for call in calls {
+    for call in &m.tool_calls {
         p.control(START).control("assistant to=").control(NAMESPACE);
         p.data(&call.name)
             .control("<|channel|>commentary json")
@@ -138,48 +179,6 @@ pub fn assistant_parts(
 
 pub fn cue(p: &mut Pieces) {
     p.control(START).control("assistant");
-}
-
-/// The conversation and the cue, dated by `time` (Unix seconds).
-pub fn write(req: &ChatRequest, time: u64) -> Result<Pieces, String> {
-    if req.messages.iter().any(|m| !m.images.is_empty()) {
-        return Err("this model takes no pictures".into());
-    }
-    let mut p = Pieces::new();
-    let (developer, turns) = match req.messages.split_first() {
-        Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
-        _ => ("", req.messages.as_slice()),
-    };
-    open(&mut p, Some(developer), &req.tools, req.effort, time)?;
-
-    // The calls the results answer: the latest message's, and how many
-    // results have followed it.
-    let mut calls: &[ToolCall] = &[];
-    let mut seen = 0;
-    for (at, m) in turns.iter().enumerate() {
-        match m.role {
-            // The template writes the first system message alone.
-            Role::System => continue,
-            Role::User => user(&mut p, &m.content),
-            Role::Tool => {
-                let call = answered(calls, seen, m).ok_or("a tool's result follows no call")?;
-                seen += 1;
-                results(&mut p, &[(call.name.as_str(), m.content.as_str())]);
-            }
-            Role::Assistant => {
-                plain(&m.content)?;
-                plain(&m.reasoning)?;
-                (calls, seen) = (m.tool_calls.as_slice(), 0);
-                let answered = !calls.is_empty()
-                    && turns[at + 1..]
-                        .iter()
-                        .any(|m| m.role == Role::Assistant && m.tool_calls.is_empty());
-                assistant_parts(&mut p, &m.reasoning, &m.content, calls, answered)?;
-            }
-        }
-    }
-    cue(&mut p);
-    Ok(p)
 }
 
 /// The call `result` answers: the one it names, else the next in order.
@@ -197,14 +196,14 @@ fn answered<'a>(calls: &'a [ToolCall], results: usize, result: &Message) -> Opti
 /// as analysis. The template refuses a message with both; a model that said
 /// something ahead of its call said it on the commentary channel, so that is
 /// where its text goes back.
-fn thinking(p: &mut Pieces, thought: &str, answer: &str) {
-    match (thought.is_empty(), answer.is_empty()) {
+fn thinking(p: &mut Pieces, m: &Message) {
+    match (m.thought().is_empty(), m.content.is_empty()) {
         (true, true) => {}
-        (true, false) => on_channel(p, "analysis", answer),
+        (true, false) => on_channel(p, "analysis", &m.content),
         (false, empty) => {
-            on_channel(p, "analysis", thought);
+            on_channel(p, "analysis", m.thought());
             if !empty {
-                on_channel(p, "commentary", answer);
+                on_channel(p, "commentary", &m.content);
             }
         }
     }
@@ -387,40 +386,9 @@ fn filled(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     value.as_object().filter(|map| !map.is_empty())
 }
 
-/// What Jinja takes for true.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
 /// A string as it is, and any other value as JSON.
 fn plain_text(value: &Value) -> String {
     value.as_str().map_or_else(|| tojson(value), str::to_string)
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -429,59 +397,13 @@ mod tests {
 
     fn calling(reasoning: &str, content: &str, arguments: &str) -> Message {
         Message {
-            reasoning: reasoning.into(),
+            reasoning: Some(reasoning.into()),
             tool_calls: vec![ToolCall {
                 id: "c".into(),
                 name: "f".into(),
                 arguments: arguments.into(),
             }],
             ..Message::text(Role::Assistant, content)
-        }
-    }
-
-    #[test]
-    fn turn_parts_match_the_whole_prompt() {
-        for effort in [None, Some(Effort::Low), Some(Effort::High)] {
-            for finished in [false, true] {
-                let first = calling("why", "On it.", r#"{"a":1}"#);
-                let second = calling("", "again", "{}");
-                let result = Message::text(Role::Tool, "done <|end|>");
-                let mut req = ChatRequest::new(vec![
-                    Message::text(Role::System, "Be brief"),
-                    Message::text(Role::User, "go <|call|>"),
-                    first.clone(),
-                    result.clone(),
-                    second.clone(),
-                    result,
-                ]);
-                req.effort = effort;
-                req.tools = vec![r#"{"function":{"name":"f","description":"Find","parameters":{"properties":{"a":{"type":"integer","default":1}}}}}"#.into()];
-                if finished {
-                    req.messages.push(Message::text(Role::Assistant, "yes"));
-                }
-                let mut p = Pieces::new();
-                open(&mut p, Some("Be brief"), &req.tools, effort, 86400).unwrap();
-                user(&mut p, "go <|call|>");
-                for call in [first, second] {
-                    assistant_parts(
-                        &mut p,
-                        &call.reasoning,
-                        &call.content,
-                        &call.tool_calls,
-                        finished,
-                    )
-                    .unwrap();
-                    results(&mut p, &[("f", "done <|end|>")]);
-                }
-                if finished {
-                    assistant_parts(&mut p, "", "yes", &[], false).unwrap();
-                }
-                cue(&mut p);
-                assert_eq!(
-                    format!("{p:?}"),
-                    format!("{:?}", write(&req, 86400).unwrap())
-                );
-            }
         }
     }
 

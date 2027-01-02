@@ -14,7 +14,7 @@ use backend_gpu::store::layout::INSTANCE;
 
 use crate::serve::GuestRing;
 use backend_gpu::backend::Buffer as _;
-use backend_gpu::guest::held::{self, TableLayout, consecutive};
+use backend_gpu::guest::held::{self, TableLayout};
 use backend_gpu::guest::ring::{Berth, PassLayout};
 use backend_gpu::guest::session::{
     Bases, HEAP_BINDING, STATUS_BINDING, STATUS_SPAN, STEP_BINDING, StageTables, TABLES_BINDING,
@@ -44,9 +44,6 @@ pub struct Library {
     seat_layout: vk::DescriptorSetLayout,
     /// By call; why one is missing where it did not lower or build.
     pipelines: std::sync::Mutex<Vec<std::result::Result<vk::Pipeline, String>>>,
-    /// Pipelines [`Library::forget`] took out, which a session may still
-    /// dispatch: destroyed with the library.
-    retired: std::sync::Mutex<Vec<vk::Pipeline>>,
     /// Pipelines built after the load, at a bind.
     serving: std::sync::atomic::AtomicU64,
     /// Where every live instance's slots and heap lie ([`Claims`]).
@@ -57,12 +54,11 @@ impl Drop for Library {
     fn drop(&mut self) {
         let d = &self.core.device;
         let built = self.pipelines.get_mut().expect("library lock poisoned");
-        let retired = self.retired.get_mut().expect("library lock poisoned");
         // SAFETY: the last `Arc<Library>` is gone with the plane and every
         // session that ran its pipelines; each session settles its frames
         // before it drops, so no pending command uses them.
         unsafe {
-            for pipeline in built.iter().flatten().chain(retired.iter()) {
+            for pipeline in built.iter().flatten() {
                 d.destroy_pipeline(*pipeline, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -137,10 +133,9 @@ impl Library {
         };
         let lowered = lowered_calls();
         let calls = lowered.len();
-        let threads = host_threads(calls);
         let cache = device.pipeline_cache();
         let handle = cache.handle();
-        let pipelines = spread(calls, threads, |call| {
+        let pipelines = backend_gpu::guest::pipelines(calls, |call| {
             lowered[call]
                 .as_ref()
                 .map_err(Clone::clone)
@@ -160,7 +155,6 @@ impl Library {
             set_layout,
             seat_layout,
             pipelines: std::sync::Mutex::new(pipelines),
-            retired: std::sync::Mutex::default(),
             serving: std::sync::atomic::AtomicU64::new(0),
             claims: Claims::default(),
         })
@@ -202,21 +196,6 @@ impl Library {
         self.serving.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Takes call `call`'s pipeline out, so the next bind that dispatches
-    /// it builds it: the counter's control.
-    pub fn forget(&self, call: u32) {
-        let mut pipelines = self.pipelines.lock().expect("library lock poisoned");
-        if let Some(slot) = pipelines.get_mut(call as usize) {
-            let was = std::mem::replace(slot, Err("forgotten".to_owned()));
-            if let Ok(pipeline) = was {
-                self.retired
-                    .lock()
-                    .expect("library lock poisoned")
-                    .push(pipeline);
-            }
-        }
-    }
-
     /// Call `call`'s pipeline; one the load did not build is built now,
     /// counted, and named.
     fn pipeline(&self, device: &Context, call: u32) -> Result<vk::Pipeline> {
@@ -256,13 +235,6 @@ impl Library {
     }
 }
 
-/// The host threads a build of `items` spreads over.
-fn host_threads(items: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, items.max(1))
-}
-
 /// Every call's SPIR-V, lowered once a process (it names no device), over
 /// the host's cores.
 fn lowered_calls() -> &'static [std::result::Result<Vec<u32>, String>] {
@@ -270,7 +242,7 @@ fn lowered_calls() -> &'static [std::result::Result<Vec<u32>, String>] {
         std::sync::OnceLock::new();
     LOWERED.get_or_init(|| {
         let calls = backend_gpu::guest::step_calls();
-        spread(calls, host_threads(calls), |call| {
+        backend_gpu::guest::spread(calls, |call| {
             backend_gpu::guest::step_module(call)
                 .ok_or_else(|| format!("no step call {call}"))
                 .and_then(|source| {
@@ -279,35 +251,6 @@ fn lowered_calls() -> &'static [std::result::Result<Vec<u32>, String>] {
                 })
         })
     })
-}
-
-/// `work` of every index below `items`, over `threads` host threads, each
-/// taking the next index left: the costly ones (a sort's, a select's) do
-/// not queue behind one another on one thread.
-fn spread<T: Send>(items: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if at >= items {
-                            return mine;
-                        }
-                        mine.push((at, work(at)));
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("a build thread panicked"))
-            .collect()
-    });
-    done.sort_unstable_by_key(|(at, _)| *at);
-    done.into_iter().map(|(_, value)| value).collect()
 }
 
 /// Builds the pipeline of a call's SPIR-V on `layout`.
@@ -453,9 +396,8 @@ pub struct Rebound {
     stages: Vec<([Held; 4], Held)>,
     instance: Pair,
     pair: Pair,
-    /// Each stage's set as it binds the session there; none for a parked
-    /// session, whose sets its unpark points.
-    sets: Option<Vec<SetBuffers>>,
+    /// Each stage's set as it binds the session there.
+    sets: Vec<SetBuffers>,
     /// The runs its own state takes there, by its claims' name.
     pub own: (Holder, Vec<Run>),
     /// Its pair group's there, where it is bound on one.
@@ -481,8 +423,6 @@ pub struct Session {
     layout: vk::PipelineLayout,
     /// What the stages' pipelines and layouts belong to.
     library: Arc<Library>,
-    /// The `Instance` slots the stages' tables lie in: one run.
-    slots: Vec<u32>,
     /// An `Instance` slot's bytes.
     slot_bytes: u64,
     /// The name its slots and heap are claimed by ([`Claims`]).
@@ -542,7 +482,7 @@ impl Session {
             .map(|plan| {
                 stage_tables(plan, extents).map_err(|why| Fault::Program {
                     at: "guest::session",
-                    why,
+                    why: why.to_string(),
                 })
             })
             .collect::<Result<Vec<StageTables>>>()?;
@@ -581,7 +521,7 @@ impl Session {
             })?;
             if need > ring.bytes() {
                 return Err(Fault::Ceiling {
-                    what: "bytes a pass of one guest stage may take of the guest ring the load laid",
+                    what: backend_gpu::guest::ring::STAGE_PAST,
                     need,
                     have: ring.bytes(),
                 });
@@ -694,7 +634,6 @@ impl Session {
             set_layout: library.set_layout,
             layout: library.layout,
             library: Arc::clone(library),
-            slots: tables.slots.to_vec(),
             slot_bytes,
             claim: library.claims.instance(),
             pair_group: None,
@@ -898,13 +837,11 @@ impl Session {
     /// guest's state lie under `pools`' chunk table, an evacuation's not yet
     /// committed, each set's spans checked as [`Self::write_sets`] checks
     /// them, with the runs the session and its pair would hold there;
-    /// nothing changed. A park that kept its tables in place (`parked`)
-    /// holds them alone: its state and its share of its pair went back at
-    /// its park, and its sets are pointed at its unpark. The caller has
+    /// nothing changed. The caller has
     /// settled the session's passes ([`Self::settle`]), claims every
     /// holder's runs in one step ([`Library::claim_moved`]), then installs
     /// each ([`Self::install`]).
-    pub fn resolve(&mut self, pools: &Pools<crate::device::Api>, parked: bool) -> Result<Rebound> {
+    pub fn resolve(&mut self, pools: &Pools<crate::device::Api>) -> Result<Rebound> {
         let mut rebound = Rebound {
             status: self.status.clone(),
             stages: self
@@ -914,7 +851,7 @@ impl Session {
                 .collect(),
             instance: self.instance.clone(),
             pair: self.pair.clone(),
-            sets: None,
+            sets: Vec::new(),
             own: (Holder::Instance(self.claim), Vec::new()),
             pair_runs: None,
         };
@@ -924,28 +861,20 @@ impl Session {
             }
         }
         rebound.status.rebind(pools)?;
-        if !parked {
-            rebound.instance.rebind(pools)?;
-            rebound.pair.rebind(pools)?;
-        }
+        rebound.instance.rebind(pools)?;
+        rebound.pair.rebind(pools)?;
         // Checked as the session would lie there, then put back.
         self.swap(&mut rebound);
-        let sets = (!parked).then(|| self.sets()).transpose();
-        let own = if parked {
-            self.table_runs()
-        } else {
-            self.own_runs()
-        };
+        let sets = self.sets();
+        let own = self.own_runs();
         let pair = self.pair_runs();
         self.swap(&mut rebound);
         rebound.sets = sets?;
         rebound.own.1 = own?;
         // The pair's state moved for every instance on it: the group's.
-        if !parked {
-            rebound.pair_runs = self
-                .pair_group
-                .map(|(group, _)| (Holder::Pair(group), pair));
-        }
+        rebound.pair_runs = self
+            .pair_group
+            .map(|(group, _)| (Holder::Pair(group), pair));
         Ok(rebound)
     }
 
@@ -955,9 +884,7 @@ impl Session {
     /// resolve, and none was queued since.
     pub fn install(&mut self, mut rebound: Rebound) {
         self.swap(&mut rebound);
-        if let Some(sets) = &rebound.sets {
-            self.point_sets(sets);
-        }
+        self.point_sets(&rebound.sets);
     }
 
     /// The session's places and `rebound`'s, each the other's.
@@ -1002,10 +929,6 @@ impl Session {
         })
     }
 
-    /// Moves the tables to `slots` (`Instance` slot refs, as many as they
-    /// lie in, in order), whose bytes the runtime copied there, and the
-    /// instance's state and its pair's to `scratch` and `pair`, fresh room
-    /// whose contents are dead.
     /// Zeroes the instance's state and, where `pair` (a new taking of the
     /// pair's slots), the pair's: room another owner left as it stood.
     pub fn clear(&self, pair: bool) -> Result<()> {
@@ -1016,64 +939,10 @@ impl Session {
         Ok(())
     }
 
-    /// [`Self::clear`] at an unpark: the instance's place past its resident
-    /// state, which the runtime copied in with it, and the pair's where
-    /// `pair`.
-    pub fn clear_moved(&self, pair: bool) -> Result<()> {
-        self.instance.clear_dead()?;
-        if pair {
-            self.pair.clear()?;
-        }
-        Ok(())
-    }
-
     /// Where its pair's state lies.
     #[must_use]
     pub fn pair_place(&self) -> &engine::program::ScratchPlace {
         self.pair.place()
-    }
-
-    pub fn retarget(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        slots: &[u32],
-        scratch: &engine::program::ScratchPlace,
-        pair: &engine::program::ScratchPlace,
-        pair_group: Option<(u64, u64)>,
-    ) -> Result<()> {
-        if slots.len() != self.slots.len() || !consecutive(slots) {
-            return Err(Fault::Program {
-                at: "guest::session",
-                why: format!(
-                    "tables in a run of {} instance slot(s) rebound to {slots:?}",
-                    self.slots.len()
-                ),
-            });
-        }
-        self.settle()?;
-        let held = self
-            .stages
-            .iter_mut()
-            .flat_map(|stage| {
-                stage
-                    .tables
-                    .iter_mut()
-                    .chain(std::iter::once(&mut stage.args))
-            })
-            .chain(std::iter::once(&mut self.status));
-        for table in held {
-            let at = self
-                .slots
-                .iter()
-                .position(|&slot| slot == table.slot())
-                .expect("a table lies in one of the session's slots");
-            table.retarget(pools, slots[at])?;
-        }
-        self.slots = slots.to_vec();
-        self.instance.retarget(pools, scratch)?;
-        self.pair.retarget(pools, pair)?;
-        self.pair_group = pair_group;
-        self.write_sets()
     }
 
     #[must_use]
@@ -1101,7 +970,8 @@ impl Session {
     /// A pass of stage `stage` over its roots `roots` and the values
     /// `wanted` the host may read back (global ids of `package`): a berth of
     /// the guest ring of what its layout ([`backend_gpu::guest::ring::pass_layout`],
-    /// the computation the bind sized the stage's most by) lays, taken now
+    /// the computation the bind sized the stage's most by) lays, those whose
+    /// channels' cells `stays` on the device beside it, taken now
     /// and given back as the pass drops. Where it may not `wait` (passes of
     /// its own unsubmitted frame hold the ring), `None` where it has no room.
     pub fn pass(
@@ -1111,6 +981,7 @@ impl Session {
         roots: &[u32],
         wanted: &[u32],
         wait: bool,
+        stays: impl Fn(backend_gpu::guest::ring::Cell, u32, u64) -> bool,
     ) -> Result<Option<Pass>> {
         let layout = backend_gpu::guest::ring::pass_layout(
             package,
@@ -1119,6 +990,7 @@ impl Session {
             wanted,
             STATUS_SPAN,
             |value| self.span(stage, value).map(|(_, bytes)| bytes),
+            stays,
         )?;
         let berth = if wait {
             Some(self.ring.take(layout.bytes())?)
@@ -1379,18 +1251,6 @@ impl Session {
             // binds, and `info` outlives the call.
             unsafe { self.core.device.update_descriptor_sets(&write, &[]) };
         }
-        let groups = stage
-            .groups
-            .iter()
-            .map(|&wanted| {
-                backend_gpu::workgroups(
-                    "guest",
-                    [wanted, 1, 1],
-                    self.core.limits.max_compute_work_group_count,
-                )
-                .map(|[groups, ..]| groups)
-            })
-            .collect::<Result<Vec<u32>>>()?;
         let d = &self.core.device;
         // SAFETY: `cmd` is the open frame's buffer, recorded only on this
         // thread (`Frame` is not `Sync`). The set, layout and pipelines are
@@ -1439,7 +1299,8 @@ impl Session {
                     &[offset],
                 );
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_dispatch(cmd, groups[step], 1, 1);
+                self.core
+                    .dispatch(cmd, "guest", [stage.groups[step], 1, 1], None)?;
             }
 
             let after = vk::MemoryBarrier::default()
@@ -1461,18 +1322,6 @@ impl Session {
                 &[],
             );
         }
-        Ok(())
-    }
-
-    /// Its process parked (`engine::Rebind::Parked`): the passes on the
-    /// queue land, and it claims only its tables, where they stayed in
-    /// place (`kept`); its state and its share of its pair are another
-    /// owner's to take until [`Self::retarget`] claims where it lies again.
-    pub fn park(&mut self, kept: bool) -> Result<()> {
-        self.settle()?;
-        let runs = if kept { self.table_runs()? } else { Vec::new() };
-        self.library.claims.park(self.claim, &runs);
-        self.pair_group = None;
         Ok(())
     }
 

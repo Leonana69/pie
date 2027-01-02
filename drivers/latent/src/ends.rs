@@ -156,7 +156,7 @@ impl Ends {
             };
             let put = put.map_err(|why| video::invalid(why, name))?;
             stills.push(Image::from_frames(&put).map_err(|why| video::invalid(why, name))?);
-            if let Some(refused) = reference::refusal(i, &put)? {
+            if let Some(refused) = reference::refusal(i, (put.width(), put.height()))? {
                 return Err(refused.into());
             }
             frames.push((*end, put));
@@ -196,7 +196,7 @@ impl Put {
         let noise = reference::noise()?;
         let (mut lanes, mut noised) = (Vec::new(), Vec::new());
         for (i, (end, frame)) in self.frames.iter().enumerate() {
-            let mut latent = reference::encode(pipe, frame, None).await?;
+            let mut latent = reference::encode(pipe, frame).await?;
             if let Some(sigma) = noise {
                 let shape = [1, height, width, channels];
                 let to = Channel::new(shape, dtype::f32).queued();
@@ -221,16 +221,16 @@ fn laid(end: f32, latent: Channel) -> std::result::Result<sampler::Stream, Faile
         name: STREAM.into(),
         decl: lane("denoise", STREAM)?,
         sample: None,
-        switches: Vec::new(),
         given: vec![
             ("latents".into(), latent),
             (STREAM.into(), Channel::from([end])),
         ],
+        switches: Vec::new(),
     })
 }
 
 /// `error`, a picture's, naming the request's `param`.
-fn renamed(mut error: ApiError, param: &str) -> ApiError {
+pub fn renamed(mut error: ApiError, param: &str) -> ApiError {
     if let Some(at) = error.body.pointer_mut("/error/param") {
         *at = param.into();
     }

@@ -25,11 +25,12 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
     const constant int& d2            [[buffer(14)]],
     const constant int& flag          [[buffer(15)]],
     const constant int& clips         [[buffer(16)]],
+    const constant int& first         [[buffer(17)]],
     uint gid                          [[thread_position_in_grid]]) {
   if (gid != 0) return;
   struct { int kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, clips; } g =
       {kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, clips};
-  long off = 0;
+  long off = first;
   for (int l = 0; l < g.clips; ++l) {
     const int t = grid[4 * l], h = grid[4 * l + 1], w = grid[4 * l + 2];
     int ot = 0, oh = 0, ow = 0;
@@ -72,6 +73,20 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
     out[4 * l + 3] = int(off);
     off += long(ot) * long(oh) * long(ow);
   }
+}
+
+// Each row's clip's value of `x`, -1 at a row of no clip. `base`: `y`'s row 0 in `grid`'s
+// fire-wide rows.
+[[kernel]] void of_clip(
+    const device int* x               [[buffer(0)]],
+    const device int* grid            [[buffer(1)]],
+    device int* y                     [[buffer(2)]],
+    const constant int& clips         [[buffer(3)]],
+    const constant int& base          [[buffer(4)]],
+    uint gid                          [[thread_position_in_grid]]) {
+  SpatialClip g;
+  const int clip = clip_of(grid, clips, int(gid) + base, g);
+  y[gid] = clip < 0 ? -1 : x[clip];
 }
 
 // A row of a `tgrid` clip gets its patch's (t, h, w) and the clip's size in the last three

@@ -126,13 +126,6 @@ impl Mapping {
         (&file.file, at - file.base)
     }
 
-    /// When each file was last written.
-    #[must_use]
-    pub fn modified(&self) -> Vec<Option<std::time::SystemTime>> {
-        let modified = |file: &Mapped| file.file.metadata().ok()?.modified().ok();
-        self.files.iter().map(modified).collect()
-    }
-
     #[must_use]
     pub fn len(&self) -> u64 {
         self.len
@@ -156,13 +149,6 @@ impl Mapping {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.files[0].path
-    }
-
-    /// Whether every file is as long as it was when it was mapped.
-    #[must_use]
-    pub fn backed(&self) -> bool {
-        let backed = |file: &Mapped| file.file.metadata().is_ok_and(|it| it.len() == file.len);
-        self.files.iter().all(backed)
     }
 }
 
@@ -470,8 +456,7 @@ impl Drop for Mapping {
     }
 }
 
-/// Reads `planes`' pages of the mapping in, as wide as the cores read.
-pub(crate) fn prefault(map: &Mapping, planes: &[(&str, u64, u64)]) {
+fn prefault(map: &Mapping, planes: &[(&str, u64, u64)]) {
     let page = page() as u64;
     let base = map.base().as_ptr() as usize as u64;
     let len = map.len();
@@ -682,7 +667,6 @@ mod tests {
         file.read_exact_at(&mut read, at).expect("the bytes read");
         assert_eq!(read, held[5..14]);
         assert_eq!(map.file_at(base - 1).1, base - 1);
-        assert!(map.backed());
 
         // No window lies over both, however near their planes are.
         let planes = [("a", 0, 2 * page as u64), ("b", base, 3 * page as u64)];
@@ -692,8 +676,6 @@ mod tests {
 
         // One laid over the end of the other is refused.
         assert!(Mapping::of_files([(&*first, 0), (&*second, 2 * page as u64)]).is_err());
-        std::fs::write(&second, b"shorter").expect("it is written over");
-        assert!(!map.backed());
         let _ = (std::fs::remove_file(&first), std::fs::remove_file(&second));
     }
 }

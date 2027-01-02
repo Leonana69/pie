@@ -1,4 +1,4 @@
-//! What every backend's `pie tune <backend> --rates` (or a load on a
+//! What every backend's `pie-tune <backend> --rates` (or a load on a
 //! device whose profile lacks them) times, and how it counts the work: a few
 //! shapes, model-independent, whose times give the device's rates
 //! (`profile::rates::Rates`), so a profile's `[rates]` mean the same on every
@@ -42,7 +42,7 @@
 //!   same work at the rate its full curve states ([`workgroups_per_core`]).
 //!
 //! Each backend's estimate weighs a fire by the keys it names
-//! ([`rates_at_load`]'s `keys`, of `profile::rates::KEYS`); a rate measured
+//! ([`resolve_at_load`]'s `keys`, of `profile::rates::KEYS`); a rate measured
 //! or stated at or below zero, or not finite, is refused by its key
 //! ([`unmeasured`]), never saved or divided by.
 
@@ -86,6 +86,39 @@ pub fn step_bytes() -> u64 {
 /// Timed bursts of each kind a rates step measures: the median kept, an
 /// odd count so it is one burst's.
 pub const ROUNDS: usize = 5;
+
+/// The device time a rates step's one point is timed for, about: past it a
+/// slow device's widest fires would hold a first start for minutes. A fire
+/// too long to be timed in frames within it is timed alone
+/// ([`long_fires`]), and a point's frames settle within it
+/// ([`warmed_frames`]).
+pub const POINT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The fires a point timed in frames takes at the least once its sets are
+/// touched: its doubling (1, 2, 4, 4), its settling at 4, and its warm and
+/// [`ROUNDS`] timed frames of 1 and of 4.
+const FRAMED_FIRES: f64 = 48.0;
+
+/// The point of a fire so long that timing it in frames would pass
+/// [`POINT`]: the median of as many fires alone as fit it, never fewer than
+/// [`ROUNDS`]; `None` for a shorter fire, which is timed in frames. Such a
+/// fire holds the device's clock by itself and dwarfs its submission, so a
+/// frame of more says nothing more. `fire` runs one and returns its ns; the
+/// first is untimed (it may build its pipeline).
+pub fn long_fires<E>(mut fire: impl FnMut() -> Result<f64, E>) -> Result<Option<f64>, E> {
+    fire()?;
+    let one = fire()?;
+    let point = POINT.as_nanos() as f64;
+    if one * FRAMED_FIRES <= point {
+        return Ok(None);
+    }
+    let mut times = vec![one];
+    while times.len() < ((point / one) as usize).max(ROUNDS) {
+        times.push(fire()?);
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(Some(times[times.len() / 2]))
+}
 
 /// The columns and depth the matmul curves are timed at: the catalog's
 /// hidden widths from a small model's 1024 to an 8B-class model's 4096 (a
@@ -234,7 +267,7 @@ pub const COPY_DISPATCHES: u32 = 1;
 /// The tolerance two measurements of one thing agree within: two runs of a
 /// rates step, a check's estimate against the measured best (what
 /// [`rate_from`] allows a burst to fall below its launches before it calls
-/// the two a measurement fault), and two candidates of `pie tune`'s search
+/// the two a measurement fault), and two candidates of `pie-tune`'s search
 /// (the lowest of those within it of the fastest is taken). Fixed, not
 /// drawn from a run's own spread, so two tunes of one device take the same
 /// of a near tie and write the same profile; 5% is the run-to-run spread of
@@ -242,7 +275,7 @@ pub const COPY_DISPATCHES: u32 = 1;
 /// rate repeats within 5-10% in a session).
 pub const AGREEMENT: f64 = 0.05;
 
-/// What a backend's rates step (`pie tune --rates`) produced.
+/// What a backend's rates step (`pie-tune --rates`) produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rated {
     pub device: String,
@@ -302,7 +335,7 @@ pub fn launch_from(chain_ns: f64, one_ns: f64, n: u32) -> f64 {
 /// at or below zero, or not finite (a timing that settled at nothing), by
 /// its key and where. A launch of 0 ns is a measurement (a launch the work
 /// hides); nothing divides by it. Such a rate is refused by name wherever
-/// rates are read ([`rates_at_load`], `crate::roofline::Constants::of`):
+/// rates are read ([`resolve_at_load`], `crate::roofline::Constants::of`):
 /// nothing divides by it.
 #[must_use]
 pub fn unmeasured(rates: &profile::rates::Rates) -> Option<(&'static str, String)> {
@@ -671,7 +704,9 @@ pub const MAX_FIRES: u32 = 1 << 12;
 /// every engine's, and `max_submit` (the device's bound on one submission,
 /// where it states one): no frame past either is laid, and `estimate_ns`
 /// (one fire's, where the caller can say) past `max_submit` is refused by
-/// name without running.
+/// name without running. A frame past a tenth of [`POINT`] is laid neither
+/// (a point times ten such frames or so after it): long enough for any
+/// clock, it ends the doubling as settled.
 pub fn timed_frames<E>(
     max_submit: Option<std::time::Duration>,
     estimate_ns: Option<f64>,
@@ -689,6 +724,8 @@ pub fn timed_frames<E>(
             cap / 1e6
         )));
     }
+    let longest = POINT.as_nanos() as f64 / (2 * ROUNDS) as f64;
+    let mut long = false;
     let mut fires = 1u32;
     let mut per = f64::NAN;
     let settled = settle(|i| {
@@ -702,6 +739,10 @@ pub fn timed_frames<E>(
         {
             return Ok(None);
         }
+        if i > 0 && per * f64::from(count) > longest {
+            long = true;
+            return Ok(None);
+        }
         per = frame(count)? / f64::from(count);
         fires = count;
         Ok(Some(per))
@@ -709,7 +750,7 @@ pub fn timed_frames<E>(
     Ok(Frames {
         fires,
         per_fire_ns: settled.last,
-        capped: settled.capped,
+        capped: settled.capped && !long,
     })
 }
 
@@ -780,9 +821,11 @@ pub fn touch_sets<E>(
 /// times: their length settled by [`timed_frames`], then frames of that
 /// length run until their rate stops moving ([`warm_up`]'s rule), so the
 /// point is timed at the clock it holds under its own load, never in a
-/// state an earlier point or an idle gap left behind. Before this every
+/// state an earlier point or an idle gap left behind. Both stop at
+/// [`POINT`], settled or not: no frame that would pass it is laid. Before this every
 /// point but the memory-bound ones went untimed by it, and on an M5 Pro a
 /// few-microsecond matmul read about 5 or about 34 TFLOP/s run to run.
+/// Past [`POINT`] its frames are taken as they last ran, settled or not.
 /// (Its sets touched first, once: [`touch_once`].)
 pub fn warmed_frames<E>(
     max_submit: Option<std::time::Duration>,
@@ -792,7 +835,15 @@ pub fn warmed_frames<E>(
 ) -> Result<Frames, E> {
     let frames = timed_frames(max_submit, estimate_ns, &mut frame, refuse)?;
     let k = frames.fires;
-    warm_up(|| frame(k).map(|ns| f64::from(k) / ns.max(f64::MIN_POSITIVE)))?;
+    let mut spent = 0.0;
+    settle(|_| {
+        if spent > POINT.as_nanos() as f64 {
+            return Ok(None);
+        }
+        let ns = frame(k)?;
+        spent += ns;
+        Ok(Some(f64::from(k) / ns.max(f64::MIN_POSITIVE)))
+    })?;
     Ok(frames)
 }
 
@@ -804,24 +855,14 @@ pub struct Measured {
     pub unsettled: bool,
     /// The device ran slower at the step's end than at its warmed start
     /// (`Some(ratio)`, its reference kernel's time over its fastest seen):
-    /// the rates are this load's alone, never stored, and said so.
+    /// the rates are stored as such ([`profile::rates::Rates::as_slowed`]),
+    /// timed once more by the next load, and said so.
     pub throttled: Option<f64>,
     /// The step ran on a contended device (`Some(why)`: past its budget, or
     /// a fire cut to fit the bound at the ratio contention left): its
-    /// rates err toward smaller fires and serve this load alone, never
-    /// stored, and said so.
+    /// rates err toward smaller fires, are stored as a busy device's
+    /// ([`profile::rates::Rates::as_slowed`]), and said so.
     pub contended: Option<String>,
-}
-
-/// The order a rates step times `len` points in: a fixed stride through
-/// them ([`attn_page_order`]'s), not ascending, so a drift left after the
-/// warm-up spreads over the grid rather than biasing its widest rows.
-#[must_use]
-pub fn spread_order(len: usize) -> Vec<usize> {
-    attn_page_order(u32::try_from(len).unwrap_or(u32::MAX))
-        .into_iter()
-        .map(|i| i as usize)
-        .collect()
 }
 
 /// The bytes of q, k and v sets an attention's timed fires rotate through
@@ -1002,14 +1043,14 @@ pub fn scan_elements(shape: ScanShape) -> f64 {
         * f64::from(shape.v_dim)
 }
 
-/// The `[rates]` block a `pie tune <backend> --rates` writes, as profile
+/// The `[rates]` block a `pie-tune <backend> --rates` writes, as profile
 /// TOML: every rate it measured.
 #[must_use]
 pub fn tuned(rates: &profile::rates::Rates) -> String {
     rates.toml()
 }
 
-/// The `[provenance]` entry beside it: `rates = "pie tune <backend> --rates
+/// The `[provenance]` entry beside it: `rates = "pie-tune <backend> --rates
 /// on <date> (<version>): <how>"`, which the load's notice reads back as how
 /// the rates were measured. `how` says what the backend's own path was (its
 /// matmul kernel, its clock).
@@ -1017,7 +1058,7 @@ pub fn tuned(rates: &profile::rates::Rates) -> String {
 pub fn provenance(backend: &str, how: &str) -> (&'static str, String) {
     let (rows, width) = ELEMENTWISE_SHAPE;
     let text = format!(
-        "pie tune {backend} --rates on {} (pie {}): {how}; at engine::rates' shapes (matmul m x \
+        "pie-tune {backend} --rates on {} (pie {}): {how}; at engine::rates' shapes (matmul m x \
          w x w, w {:?}, m {:?}; attention keys x keys, keys {:?}, {}/{} heads of \
          128; per-row ops {rows} x {width}; scan {} tokens, {}/{} heads of {}x{}, conv {})",
         today(),
@@ -1075,7 +1116,7 @@ pub fn keeping_stored(
         .into_iter()
         .find(|(key, _)| key == "rates")
         .map_or_else(
-            || "\"stored by loads, kept by pie tune\"".to_string(),
+            || "\"stored by loads, kept by pie-tune\"".to_string(),
             |(_, how)| how,
         );
     saved_text(Some(&file), &rates, &("rates", how))
@@ -1186,43 +1227,6 @@ pub fn saved_text(
     text
 }
 
-/// The roofline a load weighs its fires by, one rule for every engine: the
-/// rates `chip`'s layers state where they state every one of `keys` (those
-/// the backend's estimate weighs a fire by, of `profile::rates::KEYS`) (a checked-in
-/// profile's over a saved one, `profile::Registry::resolve`); else, before
-/// the load is ready, the device's own, measured by `measure` (the backend's
-/// `pie tune --rates` step, seconds long, its frames sized by
-/// [`timed_frames`] under the device's `max_submit` where it states one),
-/// each rate a layer states kept over the measured one, and what was
-/// measured saved to `save` (with its provenance) so later loads read it
-/// and measure nothing. The returned profile's rates are marked measured
-/// this load, where they were saved and whether a frame stopped at the
-/// bound unsettled, and the load line says so (`engine::load::line_of`).
-/// The step runs at the start of the load, its buffers of `room` (what the
-/// load's budget leaves the device, where the engine can say): where that
-/// holds less than it lays at most ([`step_bytes`]) the load is refused,
-/// as is a rate the step settled at nothing ([`unmeasured`]), before
-/// anything is saved.
-pub fn rates_at_load(
-    chip: profile::Profile,
-    keys: &[&'static str],
-    save: Option<SaveTo<'_>>,
-    room: Option<u64>,
-    max_submit: Option<std::time::Duration>,
-    measure: impl FnOnce(Option<std::time::Duration>) -> Result<Measured, String>,
-) -> Result<profile::Profile, String> {
-    resolve_at_load(
-        chip,
-        keys,
-        save,
-        room,
-        max_submit,
-        Measuring::Time,
-        StaleRates::Measured,
-        |max_submit, _| measure(max_submit),
-    )
-}
-
 /// What an engine does with a rate (or curve) a layer states of its device
 /// under a stale key (a kernel's code or the measuring method changed): a
 /// statement of the engine's, by platform.
@@ -1237,8 +1241,8 @@ pub enum StaleRates {
     Measured,
 }
 
-/// Whether a load times what no layer states (`[engine] measure`, `pie
-/// serve --no-measure`): [`Measuring::Time`] measures each rate, curve and
+/// Whether a load times what no layer states (`[engine] measure`,
+/// `pie-server --no-measure`): [`Measuring::Time`] measures each rate, curve and
 /// settle no layer states under a matching key, before the load is ready,
 /// and stores it; [`Measuring::Skip`] times nothing: each is served by the
 /// engine's estimate, named where it is, and nothing is stored for it.
@@ -1261,7 +1265,25 @@ impl Measuring {
     }
 }
 
-/// [`rates_at_load`] under `measuring`: where it skips, nothing is timed or
+/// The roofline a load weighs its fires by, one rule for every engine: the
+/// rates `chip`'s layers state where they state every one of `keys` (those
+/// the backend's estimate weighs a fire by, of `profile::rates::KEYS`) (a checked-in
+/// profile's over a saved one, `profile::Registry::resolve`); else, before
+/// the load is ready, the device's own, measured by `measure` (the backend's
+/// `pie-tune --rates` step, seconds long, its frames sized by
+/// [`timed_frames`] under the device's `max_submit` where it states one),
+/// each rate a layer states kept over the measured one, and what was
+/// measured saved to `save` (with its provenance) so later loads read it
+/// and measure nothing. The returned profile's rates are marked measured
+/// this load, where they were saved and whether a frame stopped at the
+/// bound unsettled, and the load line says so (`engine::load::line_of`).
+/// The step runs at the start of the load, its buffers of `room` (what the
+/// load's budget leaves the device, where the engine can say): where that
+/// holds less than it lays at most ([`step_bytes`]) the load is refused,
+/// as is a rate the step settled at nothing ([`unmeasured`]), before
+/// anything is saved.
+///
+/// Under `measuring`: where it skips, nothing is timed or
 /// saved, each key of `keys` no layer states is said, by name, to be served
 /// by the estimate, and kept as skipped in the profile
 /// (`profile::rates::Tuned::skipped`), so each choice that reads it takes
@@ -1309,10 +1331,13 @@ pub fn resolve_at_load(
         .cloned()
         .filter(|_| stale_rates != StaleRates::Measured || measuring == Measuring::Skip)
         .unwrap_or_default();
+    // One timed on a slowed device is timed again here, once.
+    let before = stated.stale.as_deref().cloned().unwrap_or_default();
+    let again = |key: &str| measuring == Measuring::Time && before.slowed_once(key);
     let estimated: Vec<&'static str> = lacked
         .iter()
         .copied()
-        .filter(|key| stale.states(key))
+        .filter(|key| stale.states(key) && !again(key))
         .collect();
     let (chip, stated, lacked) = if estimated.is_empty() {
         (chip, stated, lacked)
@@ -1376,6 +1401,11 @@ pub fn resolve_at_load(
             room >> 20
         ));
     }
+    tracing::info!(
+        "rates: measuring {}: no layer states them, or under no matching key (the stored \
+         measurements' lines say which)",
+        lacked.join(", ")
+    );
     let Measured {
         rates: measured,
         unsettled,
@@ -1395,39 +1425,44 @@ pub fn resolve_at_load(
             rates.missing(keys)
         ));
     }
-    // The user's file is this load's own output (`save_rates`): rates
-    // timed on a device whose clock sagged during them serve this load alone.
     if let Some(why) = &contended {
         tracing::warn!(
             why = %why,
-            "rates: timed on a busy device: served this load, not stored; a start on an idle \
-             device measures them faster and plans larger fires"
+            "rates: timed on a busy device: stored as that, an estimate later loads serve by; a \
+             start on an idle device measures them faster and plans larger fires"
         );
     }
-    let saved_to = match throttled {
-        None if contended.is_some() => None,
-        None => save
-            .map(|save| save_rates(&save, &rates.only(&lacked)))
-            .transpose()?,
-        Some(ratio) => {
-            tracing::warn!(
-                ratio,
-                "rates: timed with the device {ratio:.2}x slower at the step's end than at its \
-                 warmed start (its reference kernel's fastest): served this load, not stored"
-            );
-            None
-        }
+    let measured = rates.only(&lacked);
+    let measured = match (throttled, &contended) {
+        (None, None) => measured,
+        _ => measured.as_slowed(throttled, &before),
     };
+    if let Some(ratio) = throttled {
+        let next = match lacked.iter().any(|key| measured.slowed_once(key)) {
+            true => "the next start times them once more",
+            false => "no start times them again",
+        };
+        tracing::warn!(
+            ratio,
+            "rates: timed with the device {ratio:.2}x slower at the step's end than at its \
+             warmed start (its reference kernel's fastest): stored as that; {next}"
+        );
+    }
+    let saved_to = save.map(|save| save_rates(&save, &measured)).transpose()?;
+    let rates = measured.over(rates);
     let mut tuned = chip.tuned().clone();
     tuned.rates = rates;
     tuned.measured_this_load = true;
     tuned.timed.push(match throttled {
         None if contended.is_some() => {
-            format!("rates ({}; device busy: not stored)", lacked.join(", "))
+            format!(
+                "rates ({}; device busy: stored as estimates)",
+                lacked.join(", ")
+            )
         }
         None => format!("rates ({})", lacked.join(", ")),
         Some(ratio) => format!(
-            "rates ({}; device {ratio:.2}x slower at the end than the start: not stored)",
+            "rates ({}; device {ratio:.2}x slower at the end than the start)",
             lacked.join(", ")
         ),
     });
@@ -1466,7 +1501,7 @@ fn lost(
 /// a key of `measured` that would come back short (`lost`), is refused
 /// by name and nothing is written. Its path, said.
 pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result<String, String> {
-    let existing = std::fs::read_to_string(&save.path).ok().map(|text| {
+    let existing = profile::files::read(&save.path).map(|text| {
         let (kept, dropped) = save.registry.prune(&text);
         for key in dropped {
             tracing::warn!(
@@ -1499,10 +1534,8 @@ pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result
             read.skipped_rates.join(", ")
         ));
     }
-    if let Some(dir) = save.path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(&save.path, text).map_err(|e| format!("{}: {e}", save.path.display()))?;
+    let _writing = crate::writes::writing("a profile");
+    profile::files::write(&save.path, &text)?;
     Ok(save.path.display().to_string())
 }
 
@@ -1641,6 +1674,34 @@ mod tests {
         }
     }
 
+    /// A long fire's point is the median of a few of it alone, a short one is
+    /// left to frames, and frames that never settle end by [`POINT`].
+    #[test]
+    fn a_point_s_time_is_bounded() {
+        for (ms, fires) in [(340.0, 6), (50.0, 41)] {
+            let mut ran = 0;
+            let point = long_fires(|| {
+                ran += 1;
+                Ok::<_, String>(ms * 1e6)
+            });
+            assert_eq!((point.unwrap(), ran), (Some(ms * 1e6), fires), "{ms} ms");
+        }
+        assert_eq!(long_fires(|| Ok::<_, String>(1e6)).unwrap(), None);
+        let (mut spent, mut slower) = (0.0, 1e6);
+        let frames = warmed_frames(
+            None,
+            None,
+            |k| {
+                slower *= 1.05;
+                spent += slower * f64::from(k);
+                Ok::<_, String>(slower * f64::from(k))
+            },
+            |why| why,
+        );
+        assert!(!frames.unwrap().capped, "the device's bound capped nothing");
+        assert!(spent < 2.0 * POINT.as_nanos() as f64, "{spent} ns");
+    }
+
     /// A checked-in file stating a rate this pie does not read is refused
     /// whole, and the load is refused by its name and the key.
     #[test]
@@ -1656,17 +1717,71 @@ mod tests {
         let registry = profile::Registry::new("toy", &[], &[]);
         let facts = profile::Facts::of(&registry);
         let (chip, _) = SHELF.resolve(&registry, "Card X", &facts, None);
-        let err = rates_at_load(chip, &profile::rates::KEYS, None, None, None, |_| {
-            Ok(Measured {
-                rates: all(),
-                unsettled: false,
-                throttled: None,
-                contended: None,
-            })
-        })
+        let err = resolve_at_load(
+            chip,
+            &profile::rates::KEYS,
+            None,
+            None,
+            None,
+            Measuring::Time,
+            StaleRates::Measured,
+            |_, _| {
+                Ok(Measured {
+                    rates: all(),
+                    unsettled: false,
+                    throttled: None,
+                    contended: None,
+                })
+            },
+        )
         .unwrap_err();
         assert!(err.contains("derived/card-x.toml"), "{err}");
         assert!(err.contains("`[rates] bytes_per_ns`"), "{err}");
+    }
+
+    /// A rate timed on a slowed device is timed again by the next load and by
+    /// none after it, which serves it as it stands.
+    #[test]
+    fn a_rate_timed_on_a_slowed_device_is_timed_once_more() {
+        let keyed = |rates: profile::rates::Rates| profile::rates::Rates {
+            measured_by: Some(
+                (profile::rates::KEYS.iter())
+                    .map(|key| ((*key).to_string(), Default::default()))
+                    .collect(),
+            ),
+            ..rates
+        };
+        let none = profile::rates::Rates::default();
+        let mut before = keyed(all()).as_slowed(Some(1.4), &none);
+        for (start, times) in [("the next", true), ("the one after", false)] {
+            let stale = profile::rates::Rates {
+                stale: Some(Box::new(before.clone())),
+                ..none.clone()
+            };
+            let timed = std::cell::Cell::new(false);
+            let served = resolve_at_load(
+                chip(stale),
+                &profile::rates::KEYS,
+                None,
+                None,
+                None,
+                Measuring::Time,
+                StaleRates::Served,
+                |_, _| {
+                    timed.set(true);
+                    Ok(Measured {
+                        rates: keyed(all()),
+                        unsettled: false,
+                        throttled: Some(1.5),
+                        contended: None,
+                    })
+                },
+            )
+            .expect("the load serves");
+            assert_eq!(timed.get(), times, "{start} load");
+            before = served.rates().only(&profile::rates::KEYS);
+            assert!(before.complete(&profile::rates::KEYS));
+        }
     }
 
     /// A queue the host held back teaches the admission nothing of the
@@ -1729,13 +1844,15 @@ mod tests {
                 provenance: ("rates", "\"measured at load\"".to_string()),
                 registry: &registry,
             };
-            let err = rates_at_load(
+            let err = resolve_at_load(
                 chip(profile::rates::Rates::default()),
                 &profile::rates::KEYS,
                 Some(save),
                 None,
                 None,
-                |_| {
+                Measuring::Time,
+                StaleRates::Measured,
+                |_, _| {
                     Ok(Measured {
                         rates: zero,
                         unsettled: false,

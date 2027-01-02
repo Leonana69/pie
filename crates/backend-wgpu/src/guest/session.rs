@@ -7,12 +7,13 @@ use super::outbox::{Outbox, Pool};
 use crate::device::Context;
 use crate::device::alloc::Buffer;
 use crate::device::ctx::{Core, Frame};
+use crate::device::making::{Ask, Making};
 use backend_gpu::backend::Buffer as _;
 use backend_gpu::error::{Fault, Result};
 use backend_gpu::store::Pools;
 use backend_gpu::store::layout::INSTANCE;
 
-use backend_gpu::guest::held::{self, consecutive};
+use backend_gpu::guest::held;
 use backend_gpu::guest::session::{
     HEAP_BINDING, STATUS_BINDING, STATUS_SPAN, STEP_BINDING, StageTables, TABLES_BINDING, bases,
     stage_tables, step_groups, step_records, step_stride,
@@ -346,13 +347,62 @@ pub struct Library {
     /// Where every live instance's slots and heap lie ([`Claims`]).
     claims: Claims,
     layout: wgpu::PipelineLayout,
-    /// By call; why one is missing where it did not build.
-    pipelines: std::sync::Mutex<Vec<std::result::Result<wgpu::ComputePipeline, String>>>,
+    /// By call.
+    pipelines: std::sync::Mutex<Vec<Making>>,
     /// Pipelines built after the load, at a bind.
     serving: std::sync::atomic::AtomicU64,
     /// The readback buffers made at load: a frame's passes copy their
     /// status and puts into the one it takes ([`super::outbox`]).
     outboxes: Arc<Pool>,
+}
+
+/// The guest steps' pipelines, started, and what they are laid out by.
+pub(crate) struct Steps {
+    binds: wgpu::BindGroupLayout,
+    seat: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    pipelines: Vec<Making>,
+}
+
+impl Steps {
+    /// Every step's pipeline, in the one-segment form ([`Mirrors`]) where
+    /// `one`.
+    pub(crate) fn start(core: &Arc<Core>, one: bool) -> Result<Steps> {
+        let binds = bind_layout(core, one);
+        let seat = seat_layout(core);
+        let layout = core
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pie guest"),
+                bind_group_layouts: &[Some(&binds), Some(&seat)],
+                immediate_size: 0,
+            });
+        core.take_error("create_pipeline_layout")?;
+        let started = crate::device::host::Instant::now();
+        let calls = backend_gpu::guest::step_calls();
+        let pipelines =
+            backend_gpu::guest::pipelines(calls, |call| build_call(core, &layout, call, one));
+        tracing::info!(
+            calls,
+            built = built(&pipelines),
+            ms = started.elapsed().as_millis() as u64,
+            "every guest step's pipeline is started"
+        );
+        Ok(Steps {
+            binds,
+            seat,
+            layout,
+            pipelines,
+        })
+    }
+}
+
+/// Those of `pipelines` made by now.
+fn built(pipelines: &[Making]) -> usize {
+    pipelines
+        .iter()
+        .filter(|making| matches!(making.landed(), Some(Ok(_))))
+        .count()
 }
 
 impl std::fmt::Debug for Library {
@@ -386,33 +436,16 @@ impl Library {
                 ),
             });
         }
-        let binds = bind_layout(&core, one);
-        let seat_layout = seat_layout(&core);
-        let layout = core
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pie guest"),
-                bind_group_layouts: &[Some(&binds), Some(&seat_layout)],
-                immediate_size: 0,
-            });
-        core.take_error("create_pipeline_layout")?;
-        let started = crate::device::host::Instant::now();
-        let calls = backend_gpu::guest::step_calls();
-        tracing::info!(calls, "building every guest step's pipeline");
-        let pipelines: Vec<_> = (0..calls)
-            .map(|call| {
-                let at = crate::device::host::Instant::now();
-                let built = build_call(&core, &layout, call, one);
-                tracing::info!(
-                    call,
-                    of = calls,
-                    built = built.is_ok(),
-                    ms = at.elapsed().as_millis() as u64,
-                    "a guest step's pipeline"
-                );
-                built
-            })
-            .collect();
+        #[cfg(target_arch = "wasm32")]
+        let started = core.steps.lock().expect("steps lock poisoned").take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = None;
+        let Steps {
+            binds,
+            seat: seat_layout,
+            layout,
+            pipelines,
+        } = started.map_or_else(|| Steps::start(&core, one), Ok)?;
         tracing::info!("binding the guest steps' segment groups");
         let mut groups = std::collections::HashMap::with_capacity(segments.len().pow(2));
         let mut mirrors = mirrors;
@@ -452,16 +485,15 @@ impl Library {
             .expect("library lock poisoned")
             .iter()
             .enumerate()
-            .filter_map(|(at, built)| built.as_ref().err().map(|why| (at, why)))
+            .filter_map(|(at, built)| Some((at, built.landed()?.as_ref().err()?)))
         {
             tracing::warn!(call, %why, "a guest step's pipeline did not build");
         }
         tracing::info!(
             calls = backend_gpu::guest::step_calls(),
             built = library.built(),
-            ms = started.elapsed().as_millis() as u64,
-            total_ms = began.elapsed().as_millis() as u64,
-            "every guest step's pipeline is built"
+            ms = began.elapsed().as_millis() as u64,
+            "the guest library is built"
         );
         Ok(library)
     }
@@ -483,7 +515,7 @@ impl Library {
     #[must_use]
     pub fn built(&self) -> usize {
         let pipelines = self.pipelines.lock().expect("library lock poisoned");
-        pipelines.iter().filter(|built| built.is_ok()).count()
+        built(&pipelines)
     }
 
     /// The readback buffers a frame's passes read back through.
@@ -492,13 +524,20 @@ impl Library {
         &self.outboxes
     }
 
-    /// Why call `call` has no pipeline built, or `None` where it has one.
+    /// Why call `call` has no pipeline, or `None` where it has one or the
+    /// tab still makes it: then it is made ahead of the rest, as a program
+    /// asks for it.
     #[must_use]
     pub fn unbuilt(&self, call: u32) -> Option<String> {
         let pipelines = self.pipelines.lock().expect("library lock poisoned");
         match pipelines.get(call as usize) {
-            Some(Ok(_)) => None,
-            Some(Err(why)) => Some(why.clone()),
+            Some(making) => {
+                making.ahead();
+                making
+                    .landed()
+                    .and_then(|made| made.as_ref().err())
+                    .cloned()
+            }
             None => Some(format!(
                 "call {call} is past the {} the library holds",
                 pipelines.len()
@@ -521,28 +560,17 @@ impl Library {
         self.serving.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Takes call `call`'s pipeline out, so the next bind that dispatches
-    /// it builds it: the counter's control. A session that holds it keeps
-    /// its own handle.
-    pub fn forget(&self, call: u32) {
-        let mut pipelines = self.pipelines.lock().expect("library lock poisoned");
-        if let Some(slot) = pipelines.get_mut(call as usize) {
-            *slot = Err("forgotten".to_owned());
-        }
-    }
-
     /// Call `call`'s pipeline; one the load did not build is built now,
     /// counted, and named.
     fn pipeline(&self, call: u32) -> Result<wgpu::ComputePipeline> {
-        let mut pipelines = self.pipelines.lock().expect("library lock poisoned");
-        let count = pipelines.len();
-        let slot = pipelines
-            .get_mut(call as usize)
-            .ok_or_else(|| Fault::Program {
-                at: "guest::session",
-                why: format!("guest step call {call} is past the {count} the library holds"),
-            })?;
-        if let Ok(pipeline) = slot {
+        let pipelines = || self.pipelines.lock().expect("library lock poisoned");
+        let count = pipelines().len();
+        let making = pipelines().get(call as usize).cloned();
+        let making = making.ok_or_else(|| Fault::Program {
+            at: "guest::session",
+            why: format!("guest step call {call} is past the {count} the library holds"),
+        })?;
+        if let Ok(pipeline) = making.made() {
             return Ok(pipeline.clone());
         }
         let built = build_call(
@@ -557,8 +585,8 @@ impl Library {
             call,
             "a bind built a guest step's pipeline the load did not"
         );
-        *slot = built.clone();
-        built.map_err(|why| Fault::Program {
+        pipelines()[call as usize] = built.clone();
+        built.made().cloned().map_err(|why| Fault::Program {
             at: "guest::session",
             why: format!("guest step call {call} has no pipeline: {why}"),
         })
@@ -668,9 +696,8 @@ pub struct Rebound {
     stages: Vec<([Held; 4], Held)>,
     instance: Pair,
     pair: Pair,
-    /// Each stage's step records as they name the session there; none for
-    /// a parked session, whose unpark writes them.
-    records: Option<Vec<Vec<u8>>>,
+    /// Each stage's step records as they name the session there.
+    records: Vec<Vec<u8>>,
     /// The runs its own state takes there, by its claims' name.
     pub own: (Holder, Vec<Run>),
     /// Its pair group's there, where it is bound on one.
@@ -684,8 +711,6 @@ pub struct Session {
     /// status and records are read and written there.
     mirror: Option<Mirror>,
     stages: Vec<Stage>,
-    /// The `Instance` slots the stages' tables lie in: one run.
-    slots: Vec<u32>,
     /// An `Instance` slot's bytes.
     slot_bytes: u64,
     /// The name its slots and heap are claimed by ([`Claims`]).
@@ -730,21 +755,6 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// Its process parked (`engine::Rebind::Parked`), its passes landed:
-    /// it claims only the run of slots its status and tables lie in, where
-    /// they stayed in place (`kept`); its state and its share of its pair
-    /// are another owner's to take until [`Self::retarget`] claims where it
-    /// lies again.
-    pub fn park(&mut self, kept: bool) {
-        let runs = if kept {
-            self.own_runs().into_iter().take(1).collect()
-        } else {
-            Vec::new()
-        };
-        self.library.claims.park(self.claim, &runs);
-        self.pair_group = None;
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &Context,
@@ -774,7 +784,7 @@ impl Session {
             .map(|plan| {
                 stage_tables(plan, extents).map_err(|why| Fault::Program {
                     at: "guest::session",
-                    why,
+                    why: why.to_string(),
                 })
             })
             .collect::<Result<Vec<StageTables>>>()?;
@@ -864,7 +874,6 @@ impl Session {
             status,
             mirror,
             stages,
-            slots: tables.slots.to_vec(),
             slot_bytes: tables.pools.slot_bytes(INSTANCE)?,
             claim,
             pair_group: None,
@@ -1033,13 +1042,10 @@ impl Session {
     /// Where the stages' tables and records, the status and, bound, the
     /// guest's state lie under `pools`' chunk table, an evacuation's not yet
     /// committed, each checked as [`Self::locate`] checks it, with the runs
-    /// the session and its pair would hold there; nothing changed. A park
-    /// that kept its tables in place (`parked`) holds their run alone, as
-    /// its park claimed: its state and its share of its pair went back at
-    /// its park, and its unpark writes its records. The caller claims every
+    /// the session and its pair would hold there; nothing changed. The caller claims every
     /// holder's runs in one step ([`Library::claim_moved`]), then installs
     /// each ([`Self::install`]).
-    pub fn resolve(&mut self, pools: &Pools<crate::device::Api>, parked: bool) -> Result<Rebound> {
+    pub fn resolve(&mut self, pools: &Pools<crate::device::Api>) -> Result<Rebound> {
         let mut rebound = Rebound {
             status: self.status.clone(),
             stages: self
@@ -1049,7 +1055,7 @@ impl Session {
                 .collect(),
             instance: self.instance.clone(),
             pair: self.pair.clone(),
-            records: None,
+            records: Vec::new(),
             own: (Holder::Instance(self.claim), Vec::new()),
             pair_runs: None,
         };
@@ -1060,26 +1066,20 @@ impl Session {
             args.rebind(pools)?;
         }
         rebound.status.rebind(pools)?;
-        if !parked {
-            rebound.instance.rebind(pools)?;
-            rebound.pair.rebind(pools)?;
-        }
+        rebound.instance.rebind(pools)?;
+        rebound.pair.rebind(pools)?;
         // Checked as the session would lie there, then put back.
         self.swap(&mut rebound);
-        let records = (!parked).then(|| self.records()).transpose();
+        let records = self.records();
         let own = self.own_runs();
         let pair = self.pair_runs();
         self.swap(&mut rebound);
         rebound.records = records?;
-        if parked {
-            rebound.own.1 = own.into_iter().take(1).collect();
-        } else {
-            rebound.own.1 = own;
-            // The pair's state moved for every instance on it: the group's.
-            rebound.pair_runs = self
-                .pair_group
-                .map(|(group, _)| (Holder::Pair(group), pair));
-        }
+        rebound.own.1 = own;
+        // The pair's state moved for every instance on it: the group's.
+        rebound.pair_runs = self
+            .pair_group
+            .map(|(group, _)| (Holder::Pair(group), pair));
         Ok(rebound)
     }
 
@@ -1088,10 +1088,7 @@ impl Session {
     /// name it there, where it is bound.
     pub fn install(&mut self, mut rebound: Rebound) -> Result<()> {
         self.swap(&mut rebound);
-        match &rebound.records {
-            Some(records) => self.write_records(records),
-            None => Ok(()),
-        }
+        self.write_records(&rebound.records)
     }
 
     /// The session's places and `rebound`'s, each the other's.
@@ -1105,10 +1102,6 @@ impl Session {
         std::mem::swap(&mut self.pair, &mut rebound.pair);
     }
 
-    /// Moves the tables to `slots` (`Instance` slot refs, as many as they
-    /// lie in, in order), whose bytes the runtime copied there, and the
-    /// instance's state and its pair's to `scratch` and `pair`, fresh room
-    /// whose contents are dead.
     /// Zeroes the instance's state and, where `pair` (a new taking of the
     /// pair's slots), the pair's: room another owner left as it stood.
     pub fn clear(&self, pair: bool) -> Result<()> {
@@ -1119,61 +1112,10 @@ impl Session {
         Ok(())
     }
 
-    /// [`Self::clear`] at an unpark: the instance's place past its resident
-    /// state, which the runtime copied in with it, and the pair's where
-    /// `pair`.
-    pub fn clear_moved(&self, pair: bool) -> Result<()> {
-        self.instance.clear_dead()?;
-        if pair {
-            self.pair.clear()?;
-        }
-        Ok(())
-    }
-
     /// Where its pair's state lies.
     #[must_use]
     pub fn pair_place(&self) -> &engine::program::ScratchPlace {
         self.pair.place()
-    }
-
-    pub fn retarget(
-        &mut self,
-        pools: &Pools<crate::device::Api>,
-        slots: &[u32],
-        scratch: &engine::program::ScratchPlace,
-        pair: &engine::program::ScratchPlace,
-        pair_group: Option<(u64, u64)>,
-    ) -> Result<()> {
-        if slots.len() != self.slots.len() || !consecutive(slots) {
-            return Err(Fault::Program {
-                at: "guest::session",
-                why: format!(
-                    "tables in a run of {} instance slot(s) rebound to {slots:?}",
-                    self.slots.len(),
-                ),
-            });
-        }
-        let to = |table: &Held| {
-            let at = self
-                .slots
-                .iter()
-                .position(|&slot| slot == table.slot())
-                .expect("a table lies in one of the session's slots");
-            slots[at]
-        };
-        for stage in &mut self.stages {
-            for table in &mut stage.tables {
-                table.retarget(pools, to(table))?;
-            }
-            stage.args.retarget(pools, to(&stage.args))?;
-        }
-        let status = to(&self.status);
-        self.status.retarget(pools, status)?;
-        self.slots = slots.to_vec();
-        self.instance.retarget(pools, scratch)?;
-        self.pair.retarget(pools, pair)?;
-        self.pair_group = pair_group;
-        self.locate()
     }
 
     #[must_use]
@@ -1562,46 +1504,17 @@ fn bind_layout(core: &Core, one: bool) -> wgpu::BindGroupLayout {
         })
 }
 
-/// Call `call`'s module with only what its entry reaches, in the tab: every
-/// step's module carries the whole guest runtime (154 functions, the
-/// select's workgroup tables), which SwiftShader in Chrome takes minutes on;
-/// naga drops what the entry never reaches and writes the rest back. Native
-/// drivers strip it themselves, and serve the module as emitted faster.
-fn compacted(call: usize, source: &str) -> std::result::Result<String, String> {
-    if !cfg!(target_arch = "wasm32") {
-        return Ok(source.to_string());
-    }
-    let mut module = naga::front::wgsl::parse_str(source).map_err(|e| {
-        format!(
-            "guest step call {call} does not parse: {}",
-            e.emit_to_string(source)
-        )
-    })?;
-    naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .map_err(|e| format!("guest step call {call} compacted does not validate: {e}"))?;
-    naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-        .map_err(|e| format!("guest step call {call} compacted does not write: {e}"))
-}
-
-/// Builds call `call`'s pipeline from its own module.
+/// Starts call `call`'s pipeline from its own module.
 fn build_call(
     core: &Arc<Core>,
     pipeline_layout: &wgpu::PipelineLayout,
     call: usize,
     one: bool,
-) -> std::result::Result<wgpu::ComputePipeline, String> {
-    let source =
-        backend_gpu::guest::step_module(call).ok_or_else(|| format!("no step call {call}"))?;
-    let source = widened(call, source)?;
-    let source = <crate::device::Api as backend_gpu::guest::Lower>::lower(call, source)
-        .map_err(|why| why.to_string())?;
-    let source = if one { merged(call, source)? } else { source };
-    let source = compacted(call, &source)?;
+) -> Making {
+    let source = match call_source(call, one) {
+        Ok(source) => source,
+        Err(why) => return Making::refused(why),
+    };
     // Said before the module is made, so the last line before a device's
     // loss names what it was making.
     tracing::info!(
@@ -1609,24 +1522,34 @@ fn build_call(
         wgsl_bytes = source.len(),
         "a guest step's pipeline: creating"
     );
-    crate::guest::validated(core, "create_compute_pipeline", || {
-        let module = core
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pie guest"),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(&source)),
-            });
-        core.device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("pie guest"),
-                layout: Some(pipeline_layout),
-                module: &module,
-                entry_point: Some(backend_gpu::guest::ENTRY),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
+    Making::start(
+        core,
+        Ask {
+            label: "pie guest",
+            wgsl: source.into(),
+            layout: pipeline_layout,
+            entry: backend_gpu::guest::ENTRY,
+            urgent: false,
+        },
+    )
+}
+
+/// Call `call`'s module as this backend binds it. In the tab it keeps only
+/// what its entry reaches: every step's module carries the whole guest
+/// runtime, which SwiftShader in Chrome takes minutes on. Native drivers
+/// strip it themselves, and serve the module as emitted faster.
+fn call_source(call: usize, one: bool) -> std::result::Result<String, String> {
+    let source =
+        backend_gpu::guest::step_module(call).ok_or_else(|| format!("no step call {call}"))?;
+    let source = widened(call, source)?;
+    let source = <crate::device::Api as backend_gpu::guest::Lower>::lower(call, source)
+        .map_err(|why| why.to_string())?;
+    let source = if one { merged(call, source)? } else { source };
+    Ok(if cfg!(target_arch = "wasm32") {
+        eta_compiler::codegen::wgsl::reached(&source, backend_gpu::guest::ENTRY)
+    } else {
+        source
     })
-    .map_err(|error| format!("guest step call {call} was refused: {error}"))
 }
 
 /// The group of every instance whose slots lie in segment `slots` and heap

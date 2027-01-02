@@ -6,6 +6,10 @@ Runs Pie inside a Python process.
 pip install pie-server
 ```
 
+On Linux and Windows, `cuda` needs NVIDIA driver 580 or newer and the CUDA 13
+toolkit's libraries (`libcudart`, `libnvrtc`, `libcublas`, `libcublasLt`);
+`vulkan` needs the driver only.
+
 ```python
 import asyncio
 from pie.config import Config, EngineConfig, ModelConfig, Route
@@ -19,13 +23,20 @@ async def main():
     )
     async with Server(cfg) as server:
         client = await server.connect()
-        proc = await client.launch_process("text-completion", input={"prompt": "Hello"})
-        print(await proc.result())
+        answer = await client.serve(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "Hello"}]},
+        )
+        print(answer.body.decode())
 
 asyncio.run(main())
 ```
 
-`routes` mounts the HTTP APIs; see [drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md).
+`routes` mounts the HTTP APIs, which `client.serve` asks in-process, with no
+listener; see [drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md).
+
+Every HTTP client takes an open file, and the process keeps its own limit of them.
+macOS starts it with 256: run `ulimit -n 4096` first to serve a crowd.
 
 ## Build from source
 

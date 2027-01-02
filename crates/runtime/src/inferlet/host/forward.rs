@@ -107,7 +107,7 @@ pub(crate) fn validate_input_channel(
 /// its pictures are not the `[h, w]` the input states every one is (`grid`),
 /// or it holds more voxels than the input states it serves (`most(n)`: not
 /// its makers' largest, `made_for(n)`, which refuses nothing), or than one
-/// run of a clip its release reads in runs (`made_for(n, of = whole)`):
+/// run of a clip its release reads in runs:
 /// that refusal names the run, so a guest decodes it in runs.
 fn within_most(
     input: &poem_ir::InputDecl,
@@ -164,27 +164,27 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
     Ok(rows.map(|(rows, _)| rows))
 }
 
-/// The clips a lane's voxel inputs carry, one an input at most: a lane's
-/// voxels lie in one grid, so two inputs of it (a picture's latent and what it
-/// is told to draw by) are two readings of the same voxels, and one of
-/// another size is refused by name.
-pub(crate) fn input_clips(inputs: &[InputBinding]) -> Result<Vec<[u32; 3]>, String> {
-    let mut held: Option<([u32; 3], &str)> = None;
-    for input in inputs {
-        let Some(clip) = input.clip else { continue };
-        match held {
-            None => held = Some((clip, &input.name)),
-            Some((agreed, name)) if agreed != clip => {
-                return Err(format!(
-                    "input `{}` binds a clip of {clip:?} but input `{name}` binds one of \
-                     {agreed:?}; a lane's voxel inputs carry the same voxels",
-                    input.name
-                ));
-            }
-            Some(_) => {}
-        }
+/// Refuses a clip of another shape than one its lane binds already: a lane's
+/// voxel inputs lie over one clip, each a row a voxel of it.
+fn same_clip(inputs: &[InputBinding]) -> Result<(), String> {
+    let mut clips = (inputs.iter()).filter_map(|input| Some((&input.name, input.clip?)));
+    let Some((first, clip)) = clips.next() else {
+        return Ok(());
+    };
+    match clips.find(|&(_, these)| these != clip) {
+        None => Ok(()),
+        Some((name, these)) => Err(format!(
+            "input `{name}` binds a clip of {these:?} but input `{first}` binds {clip:?}; a \
+             lane's voxel inputs lie over the same clip"
+        )),
     }
-    Ok(held.map(|(clip, _)| clip).into_iter().collect())
+}
+
+/// The clip a lane of `inputs` carries ([`same_clip`]), if any.
+fn lane_clips(inputs: &[InputBinding]) -> Vec<[u32; 3]> {
+    (inputs.iter().find_map(|input| input.clip))
+        .into_iter()
+        .collect()
 }
 
 /// How many lanes a pass fires: its working sets, where it binds a `state`
@@ -235,6 +235,22 @@ fn rows_counted(reads_kv: bool, reads_state: bool, binds_geometry: bool) -> Resu
     }
     let sequence = reads_kv || reads_state;
     Ok(!(sequence && binds_geometry))
+}
+
+/// Refuses the pictures of a pass whose rows the host counts: such a fire
+/// carries tokens, clips and rows, and a tower would read nothing.
+fn pictures_carried(
+    counted: bool,
+    mut pictures: impl Iterator<Item = usize>,
+) -> Result<(), String> {
+    let Some(at) = pictures.position(|n| n > 0).filter(|_| counted) else {
+        return Ok(());
+    };
+    Err(format!(
+        "lane {at} carries a picture, and this pass's rows are counted by the host, whose fires \
+         carry none; a picture is read by a lane that keeps a kv cache, or a recurrent state with \
+         `embed` or its positions bound"
+    ))
 }
 
 fn lane_count(
@@ -305,7 +321,7 @@ fn counted_lane_rows(
     lane: &crate::pipeline::instance::LaneBinding,
     decl: &crate::model::Lane,
 ) -> Result<(u32, Vec<[u32; 3]>), String> {
-    let clips = input_clips(&lane.inputs).map_err(|error| format!("lane {at}: {error}"))?;
+    let clips = lane_clips(&lane.inputs);
     // One row per patch of each clip.
     let tokens = |[pt, ph, pw]: [u32; 3]| {
         clips
@@ -629,7 +645,7 @@ impl ProcessCtx {
             let fwd: Resource<ForwardPass> = Resource::new_borrow(*rep);
             let _ = self.ctx().table.get(&fwd)?;
         }
-        crate::inferlet::process::ensure_execution_admitted(self).await?;
+        crate::inferlet::process::ensure_execution_admitted(self).await;
         crate::inferlet::process::gate::residency_gate(self).await?;
         let pipeline = self.ctx().table.get(&on)?;
         if !pipeline.scope.is_closed() {
@@ -1026,7 +1042,7 @@ impl ProcessCtx {
         }
         let mut next = inputs.clone();
         next.push(binding.clone());
-        if let Err(error) = input_rows(&next) {
+        if let Err(error) = input_rows(&next).and_then(|_| same_clip(&next)) {
             return Ok(Err(format!("lane {lane}: {error}")));
         }
         inputs.push(binding);
@@ -1238,6 +1254,7 @@ impl ProcessCtx {
                 }
                 None => (None, None),
             };
+            let adapter = self.adapter.clone();
             let pass = self.ctx().table.get(&this)?;
             if pass.is_bound() {
                 return Ok(Err("forward pass program is already attached".to_string()));
@@ -1339,6 +1356,9 @@ impl ProcessCtx {
                 Ok(counted) => counted,
                 Err(error) => return Ok(Err(error)),
             };
+            if let Err(error) = pictures_carried(counted, lanes.iter().map(|l| l.media.len())) {
+                return Ok(Err(error));
+            }
             let counted = if !counted {
                 None
             } else if embeds {
@@ -1358,10 +1378,10 @@ impl ProcessCtx {
                 let mut counted_lanes = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
                     if decls[at].embeds {
-                        match input_clips(&lane.inputs) {
-                            Ok(clips) => counted_lanes.push(CountedLane { rows: 0, clips }),
-                            Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
-                        }
+                        counted_lanes.push(CountedLane {
+                            rows: 0,
+                            clips: lane_clips(&lane.inputs),
+                        });
                         continue;
                     }
                     match counted_lane_rows(&model, at, lane, &decls[at]) {
@@ -1393,20 +1413,21 @@ impl ProcessCtx {
                     embed: false,
                 })
             };
-            let mut facts: Vec<LaneFacts> = Vec::with_capacity(count);
-            for (at, (lane, decl)) in lanes.iter().zip(&decls).enumerate() {
-                let clips = match input_clips(&lane.inputs) {
-                    Ok(clips) => clips,
-                    Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
-                };
-                facts.push(LaneFacts {
+            let facts: Vec<LaneFacts> = lanes
+                .iter()
+                .zip(&decls)
+                .map(|(lane, decl)| LaneFacts {
                     switches: decl.switches.clone(),
+                    recordless: decl.recordless,
+                    pageless: decl.pageless,
                     group: lane.group,
                     inputs: lane.inputs.iter().map(InputBinding::feed).collect(),
-                    clips,
+                    clips: lane_clips(&lane.inputs),
                     patch: decl.patch,
-                });
-            }
+                    // (a working set's own, where the pass binds sets)
+                    adapter: (adapter.clone()).filter(|_| pass.bindings.state.is_none()),
+                })
+                .collect();
             let readouts: Vec<Vec<eta_ir::registry::OutputDecl>> = decls
                 .iter()
                 .map(|decl| decl.outputs.iter().map(eta_output).collect())
@@ -1447,7 +1468,7 @@ impl ProcessCtx {
                 Err(e) => return Ok(Err(e.coded())),
             };
             let t_register = t0.elapsed();
-            crate::inferlet::process::ensure_bind_admitted(self).await?;
+            crate::inferlet::process::ensure_bind_admitted(self).await;
 
             let decls = prog.bound.container.channels.clone();
             // Each channel as this instance carries it: a row-extent channel
@@ -1814,7 +1835,12 @@ impl ProcessCtx {
                     for attached in &cells {
                         attached.lock().unwrap().detach(instance_id);
                     }
-                    return Ok(Err(format!("pipeline: register+bind: {error:#}")));
+                    let mut why = format!("pipeline: register+bind: {error:#}");
+                    // Refused by a device that ended: no fault of the program.
+                    if ::engine::device_ended() {
+                        why = ::engine::device_lost(&why);
+                    }
+                    return Ok(Err(crate::planner::told(why)));
                 }
             };
             let t_bind = t0.elapsed();
@@ -1920,6 +1946,67 @@ impl pie::inferlet::forward::Host for ProcessCtx {
 
     async fn park(&mut self, on: Resource<crate::pipeline::Pipeline>) -> Anyhow<()> {
         crate::pipeline::fire::park_frame(self, on)
+    }
+
+    async fn adapter(&mut self, name: Option<String>) -> Anyhow<Result<(), String>> {
+        self.adapter = match name {
+            Some(name) => {
+                let Some(adapter) = crate::model::adapters::Adapter::named(&name) else {
+                    return Ok(Err(format!("no adapter `{name}` is served")));
+                };
+                Some(adapter)
+            }
+            None => None,
+        };
+        Ok(Ok(()))
+    }
+
+    async fn adapters(
+        &mut self,
+        picks: Vec<pie::inferlet::forward::AdapterPick>,
+    ) -> Anyhow<Result<(), String>> {
+        let asked: Vec<(String, f32)> = (picks.into_iter())
+            .map(|pick| (pick.name, pick.strength))
+            .collect();
+        Ok(
+            match crate::model::adapters::Adapter::picked(&asked).await {
+                Ok(adapter) => {
+                    self.adapter = adapter;
+                    Ok(())
+                }
+                Err(why) => Err(why),
+            },
+        )
+    }
+
+    async fn lay(
+        &mut self,
+        fills: Vec<pie::inferlet::forward::SlotFill>,
+    ) -> Anyhow<Result<(), String>> {
+        // State handed on is read by a process of its own, which would go on
+        // from what these computed beside other weights.
+        if !fills.is_empty() && self.handles().is_some() {
+            return Ok(Err(
+                "a launch lent handles, or that gives any, lays nothing in the model's slots"
+                    .to_string(),
+            ));
+        }
+        let asked = (fills.into_iter())
+            .map(|fill| crate::model::slots::Asked {
+                slot: fill.slot,
+                name: fill.name,
+                reads: fill.reads,
+            })
+            .collect();
+        // (its own, first: it would wait for itself)
+        self.laid = None;
+        Ok(match crate::model::slots::laid(asked).await {
+            Ok(laid) => {
+                self.laid = laid;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        })
     }
 }
 
@@ -2225,32 +2312,6 @@ mod tests {
     use super::{clip_rows, validate_input_channel};
     use eta_ir::types::Dtype;
 
-    /// A lane's voxel inputs are read over one grid: two of a size carry its
-    /// clip once, and one of another size is refused by both names.
-    #[test]
-    fn a_lane_s_voxel_inputs_carry_one_clip() {
-        use super::{InputBinding, input_clips};
-        let bound = |name: &str, clip| InputBinding {
-            name: name.to_string(),
-            id: 0,
-            channel_rep: 0,
-            channel_id: ::engine::ChannelId(0),
-            rows: None,
-            clip,
-        };
-        let latents = bound("latents", Some([1, 96, 64]));
-        let strength = bound("strength", None);
-        assert_eq!(input_clips(std::slice::from_ref(&strength)), Ok(Vec::new()));
-        let hint = bound("hint", Some([1, 96, 64]));
-        let two = [latents.clone(), strength, hint];
-        assert_eq!(input_clips(&two), Ok(vec![[1, 96, 64]]));
-        let other = input_clips(&[latents, bound("hint", Some([1, 48, 32]))]).unwrap_err();
-        assert!(
-            other.contains("`latents`") && other.contains("`hint`"),
-            "{other}"
-        );
-    }
-
     fn input(
         name: &'static str,
         axis: poem_ir::InputAxis,
@@ -2288,6 +2349,15 @@ mod tests {
         assert_eq!(rows_counted(false, true, true), Ok(false));
         let why = rows_counted(true, false, false).unwrap_err();
         assert!(why.contains("binds no geometry"), "{why}");
+    }
+
+    #[test]
+    fn a_picture_no_fire_would_carry_is_refused_by_its_lane() {
+        use super::pictures_carried;
+        assert_eq!(pictures_carried(false, [1, 0].into_iter()), Ok(()));
+        assert_eq!(pictures_carried(true, [0, 0].into_iter()), Ok(()));
+        let why = pictures_carried(true, [0, 1].into_iter()).unwrap_err();
+        assert!(why.contains("lane 1 carries a picture"), "{why}");
     }
 
     #[test]
@@ -2372,6 +2442,33 @@ mod tests {
         }
     }
 
+    /// A lane's voxel inputs lie over one clip, which it carries once however
+    /// many it binds; one of another shape is refused by both names.
+    #[test]
+    fn a_lane_s_voxel_inputs_lie_over_one_clip() {
+        let bound = |name: &str, clip| super::InputBinding {
+            name: name.to_string(),
+            id: 0,
+            channel_rep: 0,
+            channel_id: ::engine::ChannelId(0),
+            rows: None,
+            clip: Some(clip),
+        };
+        let frames = [
+            bound("mel", [9, 1, 1]),
+            bound("mu", [9, 1, 1]),
+            bound("time", [9, 1, 1]),
+        ];
+        assert_eq!(super::same_clip(&frames), Ok(()));
+        assert_eq!(super::lane_clips(&frames), [[9, 1, 1]]);
+        let refused = super::same_clip(&[bound("mel", [9, 1, 1]), bound("mu", [8, 1, 1])]);
+        let refused = refused.expect_err("two clips on one lane");
+        assert!(
+            refused.contains("`mel`") && refused.contains("`mu`"),
+            "{refused}"
+        );
+    }
+
     /// A voxel input stating `most(n)` takes a clip of up to `n` voxels and
     /// refuses a larger one by the input's name.
     #[test]
@@ -2399,8 +2496,7 @@ mod tests {
         assert!(refused.contains("`rows`"), "{refused}");
     }
 
-    /// A voxel input stating one run of a clip read in runs, `made_for(n, of
-    /// = whole)`, binds a pass of up to one run and refuses one past it by
+    /// A voxel input stating one run of a clip read in runs binds a pass of up to one run and refuses one past it by
     /// the input's name and the run, so a guest decodes it in runs: a run of
     /// 17 latent frames of 32x32 is 17408 latents.
     #[test]
@@ -2457,7 +2553,7 @@ mod tests {
     }
 
     /// A voxel lane carries its clips' patches, padded or extended as its
-    /// input states: `patches_plus(k)` the patches and `k` rows after them,
+    /// input states: its patches and the `k` rows it lays past them,
     /// and a clip of other patches than it states exactly is refused.
     #[test]
     fn a_clip_lane_carries_its_patches_and_the_rows_its_input_states() {
@@ -2793,8 +2889,7 @@ mod tests {
             payload: vec![0u8; 4096],
             rows: 4096,
             positions: Vec::new(),
-            row_end: 0,
-            end: 0,
+            ..Default::default()
         });
         assert_eq!(
             attach_lane_media(
@@ -2872,9 +2967,11 @@ mod tests {
                         .map(|i| Laid {
                             span: Arc::clone(&huge),
                             lay: lay(i),
+                            time: 0,
                         })
                         .collect(),
                     marks: Vec::new(),
+                    text: Vec::new(),
                 }),
             }]
         };

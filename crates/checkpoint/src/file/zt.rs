@@ -13,7 +13,9 @@ fn index(path: &Path) -> Result<Source, Error> {
         return Source::open(path).map_err(Error::from);
     }
     #[cfg(feature = "import")]
-    return ztensor_compat::index(path).map_err(Error::from);
+    return ztensor_compat::index(path)
+        .map_err(Error::from)
+        .and_then(crate::file::snapshot::legs_by_name);
     #[cfg(not(feature = "import"))]
     native(path)
 }
@@ -40,7 +42,9 @@ fn index_all(paths: &[PathBuf]) -> Result<Source, Error> {
     }
     #[cfg(feature = "import")]
     if !paths.iter().any(ztensor::memfs::is_mounted) {
-        return ztensor_compat::index_all(paths).map_err(Error::from);
+        return ztensor_compat::index_all(paths)
+            .map_err(Error::from)
+            .and_then(crate::file::snapshot::legs_by_name);
     }
     let sources = paths
         .iter()
@@ -203,20 +207,6 @@ pub fn artifact_identity(path: &Path) -> Result<Option<Vec<u8>>, Error> {
         identity.extend_from_slice(&shard.size.to_le_bytes());
     }
     Ok(Some(identity))
-}
-
-pub fn read_attributes(path: &Path) -> Result<std::collections::BTreeMap<String, String>, Error> {
-    let source = Source::open(path).map_err(Error::from)?;
-    let Some(Value::Map(entries)) = source.attributes() else {
-        return Ok(std::collections::BTreeMap::new());
-    };
-    Ok(entries
-        .iter()
-        .filter_map(|(key, value)| match (key, value) {
-            (Value::Text(key), Value::Text(value)) => Some((key.clone(), value.clone())),
-            _ => None,
-        })
-        .collect())
 }
 
 pub fn describe(source: &Source) -> Result<Metadata, Error> {

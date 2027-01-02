@@ -9,8 +9,8 @@
 //! multi-plane quantized weights onto a single `ValueId`).
 
 use poem_ir::{
-    ActQuant, Attn, BoundAttr, BoundCall, Elemwise, Gather, GluAct, IndexScore, Linear, Node,
-    NormAxis, NormWeight, Operation, ReduceAxis, RouteScore, Ssm, Turn, ValueId, Yarn,
+    ActQuant, Attn, BoundAttr, BoundCall, Elemwise, Gather, GluAct, Linear, Node, NormAxis,
+    NormWeight, Operation, ReduceAxis, RouteScore, Ssm, Turn, ValueId, Yarn,
 };
 
 use super::Match;
@@ -49,21 +49,15 @@ fn glu_attrs(act: GluAct, limit: Option<f32>, inter: u32) -> [BoundAttr; 5] {
     ]
 }
 
-fn push_yarn(attrs: &mut Vec<BoundAttr>, yarn: Option<Yarn>) {
-    match yarn {
-        Some(y) => {
-            attrs.push(BoundAttr::F32(y.factor));
-            attrs.push(BoundAttr::F32(y.beta_fast));
-            attrs.push(BoundAttr::F32(y.beta_slow));
-            attrs.push(BoundAttr::U32(y.original_max_position));
-        }
-        None => {
-            attrs.push(BoundAttr::None);
-            attrs.push(BoundAttr::None);
-            attrs.push(BoundAttr::None);
-            attrs.push(BoundAttr::None);
-        }
-    }
+/// A tail turn's YaRN as the packs read it: its factor and the pairs its ramp
+/// runs between ([`Yarn::ramp`]); none where it stretches nothing.
+fn push_yarn(attrs: &mut Vec<BoundAttr>, yarn: Option<Yarn>, dim: u32, theta: f32) {
+    let ramp = yarn
+        .filter(|y| y.factor > 1.0)
+        .map(|y| (y.factor, y.ramp(dim, theta)));
+    attrs.push(opt_f32(ramp.map(|(factor, _)| factor)));
+    attrs.push(opt_f32(ramp.map(|(_, (low, _))| low)));
+    attrs.push(opt_f32(ramp.map(|(_, (_, high))| high)));
 }
 
 /// The first RMSNorm in `nodes`, its axis read with the weight's shape: a
@@ -571,40 +565,6 @@ fn try_bind_builtin(
                 vec![BoundAttr::Bool(plus_one), BoundAttr::F32(rm.eps)],
             )
         }
-        "fused.rmsnorm_residual_add" => {
-            let rms = all_rmsnorms(&nodes, values);
-            let first_eps = rms.first()?.eps;
-            let (post_eps, post_plus_one) = if let Some(post) = rms.get(1) {
-                (
-                    Some(post.eps),
-                    matches!(post.weight, NormWeight::PlusOne(_)),
-                )
-            } else {
-                (None, false)
-            };
-            build(
-                sym,
-                alt,
-                vec![
-                    Some(m.value("x")),
-                    Some(m.value("y")),
-                    Some(m.value("weight")),
-                    m.get("s"),
-                    m.get("post_weight"),
-                ],
-                vec![
-                    Some(m.value("t")),
-                    Some(m.value("y_out")),
-                    m.get("scaled"),
-                    m.get("out"),
-                ],
-                vec![
-                    BoundAttr::F32(first_eps),
-                    opt_f32(post_eps),
-                    BoundAttr::Bool(post_plus_one),
-                ],
-            )
-        }
         "fused.res_blend" => {
             let rb = poem_ir::decode_res_blend(&nodes)?;
             let mut ins = vec![Some(rb.prefix), Some(rb.weight), Some(rb.proj)];
@@ -997,7 +957,7 @@ fn try_bind_builtin(
                 ],
             )
         }
-        "fused.hc_prenorm_project" | "fused.hc_norm_project" => {
+        "fused.hc_prenorm_project" => {
             let mix_w = m.width("mixes").unwrap_or(24) as u32;
             let streams = (1..=8u32)
                 .find(|&s| mix_w == 2 * s + s * s || mix_w == 2 * s || mix_w == s)
@@ -1159,14 +1119,23 @@ fn try_bind_builtin(
             }
             let is_adapter_routes = |v: ValueId| match values.get(v.0 as usize).map(|d| &d.def) {
                 Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes)) => true,
-                Some(poem_ir::Def::Op(n)) => matches!(
-                    m.trace.nodes.get(*n as usize).map(|node| &node.op),
-                    Some(Operation::Gather(poem_ir::Gather::Rows { x, .. }))
-                        if matches!(
-                            values.get(x.0 as usize).map(|d| &d.def),
-                            Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes))
-                        )
-                ),
+                Some(poem_ir::Def::Op(n)) => {
+                    matches!(
+                        m.trace.nodes.get(*n as usize).map(|node| &node.op),
+                        Some(Operation::Gather(poem_ir::Gather::Rows { x, .. }))
+                            if matches!(
+                                values.get(x.0 as usize).map(|d| &d.def),
+                                Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes))
+                            )
+                    ) || matches!(
+                        m.trace.nodes.get(*n as usize).map(|node| &node.op),
+                        Some(Operation::Conv(poem_ir::Conv::OfClip { x, .. }))
+                            if matches!(
+                                values.get(x.0 as usize).map(|d| &d.def),
+                                Some(poem_ir::Def::Input(poem_ir::RuntimeInput::ClipAdapters))
+                            )
+                    )
+                }
                 _ => false,
             };
             if !is_adapter_routes(routes) {
@@ -1233,29 +1202,10 @@ fn try_bind_builtin(
                 vec![BoundAttr::F32(m.f32("cap")), quant_str(quant)],
             )
         }
-        "fused.matmul_split_rows" => {
-            let (in_s, sc, quant) = matmul_opt_scales(m.op("y"));
-            let width = match m.op("left") {
-                Operation::Gather(Gather::SplitCols { widths, outs, .. })
-                    if outs.len() == 2 && widths.len() == 2 =>
-                {
-                    widths[0]
-                }
-                _ => return None,
-            };
-            build(
-                sym,
-                alt,
-                vec![Some(m.value("act")), Some(m.value("w")), in_s, sc],
-                vec![Some(m.value("left")), Some(m.value("right"))],
-                vec![BoundAttr::U32(width), quant_str(quant)],
-            )
-        }
         "fused.matmul_moe_route" => {
             let Operation::Linear(Linear::MoeRoute {
                 bias,
                 scale,
-                hint,
                 experts,
                 top_k,
                 score,
@@ -1289,13 +1239,7 @@ fn try_bind_builtin(
             build(
                 sym,
                 alt,
-                vec![
-                    Some(m.value("act")),
-                    Some(m.value("w")),
-                    *bias,
-                    *scale,
-                    *hint,
-                ],
+                vec![Some(m.value("act")), Some(m.value("w")), *bias, *scale],
                 vec![Some(m.value("routes")), Some(m.value("weights"))],
                 vec![
                     BoundAttr::U32(*experts),
@@ -1709,34 +1653,6 @@ fn try_bind_builtin(
                 ],
             )
         }
-        "fused.mla_prefill_expanded" => {
-            let window = match m.op("scored") {
-                Operation::Attn(Attn::MlaPaged { window, .. }) => *window,
-                _ => None,
-            };
-            build(
-                sym,
-                alt,
-                vec![
-                    m.get("q_b"),
-                    m.get("nope_rows"),
-                    m.get("rope_rows"),
-                    Some(m.value("kv_b")),
-                    Some(m.value("plan")),
-                    Some(m.value("pages")),
-                ],
-                vec![Some(m.value("o"))],
-                vec![
-                    BoundAttr::U32(m.u32("heads")),
-                    BoundAttr::U32(m.u32("rank")),
-                    BoundAttr::U32(m.u32("nope")),
-                    BoundAttr::U32(m.u32("v")),
-                    opt_u32(m.get_u32("rope")),
-                    BoundAttr::F32(m.f32("sm_scale")),
-                    opt_u32(window),
-                ],
-            )
-        }
         "fused.lse_sink" => {
             let window = match m.op("o") {
                 Operation::Attn(Attn::Paged { window, .. }) => *window,
@@ -1908,7 +1824,7 @@ fn try_bind_builtin(
                     BoundAttr::Bool(interleaved),
                     BoundAttr::Bool(inverse),
                 ];
-                push_yarn(&mut v, yarn);
+                push_yarn(&mut v, yarn, rot, theta);
                 return Some(build(
                     sym,
                     alt,
@@ -1921,7 +1837,7 @@ fn try_bind_builtin(
                     v,
                 ));
             };
-            push_yarn(&mut attrs, None);
+            push_yarn(&mut attrs, None, 0, 0.0);
             build(
                 sym,
                 alt,
@@ -1948,7 +1864,7 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(&mut attrs, yarn, rot, theta);
             build(
                 sym,
                 alt,
@@ -1976,7 +1892,7 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(&mut attrs, yarn, rot, theta);
             build(
                 sym,
                 alt,
@@ -1987,76 +1903,6 @@ fn try_bind_builtin(
                     Some(m.value("cache")),
                     Some(m.value("write_page")),
                     Some(m.value("write_offset")),
-                ],
-                vec![],
-                attrs,
-            )
-        }
-        "fused.index_topk_rope" => {
-            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_rot"))?;
-            let score_kind = match m.op("selection") {
-                Operation::Attn(Attn::IndexTopk { score, .. }) => match score {
-                    IndexScore::Pooled => "pooled",
-                    IndexScore::BlockMax => "block_max",
-                    IndexScore::PooledTokens => "pooled_tokens",
-                },
-                _ => "pooled",
-            };
-            let mut attrs = vec![
-                BoundAttr::U32(m.u32("heads")),
-                BoundAttr::U32(hd),
-                BoundAttr::U32(rot),
-                BoundAttr::F32(theta),
-                BoundAttr::U32(m.u32("top_k")),
-                BoundAttr::U32(m.u32("ratio")),
-                BoundAttr::Bool(interleaved),
-                BoundAttr::Bool(inverse),
-                BoundAttr::Str(score_kind.into()),
-            ];
-            push_yarn(&mut attrs, yarn);
-            build(
-                sym,
-                alt,
-                vec![
-                    Some(m.value("q")),
-                    Some(m.value("positions")),
-                    Some(m.value("keys")),
-                    m.get("weights"),
-                ],
-                vec![Some(m.value("selection"))],
-                attrs,
-            )
-        }
-        "fused.pool_compress" => {
-            let rm = find_rmsnorm(&nodes, values)?;
-            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("rotated"))?;
-            let mut attrs = vec![
-                BoundAttr::U32(hd),
-                BoundAttr::U32(m.u32("ratio")),
-                BoundAttr::U32(rot),
-                BoundAttr::F32(theta),
-                BoundAttr::F32(rm.eps),
-                BoundAttr::Bool(interleaved),
-                BoundAttr::Bool(inverse),
-            ];
-            push_yarn(&mut attrs, yarn);
-            build(
-                sym,
-                alt,
-                vec![
-                    Some(m.value("bpos")),
-                    Some(m.value("breq")),
-                    Some(m.value("brope")),
-                    Some(m.value("pages")),
-                    Some(m.value("weight")),
-                    Some(m.value("pool")),
-                    Some(m.value("write_page")),
-                    Some(m.value("write_offset")),
-                    m.get("ape"),
-                    m.get("s_kv"),
-                    m.get("s_score"),
-                    m.get("s_page"),
-                    m.get("s_off"),
                 ],
                 vec![],
                 attrs,
@@ -2089,7 +1935,12 @@ fn try_bind_builtin(
                 BoundAttr::Bool(interleaved),
                 BoundAttr::Bool(inverse),
             ];
-            push_yarn(&mut attrs, yarn);
+            push_yarn(
+                &mut attrs,
+                yarn,
+                rotary.unwrap_or_default(),
+                theta.unwrap_or_default(),
+            );
             build(
                 sym,
                 alt,

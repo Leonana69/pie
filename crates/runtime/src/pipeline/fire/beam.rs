@@ -50,7 +50,7 @@ pub(super) async fn acquire_grant<C: FireContext>(
     let acquired = crate::inferlet::process::said(
         "plan: the planner's grant",
         pid,
-        planner.acquire(pid, pipeline_id, demand),
+        acquire_as_fires_settle(&planner, pid, pipeline_id, demand),
     )
     .await;
     // A request the planner dropped while its process is still its own
@@ -72,6 +72,27 @@ pub(super) async fn acquire_grant<C: FireContext>(
     }
 }
 
+/// The planner's grant of `demand`, which `pid` waits for while the fires it
+/// has submitted land and settle: nothing else settles them while its guest
+/// is in this call, and what sets let go behind them comes back only then. A
+/// pipeline the guest ran ahead on and closed is among them: left as it was,
+/// its passes held what the wait was for until the process ended.
+pub(super) async fn acquire_as_fires_settle(
+    planner: &std::sync::Arc<crate::planner::ResidencyPlanner>,
+    pid: uuid::Uuid,
+    pipeline_id: uuid::Uuid,
+    demand: crate::planner::Demand,
+) -> Result<crate::planner::Acquired, crate::planner::PlannerError> {
+    let mut granted = std::pin::pin!(planner.acquire(pid, pipeline_id, demand));
+    tokio::select! {
+        biased;
+        granted = &mut granted => return granted,
+        // (it waits between fires, never with one half settled)
+        () = super::settle_process_fires(pid) => {}
+    }
+    granted.await
+}
+
 /// A beam search's finish of kv set `ws` from page `f0` by `order`
 /// (`KvStore::relist_beam_with`): once the set is out of any move (a
 /// suspend or a sweep in flight pins its old tail: waited on, never a
@@ -88,8 +109,7 @@ pub(crate) async fn relist_beam<C: FireContext>(
     order: &[u32],
 ) -> Result<(), String> {
     let stores = crate::store::registry::get(model, engine);
-    // Every fire the process submitted lands first, a frame the scheduler
-    // holds out under the rung's cap among them: built before the finish,
+    // Every fire the process submitted lands first: built before the finish,
     // its lanes name the set's tail as it stood (each lane's reserve is the
     // set's whole table at its submit), and fired after it, it read the
     // pages the finish let go (a freed page of the old tail, which a swap
@@ -150,37 +170,14 @@ pub(crate) async fn relist_beam<C: FireContext>(
             let pages: Vec<crate::store::kv::page_table::PhysicalKvPageId> =
                 granted.lend_kv().drain(..shared.len()).collect();
             grant = Some(granted);
-            let copied = if crate::store::vm::tracker(engine).is_some() {
-                let pairs: Vec<(u32, u32)> = shared
-                    .iter()
-                    .zip(&pages)
-                    .map(|(src, dst)| (src.0, dst.0))
-                    .collect();
-                match crate::scheduler::clone_pages_tracked(
-                    engine,
-                    ::engine::wire::PageKind::Kv,
-                    pairs,
-                ) {
-                    Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                }
-            } else {
-                let shape =
-                    crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {
-                        kv.list_shape()
-                    });
-                let copy = crate::scheduler::TierMove {
-                    kind: crate::scheduler::TierKind::kv(shape),
-                    tier: crate::scheduler::device_domain(engine),
-                    out: true,
-                    device: shared.iter().map(|page| page.0).collect(),
-                    slots: pages.iter().map(|page| page.0).collect(),
-                    source: None,
-                };
-                match crate::scheduler::copy_tier_tracked(engine, &copy) {
-                    Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                }
+            let pairs: Vec<(u32, u32)> = shared
+                .iter()
+                .zip(&pages)
+                .map(|(src, dst)| (src.0, dst.0))
+                .collect();
+            let copied = match crate::scheduler::clone_pages_tracked(engine, pairs) {
+                Ok(completion) => completion.wait().await.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
             };
             if let Err(error) = copied {
                 crate::store::registry::with_kv_lock(&stores.kv, "host-working-set", |kv| {
@@ -235,9 +232,7 @@ pub(super) async fn settle_and_wait_resident<C: FireContext>(ctx: &mut C) -> Res
     let Some(planner) = crate::planner::planner_of(ctx.process_id()) else {
         return Err("pipeline: KV working set is suspend-fenced".to_string());
     };
-    ctx.settle_pipeline_tail()
-        .await
-        .map_err(|error| format!("pipeline: settle for eviction: {error:#}"))?;
+    crate::inferlet::process::gate::settle_while_put_out(&planner, ctx.process_id()).await;
     crate::inferlet::process::said(
         "plan: resident again",
         ctx.process_id(),

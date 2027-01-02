@@ -10,16 +10,12 @@ use crate::types::{
 pub mod build;
 pub mod constant;
 pub(crate) mod geometry;
-pub mod group;
 pub mod index;
 pub mod pass;
 pub mod passes;
 
 pub use crate::extent::{Dim, Extent};
-pub use passes::tile::{
-    CONVERT_TILE_MAP_MASK, CUDA_TILE_MAP_MASK, HOST_TILE_MAP_MASK, METAL_TILE_MAP_MASK,
-    VULKAN_TILE_MAP_MASK, WGPU_TILE_MAP_MASK,
-};
+pub use passes::tile::{CONVERT_TILE_MAP_MASK, CUDA_TILE_MAP_MASK, HOST_TILE_MAP_MASK};
 
 pub const TILE_MAP_CAST: u32 = 1 << 0;
 pub const TILE_MAP_DECODE: u32 = 1 << 1;
@@ -63,9 +59,8 @@ fn compile_through(
     let contract = &crate::contract::rewrite::push_affine_into_scale(contract, metadata, &target)?;
     let rewritten =
         crate::contract::rewrite::coalesce_direct_row_shards(contract, metadata, &target)?;
-    let mut plan = build::build(metadata, &rewritten, target.clone())?;
+    let mut plan = build::build(metadata, &rewritten, target)?;
     plan.passes = passes(&mut plan)?;
-    plan.groups = group::compile_all(metadata, contract, &target)?;
     Ok(plan)
 }
 
@@ -97,7 +92,6 @@ pub struct StorageTarget {
     pub max_tile_bytes: u64,
     pub preferred_alignment: u32,
     pub tile_map_mask: u32,
-    pub native_mxfp4_moe: bool,
 }
 
 impl StorageTarget {
@@ -111,7 +105,6 @@ impl StorageTarget {
             preferred_alignment: 256,
             max_tile_bytes: 64 * 1024 * 1024,
             tile_map_mask: passes::tile::compilable_tile_maps(backend),
-            native_mxfp4_moe: false,
         }
     }
 }
@@ -126,7 +119,6 @@ impl Default for StorageTarget {
             max_tile_bytes: 0,
             preferred_alignment: 1,
             tile_map_mask: HOST_TILE_MAP_MASK,
-            native_mxfp4_moe: false,
         }
     }
 }
@@ -255,6 +247,10 @@ pub struct TileSpec {
 pub struct TransformSpec {
     pub from: Option<QuantScheme>,
     pub to: Option<QuantScheme>,
+    /// The bits an affine code is stored in and those it lands in, where a
+    /// Transcode widens the codes of one scheme ([`QuantSpec::widens_to`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_bits: Option<(u8, u8)>,
     pub repack: Option<RepackSpec>,
     pub scratch_bytes: u64,
     pub metadata_source: Option<TensorId>,
@@ -371,44 +367,23 @@ pub struct LoadPlan {
     pub schedule: Vec<InstrId>,
     pub memory: MemoryPlan,
     pub attachments: Vec<QuantAttachment>,
+    /// The tensors that land the values of plain float8 planes, stored beside
+    /// no factor: what no reader tells from one whose factor was lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<GroupPlan>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupPlan {
-    pub name: String,
-    pub arity: u32,
-    pub plan: LoadPlan,
-    pub bindings: Vec<Vec<SourceBinding>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceBinding {
-    pub instr: InstrId,
-    pub file_id: FileId,
-    pub tensor_id: TensorId,
-    pub file_offset: u64,
+    pub float8: Vec<String>,
 }
 
 impl LoadPlan {
     /// The bytes this plan publishes: each public tensor at its own shape and
     /// encoding (a dequantized or widened tensor at its output's, not at the
-    /// source bytes it reads), each group's once a binding.
+    /// source bytes it reads).
     #[must_use]
     pub fn published_bytes(&self) -> u64 {
-        let own: u64 = self
-            .tensors
+        self.tensors
             .iter()
             .filter(|tensor| tensor.visibility.is_public())
             .filter_map(|tensor| crate::types::encoding_nbytes(&tensor.shape, &tensor.encoding))
-            .sum();
-        let groups: u64 = self
-            .groups
-            .iter()
-            .map(|group| group.plan.published_bytes() * group.bindings.len() as u64)
-            .sum();
-        own + groups
+            .sum()
     }
 
     pub fn empty(target: StorageTarget) -> Self {
@@ -423,7 +398,7 @@ impl LoadPlan {
             schedule: Vec::new(),
             memory: MemoryPlan::default(),
             attachments: Vec::new(),
-            groups: Vec::new(),
+            float8: Vec::new(),
         }
     }
 

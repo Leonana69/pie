@@ -20,6 +20,7 @@ pub mod prompt;
 
 use crate::Effort;
 use crate::args::Args;
+use crate::tools::schema::{retojson, tojson};
 use serde_json::Value;
 
 pub const THINK_OPEN: &str = "<think>";
@@ -442,7 +443,7 @@ impl Template {
         tokens
     }
 
-    /// An assistant turn, its reasoning dropped.
+    /// An assistant turn of the text `msg`.
     pub fn assistant(&self, msg: &str) -> Vec<u32> {
         let mut tokens = vec![self.specials.assistant];
         if let (ThinkCue::Switch { .. }, Some((_, close))) =
@@ -450,11 +451,6 @@ impl Template {
         {
             tokens.push(close);
         }
-        // V3's template, whose model reasons in no block, keeps the text.
-        let msg = match self.think {
-            Some(_) => without_thinking(msg),
-            None => msg,
-        };
         tokens.extend(self.encode(msg));
         tokens.push(self.specials.end_of_sentence);
         tokens
@@ -520,15 +516,6 @@ impl Template {
     }
 }
 
-/// An assistant message without its reasoning: what follows the last
-/// `</think>`.
-fn without_thinking(msg: &str) -> &str {
-    match msg.rfind(THINK_CLOSE) {
-        Some(at) => &msg[at + THINK_CLOSE.len()..],
-        None => msg,
-    }
-}
-
 fn tools_prompt(tools: &[String]) -> String {
     let mut prompt = String::from(TOOLS_HEAD);
     for tool in tools {
@@ -580,47 +567,4 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
         None => header.rsplit_once('\n').map_or(header, |(_, name)| name),
     };
     Some((name.trim().to_string(), arguments))
-}
-
-/// JSON as the reference template writes it: Jinja's `tojson`, which is
-/// Python's `json.dumps` with `", "` and `": "` between items, keys in the
-/// order they came, and non-ASCII text as it is.
-pub fn tojson(value: &Value) -> String {
-    let mut out = String::new();
-    write_json(value, &mut out);
-    out
-}
-
-fn write_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&Value::String(key.clone()).to_string());
-                out.push_str(": ");
-                write_json(item, out);
-            }
-            out.push('}');
-        }
-        scalar => out.push_str(&scalar.to_string()),
-    }
-}
-
-/// A JSON document re-written as `tojson` writes it; text that is not JSON
-/// stays as it is.
-pub fn retojson(text: &str) -> String {
-    serde_json::from_str::<Value>(text).map_or_else(|_| text.to_string(), |v| tojson(&v))
 }

@@ -48,6 +48,42 @@ pub fn return_freed_heap() {
     }
 }
 
+/// How a thread that calls an engine lets go of what its platform's own calls
+/// left with it to release ([`drained`]): opens a pool, and closes one.
+#[derive(Clone, Copy)]
+pub struct Drain {
+    pub open: fn() -> *mut std::ffi::c_void,
+    pub close: fn(*mut std::ffi::c_void),
+}
+
+static DRAIN: OnceLock<Drain> = OnceLock::new();
+
+/// States how a thread's calls are drained; the first statement holds.
+pub fn on_drained(drain: Drain) {
+    let _ = DRAIN.set(drain);
+}
+
+/// What the thread's engine calls leave with it goes back when this drops,
+/// not at the thread's end: Metal hands out each command buffer and encoder
+/// so, and a lane serving for days would hold every one it ever fired. Held
+/// over one request of a lane, and dropped on the thread that opened it, the
+/// last opened first. Nothing where no engine states a [`Drain`].
+#[must_use]
+pub fn drained() -> Drained {
+    Drained(DRAIN.get().map(|drain| (drain, (drain.open)())))
+}
+
+/// An open pool of the thread's ([`drained`]).
+pub struct Drained(Option<(&'static Drain, *mut std::ffi::c_void)>);
+
+impl Drop for Drained {
+    fn drop(&mut self) {
+        if let Some((drain, pool)) = self.0.take() {
+            (drain.close)(pool);
+        }
+    }
+}
+
 use serde::{Deserialize, Serialize};
 
 /// What a device byte is for, by how long it lives and what sizes it.
@@ -143,12 +179,6 @@ impl Ledger {
         self.capacity
     }
 
-    /// What the device has now: a governor's target moves it, a measured
-    /// `outside` does not (that is an entry).
-    pub fn set_capacity(&mut self, capacity: u64) {
-        self.capacity = capacity;
-    }
-
     /// `owner` holds `bytes` of `class` now, whatever it held before.
     pub fn enter(&mut self, class: Class, owner: &'static str, bytes: u64) {
         if bytes == 0 {
@@ -192,6 +222,19 @@ impl Ledger {
         self.capacity.saturating_sub(self.held())
     }
 
+    /// [`Ledger::room`] once each class of `more` has taken those bytes too:
+    /// what is there of a class and what comes share its last chunk.
+    #[must_use]
+    pub fn room_beside(&self, more: &[(Class, u64)]) -> u64 {
+        let held = Class::ALL.iter().fold(0u64, |sum, class| {
+            let more = more.iter().filter(|(of, _)| of == class);
+            let bytes = more.fold(self.bytes(*class), |sum, (_, n)| sum.saturating_add(*n));
+            let chunks = bytes.div_ceil(self.chunk_bytes);
+            sum.saturating_add(chunks.saturating_mul(self.chunk_bytes))
+        });
+        self.capacity.saturating_sub(held)
+    }
+
     /// The one inequality.
     pub fn check(&self) -> Result<(), Over> {
         let held = self.held();
@@ -202,45 +245,6 @@ impl Ledger {
             });
         }
         Ok(())
-    }
-
-    /// The largest rung, a power of two of tokens from `least` up, whose
-    /// fire fits beside everything entered but the fire class and
-    /// `floor_state` more bytes of state (one working set at the declared
-    /// context): the top of the ladder, derived. `fire_at` is a rung's
-    /// whole footprint and only grows with it. `None`: not even `least`
-    /// fits, and the load is refused.
-    #[must_use]
-    pub fn largest_rung(
-        &self,
-        least: u32,
-        floor_state: u64,
-        fire_at: impl Fn(u32) -> u64,
-    ) -> Option<u32> {
-        let chunked = |bytes: u64| {
-            bytes
-                .div_ceil(self.chunk_bytes)
-                .saturating_mul(self.chunk_bytes)
-        };
-        let beside = Class::ALL
-            .iter()
-            .filter(|class| **class != Class::Fire)
-            .fold(0u64, |sum, class| {
-                sum.saturating_add(chunked(self.bytes(*class)))
-            })
-            .saturating_add(chunked(floor_state));
-        let fits = |rung: u32| beside.saturating_add(chunked(fire_at(rung))) <= self.capacity;
-        let mut rung = least.max(1).next_power_of_two();
-        if !fits(rung) {
-            return None;
-        }
-        while let Some(next) = rung.checked_mul(2) {
-            if !fits(next) {
-                break;
-            }
-            rung = next;
-        }
-        Some(rung)
     }
 
     /// The ledger against what the device reports as in use.
@@ -329,6 +333,24 @@ pub fn target(floor: u64, ceiling: u64, yield_: f64, pressure: f64) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn what_a_requests_calls_leave_goes_back_at_its_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
+        drop(drained());
+        on_drained(Drain {
+            open: || std::ptr::without_provenance_mut(OPEN.fetch_add(1, SeqCst) + 1),
+            // (the last opened closes first)
+            close: |pool| assert_eq!(OPEN.fetch_sub(1, SeqCst), pool.addr()),
+        });
+        for _ in 0..3 {
+            let _request = drained();
+            let _call = drained();
+            assert_eq!(OPEN.load(SeqCst), 2);
+        }
+        assert_eq!(OPEN.load(SeqCst), 0);
+    }
+
     const FLOOR: u64 = 100 * MIB;
     const CEILING: u64 = 1000 * MIB;
 
@@ -354,18 +376,25 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
+    /// What comes shares its class's last chunk, and opens one a class.
     #[test]
-    fn the_top_rung_is_the_largest_power_of_two_that_fits_beside_the_floor() {
-        let mut ledger = Ledger::new(MIB, 1000 * MIB);
-        ledger.enter(Class::Model, "weights", 400 * MIB);
-        ledger.enter(Class::Outside, "bodies", 50 * MIB);
-        // A fire entered at some rung is not what the next rung stands beside.
-        ledger.enter(Class::Fire, "arena", 300 * MIB);
-        let fire_at = |rung: u32| u64::from(rung) * MIB / 16;
-        // 400 + 50 + 100 of floor state leave 450: 4096 tokens take 256, 8192 take 512.
-        assert_eq!(ledger.largest_rung(256, 100 * MIB, fire_at), Some(4096));
-        assert_eq!(ledger.largest_rung(256, 540 * MIB, fire_at), None);
-        assert_eq!(rungs(256, 4096), vec![256, 512, 1024, 2048, 4096]);
-        assert_eq!(rungs(300, 4096), vec![512, 1024, 2048, 4096]);
+    fn the_room_beside_what_comes_is_the_room_once_it_has() {
+        let mut ledger = Ledger::new(8 * MIB, 100 * MIB);
+        ledger.enter(Class::Model, "weights", 9 * MIB);
+        assert_eq!(ledger.room_beside(&[]), ledger.room());
+        assert_eq!(
+            ledger.room_beside(&[(Class::Model, 7 * MIB)]),
+            ledger.room()
+        );
+        let more = [
+            (Class::Fire, 1),
+            (Class::Model, 7 * MIB + 1),
+            (Class::Fire, MIB),
+        ];
+        let beside = ledger.room_beside(&more);
+        ledger.enter(Class::Model, "stages", 7 * MIB + 1);
+        ledger.enter(Class::Fire, "seats", MIB + 1);
+        assert_eq!((beside, ledger.room()), (68 * MIB, 68 * MIB));
+        assert_eq!(ledger.room_beside(&[(Class::State, 200 * MIB)]), 0);
     }
 }

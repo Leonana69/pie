@@ -1,51 +1,59 @@
-# An IP-Adapter and the image encoder it reads a picture by (`look_encoder`
-# of `models/lib/look.poem`, `look_k` and `look_v` of a U-Net's blocks), as
-# `ztensor import --look` lays them over a release, under `look.`: the encoder
-# as transformers names it, the adapter as its makers' code writes it.
+# An IP-Adapter of a latent U-Net and the image encoder it reads a picture by
+# (`models/lib/look.poem`), read from their two files together: the adapter as its
+# makers' code writes it, the encoder as transformers names it.
 
-# Where an import lays them.
-AT = "look."
+load("./codec.poem", "kernel_rows")
+load("./staged.poem", "via")
+load("./unet2d.poem", "biased")
 
-def _biased(reads, proj, stem):
-    reads.read(proj.w, stem + ".weight")
-    reads.read(proj.bias, stem + ".bias")
-
-def _read_vision(reads, v, p):
-    """The vision encoder `v` as transformers' `CLIPVisionModelWithProjection`
-    names it, under the prefix `p`."""
-    at = p + "vision_model."
+def _read_vision(reads, v):
+    """The vision encoder `v`, as transformers' `CLIPVisionModelWithProjection`
+    names it."""
+    at = "vision_model."
     patches = at + "embeddings.patch_embedding.weight"
-    kernel = v.stem.proj.w
-    reads.read_expr(kernel, src(patches).transmute(kernel.shape, stored(patches)), names = patches)
+    reads.read_expr(v.stem.proj.w, kernel_rows(patches, v.stem.proj.w.shape), names = patches)
     reads.read(v.class_embed, at + "embeddings.class_embedding")
     reads.read(v.pos_embed, at + "embeddings.position_embedding.weight")
     # (its first norm, as transformers spells it)
-    _biased(reads, v.pre_ln, at + "pre_layrnorm")
+    biased(reads, v.pre_ln, at + "pre_layrnorm")
     for l, w in enumerate(v.layers):
         bp = "{}encoder.layers.{}.".format(at, l)
-        _biased(reads, w.ln1, bp + "layer_norm1")
-        _biased(reads, w.q, bp + "self_attn.q_proj")
-        _biased(reads, w.k, bp + "self_attn.k_proj")
-        _biased(reads, w.v, bp + "self_attn.v_proj")
-        _biased(reads, w.o, bp + "self_attn.out_proj")
-        _biased(reads, w.ln2, bp + "layer_norm2")
-        _biased(reads, w.fc1, bp + "mlp.fc1")
-        _biased(reads, w.fc2, bp + "mlp.fc2")
-    _biased(reads, v.post_ln, at + "post_layernorm")
-    reads.read(v.visual_proj, p + "visual_projection.weight")
+        for leg, name in [
+            (w.ln1, "layer_norm1"),
+            (w.q, "self_attn.q_proj"),
+            (w.k, "self_attn.k_proj"),
+            (w.v, "self_attn.v_proj"),
+            (w.o, "self_attn.out_proj"),
+            (w.ln2, "layer_norm2"),
+            (w.fc1, "mlp.fc1"),
+            (w.fc2, "mlp.fc2"),
+        ]:
+            biased(reads, leg, bp + name)
+    biased(reads, v.post_ln, at + "post_layernorm")
+    reads.read(v.visual_proj, "visual_projection.weight")
 
-def read_look(reads, look, u):
-    """The encoder `look` and what the U-Net `u` reads its rows by. An adapter
-    numbers its keys and values by the attention they stand at, as diffusers
-    lists a U-Net's (`attn_processors`): down, up, then the middle, each
-    block's self-attention before the cross-attention that has them."""
-    _read_vision(reads, look.vision, AT)
-    _biased(reads, look.proj, AT + "image_proj.proj")
-    _biased(reads, look.norm, AT + "image_proj.norm")
+def read_look(reads, look, downs):
+    """The adapter `look`, of a U-Net whose way down holds `downs` attentions.
+    Its keys and values are numbered by the attention they stand at, as diffusers
+    lists a U-Net's (`attn_processors`): down, up, then the middle, each block's
+    self-attention before the cross-attention that has them."""
+    _read_vision(reads, look.vision)
+    biased(reads, look.proj, "image_proj.proj")
+    biased(reads, look.norm, "image_proj.norm")
     n = 1
-    for stage in u.down_attn + u.up_attn + [[u.mid_attn]]:
-        for st in stage:
-            for b in (st.blocks if st != None else []):
-                reads.read(b.look_k, "{}ip_adapter.{}.to_k_ip.weight".format(AT, n))
-                reads.read(b.look_v, "{}ip_adapter.{}.to_v_ip.weight".format(AT, n))
-                n += 2
+    for blocks in look.reads[:downs] + look.reads[downs + 1:] + [look.reads[downs]]:
+        for b in blocks:
+            reads.read(b.k, "ip_adapter.{}.to_k_ip.weight".format(n))
+            reads.read(b.v, "ip_adapter.{}.to_v_ip.weight".format(n))
+            n += 2
+
+def looks(_b, _s, c):
+    """What the slot of the kind `look` is read from (`slots = {"look": looks}`),
+    for the U-Net of the dimensions `c`."""
+    downs = c.layers_per_block * len([depth for depth in c.transformer_depths if depth > 0])
+    keys = "ip_adapter.1.to_k_ip.weight"
+    return [checkpoint(
+        "hf",
+        recognizes = lambda chk: has(keys) and shape(keys)[1] == c.context_dim,
+        extra = via(lambda reads, m: read_look(reads, m.look, downs)),
+    )]

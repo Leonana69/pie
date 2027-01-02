@@ -37,13 +37,13 @@ pub use boot::open;
 pub use error::{Fault, Result, kernel};
 pub use serve::{Boot, Fired, Lane, Media, Seated, Shell};
 
-/// The built-in kernel specs this backend implements (`kernels/xla/optim.star`).
+/// The built-in kernel specs this backend implements (`kernels/xla/xla.poem`).
 #[must_use]
 pub fn specs() -> &'static [poem_ir::KernelSpec] {
     poem_compiler::kernels::builtin_specs("xla")
 }
 
-/// The compiled kernel catalog for XLA (built-ins + `$PIE_HOME/kernels/` overlay).
+/// The compiled kernel catalog for XLA (built-ins + `<kernels_dir>/` overlay).
 #[must_use]
 pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
     poem_compiler::kernels::load_catalog("xla")

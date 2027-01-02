@@ -5,7 +5,6 @@
 //! block (`prim/params.slang`), so one source reads the same on both.
 
 pub mod attn;
-pub mod collective;
 pub mod conv;
 #[cfg(feature = "probe")]
 pub mod cores;
@@ -18,10 +17,13 @@ pub mod runtime;
 pub mod sampling;
 pub mod sources;
 pub mod ssm;
-pub mod synth;
 pub mod tensor;
 
-pub use encode::{ABSENT, Arg, ArgValue, Ctx, Encode, Fire, Geometry, Grid, Naming, Target, Tier};
+pub use encode::{
+    ABSENT, Arg, ArgValue, Ctx, Element, Encode, Fire, Geometry, Grid, Naming, Target, Tier, reads,
+};
 pub use error::Error;
-pub use sources::{CENSUS, POOL_OWN_MAX, SPIRV, WGSL, key, spirv, wgsl, wgsl_one_segment};
-pub use tensor::{Bank, Comm, KvPool, RaggedTensor, Ring, SEGMENTS, Segments, Tensor, words_of};
+pub use sources::{
+    CENSUS, POOL_OWN_MAX, SPIRV, WGSL, elements, holds_lanes, key, spirv, wgsl, wgsl_one_segment,
+};
+pub use tensor::{Bank, KvPool, RaggedTensor, Ring, SEGMENTS, Segments, Tensor, words_of};

@@ -1,24 +1,26 @@
-//! An upscaler for a diffusion model, imported: the ESRGAN its makers wrote,
-//! landed as the weights of the slot of its depth
-//! (`models/lib/upscale.poem`). It reads a picture's pixels and nothing of the
-//! model, so one file is laid in any family that holds the slots, whose
-//! importer reads it (`upscalers(b, s, m)`).
+//! An upscaler by itself, told from its weights: an ESRGAN, which makes a
+//! picture larger by its pixels alone. It reads nothing of the model that holds
+//! the slots it is laid in (`upscaler`, `models/lib/upscale.poem`), so one file
+//! is laid in any.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 
-use checkpoint::contract::ModelContract;
 use checkpoint::file::Metadata;
-use checkpoint::file::serve::UPSCALER_KEY;
-use poem::star::Knobs;
-use poem::{Arg, Args};
+use poem::Arg;
 
-use crate::import::{ImportOptions, Outcome, Source, SpecTarget};
-use crate::slot;
+use crate::slot::Kind;
 
-const KIND: slot::Kind = slot::Kind {
+pub const KIND: Kind = Kind {
+    name: "upscaler",
     one: "an upscaler",
     none: "no upscaler",
-    key: UPSCALER_KEY,
+    with: None,
+    alike: true,
+    opens: |_| Arg::Int(1),
+    is: is_upscaler,
+    plain,
+    made_for: |_| None,
+    reads: |_, _| Ok(Vec::new()),
 };
 
 /// What the names of a release start with, where they start with anything.
@@ -84,7 +86,7 @@ fn other_kind(metadata: &Metadata) -> Option<&'static str> {
 }
 
 /// Whether what `metadata` describes is an upscaler by itself.
-pub fn is_upscaler(metadata: &Metadata) -> bool {
+fn is_upscaler(metadata: &Metadata) -> bool {
     FIRST_BLOCK.iter().any(|name| holds(metadata, name)) || other_kind(metadata).is_some()
 }
 
@@ -123,96 +125,4 @@ fn plain(metadata: &Metadata) -> Result<()> {
         bail!("it is an ESRGAN that does not make a picture 4 times as large, as pie's do");
     }
     Ok(())
-}
-
-/// What an import takes the upscaler `opened`, described by `metadata`, for:
-/// every entry that holds one, or why for none.
-pub fn told(opened: &ztensor::Source, metadata: &Metadata) -> Result<Vec<String>> {
-    plain(metadata)?;
-    read(None, opened)?;
-    Ok(fits())
-}
-
-/// The entries an upscaler is laid in.
-pub fn fits() -> Vec<String> {
-    (runtime::catalog::upscaler_entries().iter())
-        .map(|stem| format!("{stem}.poem"))
-        .collect()
-}
-
-/// The slot `source` is laid in, and how it is read: by the program `spec`
-/// names, else by any that holds one, as all hold the same.
-fn read(spec: Option<&SpecTarget>, source: &ztensor::Source) -> Result<(String, ModelContract)> {
-    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
-    let entries = runtime::catalog::upscaler_entries();
-    let (entry, args, importer) = match spec {
-        Some(spec) => (
-            spec.arch.file.clone(),
-            spec.arch.args.clone(),
-            spec.importer.as_deref(),
-        ),
-        None => {
-            let entry = (entries.first()).ok_or_else(|| anyhow!("no model installed takes one"))?;
-            (entry.clone(), Args::new(), None)
-        }
-    };
-    let mut args = args;
-    args.set("upscaler", Arg::Int(1));
-    let program = runtime::catalog::open_entry(&entry, &args, importer)
-        .map_err(|why| anyhow!("{}", why.0))
-        .with_context(|| format!("it is an upscaler, and `{entry}` takes none"))?;
-    let contract = program
-        .import_slot(source, "upscalers", &Knobs::default())
-        .map_err(|why| anyhow!("{why}"))?
-        .ok_or_else(|| {
-            anyhow!(
-                "it is an upscaler, and pie reads none for `{entry}`, only for: {}",
-                entries.join(", ")
-            )
-        })?;
-    let of = |slot: &String| {
-        let within = |name: &str| {
-            name.strip_prefix(slot.as_str())
-                .is_some_and(|n| n.starts_with('.'))
-        };
-        (contract.tensors.first()).is_some_and(|tensor| within(&tensor.name))
-    };
-    let slot = (program.slots().into_iter().find(of))
-        .ok_or_else(|| anyhow!("`{entry}` reads it onto no slot of its own"))?;
-    Ok((slot, contract))
-}
-
-/// Imports `source`, opened as `opened` and described by `metadata`.
-pub fn import(
-    args: &ImportOptions,
-    spec: Option<&SpecTarget>,
-    source: &Source,
-    opened: &ztensor::Source,
-    metadata: &Metadata,
-) -> Result<Outcome> {
-    let at = crate::ui::short_path(&source.path);
-    slot::takes(args, &KIND).with_context(|| at.clone())?;
-    plain(metadata).with_context(|| at.clone())?;
-    let started = std::time::Instant::now();
-    let (laid, contract) = read(spec, opened).with_context(|| at.clone())?;
-    let out = slot::place(args, source, &KIND)?;
-    let to = crate::ui::short_path(&out);
-    let what = format!("{} — an upscaler", source.name);
-    if args.dry_run {
-        return Ok(Outcome::noop(format!(
-            "dry run: would import {what} to {to}"
-        )));
-    }
-    let bytes = slot::write(
-        source,
-        metadata,
-        (&laid, &contract),
-        &out,
-        &[(KIND.key, &laid)],
-    )?;
-    Ok(Outcome::did(format!(
-        "imported {what}, {} in {} → {to}",
-        crate::ui::bytes(bytes),
-        crate::ui::duration(started.elapsed()),
-    )))
 }

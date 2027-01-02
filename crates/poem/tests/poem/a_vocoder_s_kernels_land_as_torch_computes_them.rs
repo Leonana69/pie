@@ -39,7 +39,7 @@ def read(b, s):
     read_conv_transpose(b, s.pool, "pool", 4, 4, 3, 2, 1, groups = 4)
     read_conv_transpose(b, s.cup, "cup", 3, 2, 7, 3, 0, causal = True)
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     return [checkpoint("hf", recognizes = lambda ckpt: has("e"), extra = read)]
 "#;
 
@@ -60,7 +60,7 @@ fn landed(tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> BTreeMap<String, Vec<f32>> 
 
 /// Every weight the checkpoint `tensors` lands under `entry` read by
 /// `importer`, f32, by name.
-fn landed_by(
+pub(crate) fn landed_by(
     entry: &str,
     importer: &str,
     tensors: &[(&str, Vec<u64>, Vec<f32>)],
@@ -340,7 +340,7 @@ def read(b, s):
     b.read(s.e, "e")
     read_conv_transpose(b, s.up, "up", 1024, 512, 16, 8, 4)
 
-def checkpoints(b, s, m):
+def checkpoints(b, s, c):
     return [checkpoint("hf", recognizes = lambda ckpt: has("e"), extra = read)]
 "#;
 

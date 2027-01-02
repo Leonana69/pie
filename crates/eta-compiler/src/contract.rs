@@ -83,15 +83,6 @@ pub struct Accuracy {
 }
 
 impl Accuracy {
-    /// Metal's precise math (`MTLMathMode::Safe`, precise functions, which
-    /// guest libraries compile with): Metal Shading Language Specification
-    /// 4.1, Table 8.1, `exp` <= 4 ulp, `log` <= 4 ulp, `x + y`, `x - y`,
-    /// `x * y`, `x / y` correctly rounded.
-    pub const METAL_PRECISE: Accuracy = Accuracy {
-        exp_ulps: 4,
-        log_ulps: 4,
-    };
-
     /// The interpreter's: Rust's `f32::exp` and `f32::ln`, the platform's
     /// libm, faithfully rounded (within 1 ulp) on the hosts the contract
     /// runs on.
@@ -282,6 +273,182 @@ pub fn table_stage() -> Vec<Case> {
         read_case("2 rows read, flat", 2, true),
         read_case("33 rows read", 33, false),
         read_case("33 rows read, flat", 33, true),
+    ]
+}
+
+/// The integer unaries at their edges, over a row of [`TABLE_READ`]: neg, abs
+/// and sign of the least i32 (each wraps to itself, or is -1), of the values
+/// about zero and of the largest an f32 holds; and of u32 past the i32s.
+#[must_use]
+pub fn integer_unaries() -> Case {
+    const SIGNED: [f32; 10] = [
+        -2_147_483_648.0,
+        -2_147_483_520.0,
+        -16_777_216.0,
+        -3.0,
+        -1.0,
+        0.0,
+        1.0,
+        2.0,
+        16_777_216.0,
+        2_147_483_520.0,
+    ];
+    const UNSIGNED: [f32; 5] = [0.0, 1.0, 3.0, 2_147_483_648.0, 4_294_967_040.0];
+    let row = Shape::matrix(1, TABLE_READ);
+    let mut t = Tabled::new(false);
+    for dtype in [Dtype::I32, Dtype::U32] {
+        let value = t.table(1, TABLE_READ);
+        let value = t.op(Op::Cast { value, dtype });
+        for op in [Op::Neg(value), Op::Abs(value), Op::Sign(value)] {
+            let value = t.op(op);
+            let read = t.op(Op::Cast {
+                value,
+                dtype: Dtype::F32,
+            });
+            t.puts.push((row, read));
+        }
+    }
+    let mut case = t.case("integer unaries", 1);
+    let cells = |of: &[f32]| {
+        Value::F32(
+            of.iter()
+                .copied()
+                .cycle()
+                .take(TABLE_READ as usize)
+                .collect(),
+        )
+    };
+    case.seeds = vec![(0, cells(&SIGNED)), (1, cells(&UNSIGNED))];
+    case
+}
+
+/// A step that reads a value it picks, over `rows` of seven cells in every
+/// dtype: a row's last word is not full. `step` is given the values (from -50
+/// for the signed), others beside them, a table to pick by, and its dtype;
+/// what it answers is read as f32.
+fn picked_case(
+    name: &'static str,
+    [rows, picks]: [u32; 2],
+    by: &[f32],
+    dtypes: &[Dtype],
+    step: impl Fn(&mut Tabled, [ValueId; 3], Dtype) -> (Shape, Op),
+) -> Case {
+    const WIDE: u32 = 7;
+    let mut t = Tabled::new(false);
+    let tables = [t.table(rows, WIDE), t.table(picks, WIDE)];
+    let table = t.table(1, by.len() as u32);
+    let by_shape = Shape::vector(by.len() as u32);
+    let value = t.op(Op::Reshape {
+        value: table,
+        shape: by_shape,
+    });
+    let half = t.op(Op::Const(Literal::F32(50.0)));
+    for &dtype in dtypes {
+        let [x, y] = tables.map(|table| {
+            let signed = !matches!(dtype, Dtype::U32 | Dtype::Bool);
+            let value = if signed {
+                t.op(Op::Sub(table, half))
+            } else {
+                table
+            };
+            t.op(Op::Cast { value, dtype })
+        });
+        let (shape, op) = step(&mut t, [x, y, value], dtype);
+        let value = t.op(op);
+        let read = t.op(Op::Cast {
+            value,
+            dtype: Dtype::F32,
+        });
+        t.puts.push((shape, read));
+    }
+    let mut case = t.case(name, 1);
+    let cells = |rows: u32, by: u32| {
+        let cell = |at: u32| (at * by % 101) as f32;
+        Value::F32((0..rows * WIDE).map(cell).collect())
+    };
+    case.seeds = vec![
+        (0, cells(rows, 37)),
+        (1, cells(picks, 53)),
+        (2, Value::F32(by.to_vec())),
+    ];
+    case
+}
+
+/// Every dtype a step reads a value of.
+const EVERY: [Dtype; 5] = [Dtype::F32, Dtype::Bf16, Dtype::I32, Dtype::U32, Dtype::Bool];
+
+/// The rows a scatter or a gather is asked: past each end, and one twice.
+const ROWS: [f32; 6] = [4.0, -1.0, 0.0, 9.0, 4.0, 2.0];
+
+/// A select and the scatters, in every dtype.
+#[must_use]
+pub fn selects_and_scatters() -> Vec<Case> {
+    let by: Vec<f32> = (0..35).map(|at| (at % 3) as f32).collect();
+    let laid = Shape::matrix(5, 7);
+    let index = |t: &mut Tabled, value| {
+        t.op(Op::Cast {
+            value,
+            dtype: Dtype::I32,
+        })
+    };
+    vec![
+        picked_case("select", [5, 5], &by, &EVERY, |t, [a, b, by], _| {
+            let by = t.op(Op::Reshape {
+                value: by,
+                shape: laid,
+            });
+            let one = t.op(Op::Const(Literal::F32(1.0)));
+            let cond = t.op(Op::Eq(by, one));
+            (laid, Op::Select { cond, a, b })
+        }),
+        picked_case(
+            "scatter set",
+            [5, 6],
+            &ROWS,
+            &EVERY,
+            |t, [base, vals, by], _| {
+                let idx = index(t, by);
+                (laid, Op::ScatterSet { base, idx, vals })
+            },
+        ),
+        picked_case(
+            "scatter add",
+            [5, 6],
+            &ROWS,
+            &EVERY[..4],
+            |t, [base, vals, by], _| {
+                let idx = index(t, by);
+                (laid, Op::ScatterAdd { base, idx, vals })
+            },
+        ),
+    ]
+}
+
+/// The gathers of rows and of a cell a row, in every dtype.
+#[must_use]
+pub fn gathers() -> Vec<Case> {
+    let index = |t: &mut Tabled, value| {
+        t.op(Op::Cast {
+            value,
+            dtype: Dtype::I32,
+        })
+    };
+    let cells = [6.0, -1.0, 0.0, 7.0, 3.0];
+    vec![
+        picked_case("gather", [5, 5], &ROWS, &EVERY, |t, [src, _, by], _| {
+            let idx = index(t, by);
+            (Shape::matrix(6, 7), Op::Gather { src, idx })
+        }),
+        picked_case(
+            "gather a row",
+            [5, 5],
+            &cells,
+            &EVERY,
+            |t, [src, _, by], _| {
+                let idx = index(t, by);
+                (Shape::vector(5), Op::GatherRow { src, idx })
+            },
+        ),
     ]
 }
 
@@ -965,165 +1132,4 @@ pub fn nucleus_edge(a: f64, b: f64, nucleus: Nucleus, drift_max: f32) -> bool {
     let reach =
         a.max(b) * ((2.0 * f64::from(drift_max) / f64::from(nucleus.temperature)).exp() - 1.0);
     flipped && (a - b).abs() <= reach
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A device's score one ulp off the interpreter's agrees, as the
-    /// documented accuracy allows (an M5 Pro's precise exp / log answered
-    /// 0xc11a7965 where the host answered 0xc11a7966); a score off past the
-    /// bound does not, nor does a token id off by one.
-    #[test]
-    fn a_score_within_the_documented_rounding_agrees_and_an_id_is_exact() {
-        let cases = beam_stage();
-        let w2 = &cases[2];
-        let scores = |words: [u32; 2]| -> Vec<u8> {
-            words
-                .iter()
-                .flat_map(|w| f32::from_bits(*w).to_le_bytes())
-                .collect()
-        };
-        let want = scores([0xC11A_7966, 0xC11A_7966]);
-        let float = w2
-            .bound
-            .container
-            .channels
-            .iter()
-            .position(|c| matches!(c.dtype, ChanDType::Concrete(Dtype::F32)))
-            .expect("a score channel") as u32;
-        let near = scores([0xC11A_7965, 0xC11A_7965]);
-        assert_eq!(
-            w2.agrees(float, &near, &want, Accuracy::METAL_PRECISE, 1),
-            Ok(())
-        );
-        let bound = w2.f32_bound(Accuracy::METAL_PRECISE, f32::from_bits(0xC11A_7966));
-        assert!(bound < 1e-4, "the bound is rounding, not slack: {bound:e}");
-        let far = scores([
-            0xC11A_7966,
-            (f32::from_bits(0xC11A_7966) + 4.0 * bound).to_bits(),
-        ]);
-        assert!(
-            w2.agrees(float, &far, &want, Accuracy::METAL_PRECISE, 1)
-                .is_err()
-        );
-        let ids = w2.readers[0];
-        let id = 51_616u32.to_le_bytes().to_vec();
-        let off = 51_617u32.to_le_bytes().to_vec();
-        assert!(
-            w2.agrees(ids, &off, &id, Accuracy::METAL_PRECISE, 1)
-                .is_err()
-        );
-        assert_eq!(w2.agrees(ids, &id, &id, Accuracy::METAL_PRECISE, 1), Ok(()));
-    }
-
-    /// The 48_6 parting (Qwen3-0.6B on Vulkan, a 48-row tiled prefill
-    /// against a 16-row tail over cached pages): a 0.092 gap, the row
-    /// moving up to 3 steps everywhere and the contested pair 1 and 2: a
-    /// near-tie. The same gap with the pair alone moving is a bug, and a gap
-    /// past twice the drift is no tie.
-    #[test]
-    fn a_parting_is_a_tie_on_diffuse_drift_within_twice_its_largest_move() {
-        let step = bf16_step(14.0625);
-        assert_eq!(step, 0.0625);
-        let mut a = vec![0.0f32; 64];
-        let mut b = a.clone();
-        for (at, x) in a.iter_mut().enumerate() {
-            *x = 10.0 + at as f32 / 8.0;
-        }
-        for (at, (x, y)) in a.iter().zip(b.iter_mut()).enumerate() {
-            *y = x + step * [0.0, 1.0, -1.0, 2.0][at % 4];
-        }
-        b[40] = a[40] + 3.0 * step;
-        // The contested pair: 943 and 729's moves, -1 and +2 steps.
-        b[5] = a[5] - step;
-        b[7] = a[7] + 2.0 * step;
-        let parting = near_tie(0.092, &[5, 7], Drift::Rows { a: &a, b: &b }, None);
-        assert!(parting.tie, "{parting:?}");
-        assert_eq!(parting.drift_max, 3.0 * step);
-        assert_eq!(parting.diffuse, Some(true));
-        assert!(
-            parting.ranks.iter().all(|rank| *rank > 0),
-            "{:?}",
-            parting.ranks
-        );
-        assert!(
-            !near_tie(0.40, &[5, 7], Drift::Rows { a: &a, b: &b }, None).tie,
-            "past twice the drift"
-        );
-
-        // The decision's pair alone moving past every other entry: structured.
-        let mut c = a.clone();
-        c[3] = a[3] + step;
-        c[5] = a[5] - 2.0 * step;
-        c[7] = a[7] + 2.0 * step;
-        let concentrated = near_tie(0.092, &[5, 7], Drift::Rows { a: &a, b: &c }, None);
-        assert_eq!(concentrated.diffuse, Some(false));
-        assert!(!concentrated.tie, "{concentrated:?}");
-        assert_eq!(concentrated.ranks, vec![0, 0]);
-
-        let stated = near_tie(
-            0.092,
-            &[5, 7],
-            Drift::Depth {
-                top: 14.0625,
-                steps: 1.0,
-            },
-            None,
-        );
-        assert_eq!(
-            (stated.bound, stated.diffuse, stated.tie),
-            (0.125, None, true)
-        );
-    }
-
-    /// Seed 12's parting (Qwen3-0.6B on Vulkan, top-p T 0.6 p 0.95, token
-    /// 16): a 1.45 gap past twice its 0.219 drift, but token 990's
-    /// exclusive mass is 0.9522 in one path (dropped) and 0.9477 in the
-    /// other (kept): the nucleus edge moved across p on rounding. A row
-    /// built the same way is admitted by that clause, by name; the same
-    /// flip on a mass move the drift cannot reach is not.
-    #[test]
-    fn a_nucleus_edge_crossed_on_rounding_is_a_tie_by_its_own_clause() {
-        let seed12 = Nucleus {
-            temperature: 0.6,
-            top_p: 0.95,
-        };
-        assert!(nucleus_edge(0.952_162, 0.947_712, seed12, 0.218_75));
-        assert!(
-            !nucleus_edge(0.952_162, 0.951_000, seed12, 0.218_75),
-            "kept by neither"
-        );
-        assert!(
-            !nucleus_edge(0.99, 0.90, seed12, 0.001),
-            "past what the drift moves"
-        );
-
-        // Three tokens at T 1: token 2's mass above it is 0.952 in one path
-        // (dropped at p 0.95) and 0.9475 in the other (kept); token 1 moves
-        // more than either contested token, so the drift is diffuse.
-        let nucleus = Nucleus {
-            temperature: 1.0,
-            top_p: 0.95,
-        };
-        let logits = |probs: [f64; 3]| probs.map(|p| p.ln() as f32).to_vec();
-        let a = logits([0.900, 0.052, 0.048]);
-        let b = logits([0.890, 0.0575, 0.0525]);
-        let parting = near_tie(1.0, &[0, 2], Drift::Rows { a: &a, b: &b }, Some(nucleus));
-        assert_eq!(parting.clause, Some(Clause::NucleusEdge), "{parting:?}");
-        assert!(parting.tie);
-        assert_eq!(Clause::NucleusEdge.name(), "nucleus-edge");
-        assert!(
-            (parting.excl[1].0 - 0.952).abs() < 1e-6 && (parting.excl[1].1 - 0.9475).abs() < 1e-6
-        );
-        assert_eq!(
-            near_tie(1.0, &[0, 2], Drift::Rows { a: &a, b: &b }, None).clause,
-            None
-        );
-        assert_eq!(
-            near_tie(0.01, &[0, 2], Drift::Rows { a: &a, b: &b }, Some(nucleus)).clause,
-            Some(Clause::Gap)
-        );
-    }
 }

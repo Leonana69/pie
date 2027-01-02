@@ -20,6 +20,7 @@ pub mod driver;
 pub mod engine;
 pub mod error;
 pub mod extent;
+pub mod fill;
 pub mod fire;
 pub mod fit;
 pub mod frame;
@@ -27,21 +28,24 @@ pub mod guest_claims;
 pub mod host_memory;
 pub mod live;
 pub mod load;
-pub mod lora;
 pub mod memory;
 pub mod placement;
 pub mod ports;
 pub mod pressure;
 pub mod program;
 pub mod rates;
+pub mod reclaim;
 pub mod roofline;
 pub mod rs;
 pub mod runahead;
 pub mod shapes;
+pub mod silence;
+pub mod starting;
 pub mod transfer;
 pub mod wire;
+pub mod writes;
 
-pub use adapter::{AdapterPlane, AdapterRegistration};
+pub use adapter::{ADAPTER_IDS, AdapterPlane, AdapterRegistration, Adapters};
 pub use caps::{
     Capabilities, DeviceFacts, FireLimits, GuestCost, HostOp, HostOps, LibraryForms, MixedLanes,
     MixedRung, PoolFacts, stated_frames,
@@ -50,16 +54,17 @@ pub use channel::{ChannelId, ChannelRegistration, ChannelSeed, HostMirror, Regis
 pub use chunk::{
     ChunkFacts, ChunkRun, ChunkTable, Evacuation, Growth, Pinned, Reserved, ReservedRun,
     ResidentWeight, SegmentFacts, ShapeId, SlotCopy, SlotKind, SlotRole, SlotRun, SlotShape,
-    WeightAtom, WeightKind, WeightResidency, WeightShape, WeightUses, WindowedLayer,
+    WeightAtom, WeightKind, WeightResidency, WeightShape, WindowedLayer,
 };
 pub use driver::{DeviceDriver, DriverLoaded};
 pub use engine::{
-    BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
-    CompletionSink, DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites, Landing,
-    LandingSink, LaneFault, Peers, Pool, Prepared, ProgramCompile, Programs, SettledTokens,
-    StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
+    CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, DeviceAnswer,
+    DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites, Landing, LandingSink, LaneFault,
+    LostBy, Peers, Pool, Prepared, ProgramCompile, Programs, SettledTokens, StepDone, StepOutcome,
+    Tiers, WeightCache, device_ended, note_device_ended,
 };
-pub use error::{Error, REQUEST_REFUSED, Result, UNSERVED};
+pub use error::{DEVICE_LOST, Error, REQUEST_REFUSED, Result, UNSERVED, device_lost};
+pub use fill::Fill;
 pub use fire::{
     Attachment, FireId, FireTicket, FoldLen, FrameId, FrameSubmission, FrameTicket, KvDelta, Lane,
     LaneReadout, LaneRecord, LaneReplay, ListKind, Mask, Masking, Readout, ReplayBound, ReplayPast,
@@ -71,9 +76,9 @@ pub use load::{
 };
 pub use memory::SAFETY_FLOOR_BYTES;
 pub use program::{
-    BindExtents, BoundInstance, FireFacts, FirePair, Footprint, GuestState, GuestTerm,
-    InstanceBinding, InstanceId, LaidLanes, ProgramFacts, ProgramId, ProgramRegistration,
-    ReadoutFacts, ReadoutLanding, Rebind, RingFacts, RingSlots, ScratchPlace,
+    BindExtents, BoundInstance, Footprint, GuestState, InstanceBinding, InstanceId, ProgramFacts,
+    ProgramId, ProgramRegistration, ReadoutFacts, ReadoutLanding, RingFacts, RingSlots,
+    ScratchPlace,
 };
 pub use shapes::{
     Attachments, FireShape, StatedSteps, StepComposition, StepFacts, StepGap, StepKind, StepRules,
@@ -81,5 +86,4 @@ pub use shapes::{
 };
 pub use transfer::{
     DeviceReach, KvCopy, KvHandle, KvLayout, KvLayoutKind, KvMove, KvRegion, MemoryDomain,
-    StateCopy, StateMove,
 };

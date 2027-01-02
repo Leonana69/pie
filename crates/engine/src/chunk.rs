@@ -26,8 +26,8 @@ use crate::transfer::MemoryDomain;
 mod weight;
 
 pub use weight::{
-    ResidentWeight, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape, WeightUses,
-    holds_whole, routed_experts,
+    ResidentWeight, WeightAtom, WeightKind, WeightResidency, WeightShape, holds_whole,
+    routed_experts,
 };
 
 /// A slot shape, by its place in [`ChunkFacts::shapes`]' ids.
@@ -37,18 +37,49 @@ pub use weight::{
 #[serde(transparent)]
 pub struct ShapeId(pub u32);
 
-/// Test builds (`test-slot-fill`): byte ranges `(offset, len)` of the pool
-/// the runtime gave back, a slot no holder keeps any more once the last fire
-/// that touched it retired. An engine that takes the queue
-/// ([`crate::Engine::poison_queue`]) fills each with a pattern every float
-/// width reads as NaN before its next verb runs: ordered after the slot's
-/// last owner and before anything its next owner writes or reads there, so
-/// a fire that reads a cell no one wrote since gets NaN, not a stale value.
-pub type PoisonQueue = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
-
 impl std::fmt::Display for ShapeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// The room a pool has for one pass of a guest's that reads a value another
+/// of its passes made and answers its host one ([`ChunkFacts::pass_room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassRoom {
+    pub chunk_bytes: u64,
+    /// The most adjacent chunks one item lies in.
+    pub run_chunks: u32,
+    /// Every chunk guests may ever take.
+    pub chunks: u32,
+}
+
+impl PassRoom {
+    /// The chunks of `chunk` bytes such a pass holds, `read` bytes of a value
+    /// read and `made` answered: the read value's ring, two cells, and a
+    /// chunk of what small rings and tables stay open; and what its bind
+    /// asks, each part in chunks of its own: the one cell the answer leaves
+    /// by, a value of it in scratch, its tables, and its other rings.
+    #[must_use]
+    pub fn takes(chunk: u64, read: u64, made: u64) -> u64 {
+        let chunk = chunk.max(1);
+        read.saturating_mul(2).div_ceil(chunk) + 1 + 2 * made.div_ceil(chunk) + 2
+    }
+
+    /// Whether the pool ever holds it: what the pass reads and what it makes
+    /// in one run each, and both beside the rest.
+    #[must_use]
+    pub fn holds(&self, read: u64, made: u64) -> bool {
+        let run = Self::run(self.chunk_bytes, read, made);
+        run <= u64::from(self.run_chunks.min(self.chunks))
+            && Self::takes(self.chunk_bytes, read, made) <= u64::from(self.chunks)
+    }
+
+    /// The most adjacent chunks of `chunk` bytes one of its values takes: the
+    /// read value's ring of two cells, or the one the answer leaves by.
+    #[must_use]
+    pub fn run(chunk: u64, read: u64, made: u64) -> u64 {
+        (read.saturating_mul(2).max(made)).div_ceil(chunk.max(1))
     }
 }
 
@@ -66,6 +97,11 @@ pub struct ChunkFacts {
     /// one buffer the engine binds, chunk 0 the first's. 0: a segment's.
     #[serde(default)]
     pub run_chunks: u32,
+    /// The room one guest pass has, where the engine lays what the pass
+    /// answers its host in this pool. `None`: it lies elsewhere, and nothing
+    /// here bounds it.
+    #[serde(default)]
+    pub pass_room: Option<PassRoom>,
     pub segments: SegmentFacts,
     /// Chunks the runtime never hands out, lowest ids first; chunk 0 is
     /// always [`Reserved::Null`].
@@ -129,8 +165,9 @@ pub struct ChunkFacts {
     /// chunk stated.
     #[serde(default)]
     pub held_bytes: u64,
-    /// The chunks the rows of the widest fire the load states take: what a
-    /// pool that holds its weights whole keeps beside them
+    /// The chunks the rows of the widest fire the load states take, or one
+    /// request's whole sequence where that is less: what a pool that holds
+    /// its weights whole keeps beside them
     /// ([`holds_whole`]). Zero, the default, where the engine states none:
     /// one chunk is kept.
     #[serde(default)]
@@ -146,15 +183,12 @@ pub struct ChunkFacts {
     /// not from the load: the engine backs its own activation carve before
     /// a fire, and the runtime backs a span segment
     /// ([`crate::Engine::commit_span`]) before it opens any chunk there for
-    /// state (lent by a lowered rung), giving it back
-    /// ([`crate::Engine::release_span`]) once no state chunk is open there
-    /// and no rung lends it. Where a mapped heap is resident whether touched
+    /// state (lent by a lowered rung). Where a mapped heap is resident whether touched
     /// or not (Metal). `false`: the whole span is backed from the load.
     #[serde(default)]
     pub span_backed_on_demand: bool,
     /// The chunks from the range's end a rung's activation may take as the
-    /// engine stands, the guest term of its fires included
-    /// ([`crate::GuestTerm`]). `None`: nothing of the engine's own bounds
+    /// engine stands. `None`: nothing of the engine's own bounds
     /// it, and the activation may take every chunk state can move out of.
     /// The runtime sets aside no rung whose activation with the term is
     /// over it (fires are cut to the widest rung under it), and reads it
@@ -939,6 +973,24 @@ impl ChunkFacts {
                 self.record_bytes
             ));
         }
+        // Rings in pieces of their own: what the record holds past them lies
+        // in a state shape, and is a recurrent state's.
+        let fixed = |role| {
+            let of = |s: &&SlotShape| s.role == role && matches!(s.kind, SlotKind::Fixed { .. });
+            self.shapes.iter().find(of)
+        };
+        if self.record_bytes > self.ring_bytes()
+            && fixed(SlotRole::State).is_none()
+            && let Some(ring) = fixed(SlotRole::Ring)
+        {
+            return invalid(format!(
+                "the record's {} bytes run past its rings' {} in shape {}, and no state shape \
+                 holds the rest: what a ring's pieces leave empty is no state",
+                self.record_bytes,
+                self.ring_bytes(),
+                ring.id
+            ));
+        }
         if self.windowed.is_empty()
             && let Some(ring) = self.shapes.iter().find(|s| s.role == SlotRole::Ring)
         {
@@ -1145,9 +1197,28 @@ pub fn fit(
 #[cfg(test)]
 mod tests {
     use super::{
-        ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
-        SlotShape, WindowedLayer,
+        ChunkFacts, Growth, PassRoom, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind,
+        SlotRole, SlotShape, WindowedLayer,
     };
+
+    /// What a pass reads lies in one run as what it makes does, its ring of two
+    /// cells: a pool of runs of 65 chunks holds no clip whose noise takes 33,
+    /// though the pool has the room and its pixels lie in a run.
+    #[test]
+    fn a_pass_s_read_ring_lies_in_one_run() {
+        let room = |run_chunks| PassRoom {
+            chunk_bytes: 4096,
+            run_chunks,
+            chunks: 427,
+        };
+        let (noise, pixels) = (33 * 4096, 31 * 4096);
+        assert!(!room(65).holds(noise, pixels));
+        assert!(room(66).holds(noise, pixels));
+        assert!(room(65).holds(noise - 2048, pixels));
+        assert!(room(65).holds(0, 65 * 4096) && !room(65).holds(0, 66 * 4096));
+        // and past the pool's own room it is refused whatever a run is
+        assert!(!room(427).holds(200 * 4096, pixels));
+    }
 
     /// A pool of 11 chunks of 4 KiB in one segment: chunk 0 null, a kv
     /// list of 16 tokens a slot.
@@ -1238,6 +1309,25 @@ mod tests {
         let mut no_layer = windowed();
         no_layer.windowed.clear();
         refused(no_layer, "states no windowed layer");
+    }
+
+    #[test]
+    fn what_a_ring_s_pieces_leave_empty_is_no_state() {
+        let mut facts = windowed();
+        facts.shapes.push(SlotShape {
+            id: ShapeId(10),
+            kind: SlotKind::Fixed { pieces: 4 },
+            slot_bytes: 4096,
+            slots_per_chunk: 1,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role: SlotRole::Ring,
+        });
+        assert!(facts.validate().is_ok(), "{:?}", facts.validate());
+        facts.record_bytes = 4 * 4096;
+        let said = facts.validate().unwrap_err().to_string();
+        assert!(said.contains("no state shape holds the rest"), "{said}");
     }
 
     #[test]

@@ -5,11 +5,12 @@ use std::sync::Arc;
 use backend_gpu::error::{Fault, Result};
 
 use super::ctx::{Context, Core};
+use super::making::{Ask, Making};
 
 pub struct Pipeline {
     pub name: &'static str,
 
-    pub(crate) pipeline: wgpu::ComputePipeline,
+    pipeline: Making,
     pub(crate) layout: wgpu::BindGroupLayout,
 
     pub bindings: u32,
@@ -33,6 +34,9 @@ pub struct Pipeline {
     /// view's offset is counted in ([`Rebased`]).
     pub stride: Vec<u32>,
 
+    /// The element each storage binding reads.
+    pub elements: &'static [(&'static str, backend_gpu::kernels_slang::Element)],
+
     /// This kernel's module with each storage binding read from an element
     /// offset ([`Rebased`]): built by the load's bind walk where one of its
     /// dispatches binds a window of a value past the value's first aligned
@@ -45,6 +49,22 @@ pub struct Pipeline {
     file: &'static str,
 }
 
+impl Pipeline {
+    /// The pipeline a dispatch sets, its twin's where it binds `rebased`:
+    /// waited for where the tab still makes it, and refused by name.
+    pub(crate) fn made<'a>(
+        &'a self,
+        rebased: Option<&'a Rebased>,
+    ) -> Result<&'a wgpu::ComputePipeline> {
+        let making = rebased.map_or(&self.pipeline, |rebased| &rebased.pipeline);
+        making.made().map_err(|why| Fault::Shader {
+            file: self.file,
+            entrypoint: self.name,
+            why,
+        })
+    }
+}
+
 /// A kernel's twin reading each storage binding `b` from element
 /// `pie_rebase[b]` of the view bound: a window of a value (a class region's
 /// rows of it, from the region's row offset) binds the value from its first
@@ -53,7 +73,7 @@ pub struct Pipeline {
 /// starts at, never a copy of its rows (a WebGPU view starts only at the
 /// device's storage offset alignment).
 pub struct Rebased {
-    pub(crate) pipeline: wgpu::ComputePipeline,
+    pipeline: Making,
     pub(crate) layout: wgpu::BindGroupLayout,
     /// The binding of the offsets' uniform block, past the kernel's own.
     pub binding: u32,
@@ -61,7 +81,8 @@ pub struct Rebased {
     pub bytes: u32,
 }
 
-struct Declared {
+#[derive(Clone)]
+pub(super) struct Declared {
     bindings: u32,
     used: Vec<bool>,
     /// The storage buffers `main` reaches, which the pipeline's layout
@@ -73,20 +94,33 @@ struct Declared {
     uniform: Option<u32>,
     push_bytes: u32,
     local: [u32; 3],
+    /// The workgroup memory `main` reaches, as WebGPU counts it: each
+    /// variable's bytes rounded up to 16.
+    shared: u32,
     stride: Vec<u32>,
     /// Each storage binding's variable name, by binding.
     names: Vec<Option<String>>,
 }
 
-/// Slang's WGSL with its `enable subgroups;` dropped: Naga refuses the
-/// directive (gfx-rs/wgpu#5555) and takes the subgroup builtins under the
-/// device's `SUBGROUP` feature instead. A browser's Tint needs it, so the
-/// module keeps it everywhere else.
+/// Slang's WGSL with its `enable subgroups;` dropped: Naga, which every module
+/// is read by, refuses the directive (gfx-rs/wgpu#5555) and takes the subgroup
+/// builtins under the device's `SUBGROUP` feature instead. A browser's own
+/// compiler needs it: [`handed`] states it again there.
 fn without_subgroup_enable(wgsl: &str) -> String {
     wgsl.lines()
         .filter(|line| line.trim() != "enable subgroups;")
         .flat_map(|line| [line, "\n"])
         .collect()
+}
+
+/// `wgsl` as the device's compiler takes it: in a browser, a module that calls
+/// a subgroup builtin asks for them first (WGSL's directives come before all
+/// else).
+pub(super) fn handed(wgsl: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_arch = "wasm32") && wgsl.contains("subgroup") {
+        return format!("enable subgroups;\n{wgsl}").into();
+    }
+    wgsl.into()
 }
 
 fn promote_storage(wgsl: &str) -> String {
@@ -133,7 +167,11 @@ fn reflect(wgsl: &str) -> std::result::Result<Declared, String> {
     let (mut own, mut pool) = (0u32, 0u32);
     let mut uniform = None;
     let mut push_bytes = 0u32;
+    let mut shared = 0u32;
     for (handle, var) in module.global_variables.iter() {
+        if var.space == naga::AddressSpace::WorkGroup && !reached[handle].is_empty() {
+            shared += (module.types[var.ty].inner.size(module.to_ctx())).next_multiple_of(16);
+        }
         let Some(binding) = &var.binding else {
             continue;
         };
@@ -213,6 +251,7 @@ fn reflect(wgsl: &str) -> std::result::Result<Declared, String> {
         uniform,
         push_bytes,
         local: entry.workgroup_size,
+        shared,
         stride,
         names,
     })
@@ -552,26 +591,7 @@ pub struct Pipelines {
     binds: RefCell<BindCache>,
     /// One layout for every kernel that declares the same bindings.
     layouts: RefCell<HashMap<LayoutKey, wgpu::BindGroupLayout>>,
-    bind_hits: Cell<u64>,
     bind_misses: Cell<u64>,
-}
-
-static BIND_TRAFFIC: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-#[must_use]
-pub fn bind_traffic() -> (u64, u64) {
-    (
-        BIND_TRAFFIC[0].load(std::sync::atomic::Ordering::Relaxed),
-        BIND_TRAFFIC[1].load(std::sync::atomic::Ordering::Relaxed),
-    )
-}
-
-pub(crate) fn reset_bind_traffic() {
-    BIND_TRAFFIC[0].store(0, std::sync::atomic::Ordering::Relaxed);
-    BIND_TRAFFIC[1].store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl std::fmt::Debug for Pipelines {
@@ -603,10 +623,32 @@ impl Pipelines {
     }
 
     /// Holds kernel `key` of `file` to the storage buffers `device` binds a
-    /// shader stage, both counts read from the module it is compiled from.
+    /// shader stage, the memory it gives a workgroup and the lanes its
+    /// subgroups hold, every count read from the module it is compiled from.
     pub fn hold(device: &Context, file: &'static str, key: &'static str) -> Result<()> {
-        let (own, pool) = storage(file, key, device.core().one_segment())?;
-        backend_gpu::storage_buffers(key, own, pool, device.storage_buffers())
+        let core = device.core();
+        let declared = declared(file, key, core.one_segment())?;
+        core.declared
+            .lock()
+            .expect("declared lock poisoned")
+            .insert(key, declared.clone());
+        held(device.core(), key, &declared)?;
+        holds_lanes(device.core(), key).map_err(|why| Fault::Shader {
+            file,
+            entrypoint: key,
+            why: why.to_string(),
+        })
+    }
+
+    /// Every pipeline asked for so far made, or the first refused, by name.
+    pub fn land(&self) -> Result<()> {
+        for pipeline in self.built.borrow().values() {
+            pipeline.made(None)?;
+            if let Some(rebased) = pipeline.rebased.get() {
+                pipeline.made(Some(rebased))?;
+            }
+        }
+        Ok(())
     }
 
     /// The bind groups made so far: each cache miss
@@ -614,11 +656,6 @@ impl Pipelines {
     #[must_use]
     pub fn bound(&self) -> u64 {
         self.bind_misses.get()
-    }
-
-    #[must_use]
-    pub fn bind_traffic(&self) -> (u64, u64) {
-        (self.bind_hits.get(), self.bind_misses.get())
     }
 
     /// The bind group of `pipeline` over `views`, its uniform the frames'
@@ -637,12 +674,9 @@ impl Pipelines {
         let layout = rebased.map_or(&pipeline.layout, |rebased| &rebased.layout);
         let hash = bind_hash(layout, views, uniform_bytes);
         if let Some(group) = self.binds.borrow().get(hash, layout, views, uniform_bytes) {
-            self.bind_hits.set(self.bind_hits.get() + 1);
-            BIND_TRAFFIC[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(group.clone());
         }
         self.bind_misses.set(self.bind_misses.get() + 1);
-        BIND_TRAFFIC[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let group = group_of(core, pipeline, views, uniform_bytes, rebased)?;
         self.binds
             .borrow_mut()
@@ -783,45 +817,32 @@ fn module(file: &'static str, key: &'static str, one: bool) -> Result<String> {
 /// then the pool segments beside them. Only what `main` reaches counts, as
 /// only that is in the pipeline's layout.
 pub fn storage(file: &'static str, key: &'static str, one: bool) -> Result<(u32, u32)> {
-    let declared = reflect(&module(file, key, one)?).map_err(|why| Fault::Shader {
-        file,
-        entrypoint: key,
-        why,
-    })?;
+    let declared = declared(file, key, one)?;
     Ok((declared.own, declared.pool))
 }
 
-fn descriptor<'a>(
-    name: &'static str,
-    module: &'a wgpu::ShaderModule,
-    layout: &'a wgpu::PipelineLayout,
-) -> wgpu::ComputePipelineDescriptor<'a> {
-    wgpu::ComputePipelineDescriptor {
-        label: Some(name),
-        layout: Some(layout),
-        module,
-        entry_point: Some("main"),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
-    }
+fn declared(file: &'static str, key: &'static str, one: bool) -> Result<Declared> {
+    reflect(&module(file, key, one)?).map_err(|why| Fault::Shader {
+        file,
+        entrypoint: key,
+        why,
+    })
 }
 
-fn compile(
-    core: &Arc<Core>,
-    name: &'static str,
-    wgsl: &str,
-    layout: &wgpu::PipelineLayout,
-) -> std::result::Result<wgpu::ComputePipeline, String> {
-    crate::guest::validated(core, "create_compute_pipeline", || {
-        let module = core
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)),
-            });
-        core.device
-            .create_compute_pipeline(&descriptor(name, &module, layout))
-    })
+/// Refuses kernel `name` where it binds more storage buffers, or takes more
+/// workgroup memory, than the adapter's limits.
+fn held(core: &Core, name: &str, declared: &Declared) -> Result<()> {
+    backend_gpu::storage_buffers(
+        name,
+        declared.own,
+        declared.pool,
+        core.limits.max_storage_buffers_per_shader_stage,
+    )?;
+    backend_gpu::workgroup_memory(
+        name,
+        declared.shared,
+        core.limits.max_compute_workgroup_storage_size,
+    )
 }
 
 /// The bind group layout of a kernel as `declared`: each storage buffer
@@ -903,6 +924,16 @@ fn made_layout(
         })
 }
 
+/// Refuses kernel `key` where its folds count on wider subgroups than the
+/// adapter runs (none without the feature).
+fn holds_lanes(
+    core: &Core,
+    key: &'static str,
+) -> std::result::Result<(), backend_gpu::kernels_slang::Error> {
+    let target = backend_gpu::kernels_slang::Target::Wgsl;
+    backend_gpu::kernels_slang::holds_lanes(target, key, core.subgroup_min.unwrap_or(0))
+}
+
 fn build(
     core: &Arc<Core>,
     layouts: &RefCell<HashMap<LayoutKey, wgpu::BindGroupLayout>>,
@@ -915,16 +946,19 @@ fn build(
         entrypoint: name,
         why,
     };
-    let declared = reflect(&wgsl).map_err(shader)?;
+    let hold = (core.declared.lock())
+        .expect("declared lock poisoned")
+        .remove(name);
+    let declared = hold.map_or_else(|| reflect(&wgsl), Ok).map_err(shader)?;
+    let elements = holds_lanes(core, name)
+        .and_then(|()| {
+            backend_gpu::kernels_slang::elements(backend_gpu::kernels_slang::Target::Wgsl, name)
+        })
+        .map_err(|why| shader(why.to_string()))?;
     // Every kernel is held here, at the latest: one the adapter cannot
-    // bind is refused by its counts, not as a pipeline that failed to
+    // run is refused by its counts, not as a pipeline that failed to
     // validate.
-    backend_gpu::storage_buffers(
-        name,
-        declared.own,
-        declared.pool,
-        core.limits.max_storage_buffers_per_shader_stage,
-    )?;
+    held(core, name, &declared)?;
     let (pipeline, layout) =
         pipeline_of(core, layouts, name, &declared, None, &wgsl).map_err(shader)?;
     Ok(Pipeline {
@@ -939,6 +973,7 @@ fn build(
         local: declared.local,
         one_segment: core.one_segment(),
         stride: declared.stride,
+        elements,
         rebased: std::sync::OnceLock::new(),
         wgsl,
         file,
@@ -954,7 +989,7 @@ fn pipeline_of(
     declared: &Declared,
     rebase: Option<u32>,
     wgsl: &str,
-) -> std::result::Result<(wgpu::ComputePipeline, wgpu::BindGroupLayout), String> {
+) -> std::result::Result<(Making, wgpu::BindGroupLayout), String> {
     let layout = bind_layout(core, layouts, name, declared, rebase);
     let pipelined = core
         .device
@@ -963,8 +998,20 @@ fn pipeline_of(
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-    let pipeline = compile(core, name, wgsl, &pipelined)?;
-    Ok((pipeline, layout))
+    let pipeline = Making::start(
+        core,
+        Ask {
+            label: name,
+            wgsl: handed(wgsl),
+            layout: &pipelined,
+            entry: "main",
+            urgent: true,
+        },
+    );
+    match pipeline.landed() {
+        Some(Err(why)) => Err(why.clone()),
+        _ => Ok((pipeline, layout)),
+    }
 }
 
 /// `pipeline`'s rebased twin ([`Rebased`]): its module with every storage

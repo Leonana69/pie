@@ -237,10 +237,6 @@ pub const NO_REGION: u32 = u32::MAX;
 /// The slab rocBLAS's calls run on ([`Ctx::blas_workspace`]).
 const BLAS_WORKSPACE: &str = "linear.rocblas_workspace";
 
-/// The tickets a stream holds ([`Ctx::tickets`]): every launch that draws
-/// them asks for this many, so one laid slab serves every one.
-pub const TICKETS: u32 = 1 << 16;
-
 #[cfg(feature = "rocm")]
 pub const SHARED_REGION: u32 = u32::MAX - 1;
 
@@ -402,6 +398,10 @@ impl Ctx {
 
     pub fn blas(&self, op: &'static str) -> Result<*mut c_void, Error> {
         if self.blas.is_null() {
+            // (a test's size-only walk multiplies nothing)
+            if cfg!(test) && crate::kernels_cuda::sizing::active() {
+                return Ok(self.blas);
+            }
             return Err(refuse(op, "this context carries no rocBLAS handle"));
         }
         Ok(self.blas)
@@ -605,6 +605,12 @@ impl Ctx {
         launch: Launch,
         args: &[ArgValue],
     ) -> Result<(), Error> {
+        // (a launch of a carried unit, which this box has no hiprtc to
+        // compile, is named and no more)
+        if crate::kernels_cuda::jit::device::cardless() {
+            crate::kernels_cuda::sizing::counted();
+            return Ok(());
+        }
         let resolved = match kernel.resolve() {
             Ok(resolved) => resolved,
             Err(why) => return Err(unfireable(op, kernel, &why)),

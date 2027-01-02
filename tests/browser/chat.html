@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>pie: a chat by its driver's name</title>
-<p>The boot config mounts a driver at the route <code>/</code> (<code>routes: { "/": { driver, args } }</code>, as <code>[routes]</code> is for <code>pie serve</code>): the worker fetches it alone (its log names each driver it fetches), and every path but <code>/_pie/*</code> is served by it. A name of no driver is refused with the list of them.</p>
+<p>The boot config mounts a driver at the route <code>/</code> (<code>routes: { "/": { driver, args } }</code>, as <code>[routes]</code> is for <code>pie-server</code>): the worker fetches it alone (its log names each driver it fetches), and every path but <code>/_pie/*</code> is served by it. A name of no driver is refused with the list of them.</p>
 <pre id="out"></pre>
 <script type="module">
   import { Server, load } from "../../packages/javascript/server-web/dist/pie.mjs";
@@ -16,7 +16,7 @@
   // Route overrides; the model states its own chat format in its meta.
   const args = JSON.parse(params.get("route_args") ?? '{}');
   const config = (named) => {
-    const config = { budget_device: "2GiB", measure: params.get("measure") !== "false", routes: { "/": { driver: named, args } } };
+    const config = { budget_device: "2GiB", measure: params.get("measure") === "true", routes: { "/": { driver: named, args } } };
     // `arch` and `args` (JSON): the architecture the artifact was imported
     // for; `packages` (JSON): the poem files it is served over.
     if (params.get("arch")) config.arch = params.get("arch");
@@ -42,14 +42,24 @@
       max_tokens: 4,
       chat_template_kwargs: { enable_thinking: false },
     };
-    const { status, body: answer } = await client.serve("/v1/chat/completions", {
-      headers: { "content-type": "application/json" },
-      body,
-    });
-    const reply = new TextDecoder().decode(answer);
+    const ask = async () => {
+      const { status, body: answer } = await client.serve("/v1/chat/completions", {
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      return { status, reply: new TextDecoder().decode(answer) };
+    };
+    const { status, reply } = await ask();
     if (status !== 200) throw new Error(`status ${status}: ${reply}`);
     log(`reply: ${reply}`);
     if (!reply.includes("chat.completion")) throw new Error("the reply is no chat completion");
+
+    const { lost } = server;
+    await window.__pie_end_gpu();
+    log(`lost: ${await lost}`);
+    const after = await ask();
+    log(`after: ${after.status} ${after.reply}`);
+    if (after.status !== 501 || !after.reply.includes("reload the page")) throw new Error("a chat after the loss is not told to reload");
 
     await server.shutdown();
     log("ok");

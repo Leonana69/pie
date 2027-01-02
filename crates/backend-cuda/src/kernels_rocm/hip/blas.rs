@@ -166,6 +166,9 @@ const BETA: f32 = 0.0;
 /// # Safety
 /// `handle` must be a live rocBLAS handle and `stream` a live HIP stream.
 pub unsafe fn bind(handle: Blas, stream: sys::Stream) -> Result<(), Refused> {
+    if crate::kernels_cuda::jit::device::cardless() {
+        return Ok(());
+    }
     let blas = blas("rocblas_set_stream")?;
     // SAFETY: the caller guarantees `handle` and `stream` are live.
     answered("rocblas_set_stream", unsafe {
@@ -192,6 +195,10 @@ pub unsafe fn gemm(
     workspace: &mut Workspace<'_>,
 ) -> Result<(), crate::kernels_cuda::Error> {
     const CALL: &str = "rocblas_gemm_ex";
+    if crate::kernels_cuda::jit::device::cardless() {
+        crate::kernels_cuda::sizing::counted();
+        return workspace(WORKSPACE_LEAST).map(|_| ());
+    }
     let blas = blas(CALL)?;
     // SAFETY: `ALPHA` and `BETA` are statics rocBLAS reads as host f32 scalars;
     // the caller guarantees `handle` is live and each operand covers its shape.
@@ -247,6 +254,10 @@ pub unsafe fn gemm_strided(
     workspace: &mut Workspace<'_>,
 ) -> Result<(), crate::kernels_cuda::Error> {
     const CALL: &str = "rocblas_gemm_strided_batched_ex";
+    if crate::kernels_cuda::jit::device::cardless() {
+        crate::kernels_cuda::sizing::counted();
+        return workspace(WORKSPACE_LEAST).map(|_| ());
+    }
     let blas = blas(CALL)?;
     // SAFETY: as in [`gemm`], for each of the `batch` problems the caller
     // guarantees lie at the given strides.
@@ -307,6 +318,10 @@ pub unsafe fn gemm_batched(
     workspace: &mut Workspace<'_>,
 ) -> Result<(), crate::kernels_cuda::Error> {
     const CALL: &str = "rocblas_gemm_batched_ex";
+    if crate::kernels_cuda::jit::device::cardless() {
+        crate::kernels_cuda::sizing::counted();
+        return workspace(WORKSPACE_LEAST).map(|_| ());
+    }
     let blas = blas(CALL)?;
     // SAFETY: as in [`gemm`]; the caller guarantees each operand's array holds
     // `batch` live device addresses.
@@ -341,31 +356,4 @@ pub unsafe fn gemm_batched(
     };
     // SAFETY: the caller guarantees `handle` is live and bound.
     unsafe { with_workspace(blas, handle, CALL, workspace, &run) }
-}
-
-/// A rocBLAS handle owned by its creator, destroyed on drop.
-pub struct Handle(Blas);
-
-impl Handle {
-    pub fn new() -> Result<Self, Refused> {
-        const CALL: &str = "rocblas_create_handle";
-        let mut handle: Blas = core::ptr::null_mut();
-        // SAFETY: `handle` is the live local rocBLAS writes the new handle to.
-        answered(CALL, unsafe { create(&raw mut handle) })?;
-        Ok(Self(handle))
-    }
-
-    #[must_use]
-    pub fn raw(&self) -> Blas {
-        self.0
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if let Ok(blas) = sys::rocblas() {
-            // SAFETY: the handle came from `rocblas_create_handle`, destroyed once.
-            unsafe { (blas.rocblas_destroy_handle)(self.0) };
-        }
-    }
 }

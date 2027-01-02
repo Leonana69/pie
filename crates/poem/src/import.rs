@@ -1,19 +1,18 @@
 pub mod format;
 mod int4;
+pub mod lay;
 pub mod layout;
 
 use layout::{Plane, Scheme};
 
 use crate::{Dtype, Platform, Split, Weight};
 use checkpoint::contract::{
-    BiasBy, Expr, ModelContract, ScaleFactor, Scales, TensorContract, TensorType,
+    BiasBy, Expr, ModelContract, ScaleFactor, Scales, TensorContract, TensorType, UnaryOp,
 };
-use checkpoint::file::serve::JOINED_KEY;
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
     TILED_BAND,
 };
-use ztensor::format::cbor::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -25,6 +24,9 @@ pub enum Error {
     /// A weight's file states no scale for the activations it is read
     /// against (that plane named), and the deployment quantizes them.
     Unscaled(String),
+
+    /// What an importer refuses a release with, in its own words.
+    Said(String),
 
     Illegible {
         name: String,
@@ -63,6 +65,7 @@ impl std::fmt::Display for Error {
                 "`{name}`: this checkpoint is stated in terms no reader here \
                  can name ({detail})"
             ),
+            Self::Said(why) => write!(f, "{why}"),
             Self::Incompatible { name, stored, want } => write!(
                 f,
                 "`{name}` is stored {stored:?} and this model wants {want:?}; \
@@ -451,27 +454,29 @@ impl<'a> Builder<'a> {
     /// `w` lands columns `start .. start + len` of the checkpoint's tensor
     /// `from`, its last axis. A raw tensor is sliced; MLX affine codes are
     /// read by naming their planes, each sliced over the same columns: the
-    /// words, the scales and the biases, a range that keeps whole groups.
+    /// words, the scales and the biases, a range that keeps whole groups, of
+    /// a row `row` columns wide.
     pub fn read_columns(
         &mut self,
         w: &Weight,
         from: impl Into<String>,
         start: i64,
         len: i64,
+        row: Option<i64>,
     ) -> Result<(), Error> {
         let w = &self.laid(w);
         let from = from.into();
-        if recorded(|| format!("read_columns {w:?} {from:?} {start} {len}")) {
+        if recorded(|| format!("read_columns {w:?} {from:?} {start} {len} {row:?}")) {
             return Ok(());
         }
         self.whole_checkpoint(w)?;
-        if !stored_mlx_codes(self.src, &from)? || matches!(encoding(w.dtype), Encoding::Raw(_)) {
+        if !stored_mlx_codes(self.src, &from)? {
             let axis = column_axis(self.src, &from)?;
             let read = computed(self.src, w, Expr::src(from).slice(axis, start, len))?;
             self.tensors.extend(read);
             return Ok(());
         }
-        let read = affine_columns(self.src, w, &from, start, len)?;
+        let read = affine_columns(self.src, w, &from, start, len, row)?;
         self.tensors.extend(read);
         Ok(())
     }
@@ -719,7 +724,21 @@ impl<'a> Builder<'a> {
             .filter(|(codes, _)| read.contains(codes.as_str()))
             .collect();
         let src = self.src;
+        // Two weights may read one leg (keys and values of one projection),
+        // each stating what it is widened through: stated alike, it is one.
+        let mut internal: std::collections::HashMap<String, TensorContract> =
+            std::collections::HashMap::new();
         let tensors = (self.tensors.into_iter())
+            .filter(|t| {
+                t.visibility.is_public()
+                    || match internal.entry(t.name.clone()) {
+                        std::collections::hash_map::Entry::Occupied(held) => held.get() != t,
+                        std::collections::hash_map::Entry::Vacant(free) => {
+                            free.insert(t.clone());
+                            true
+                        }
+                    }
+            })
             .map(|mut t| {
                 t.expr = laid_back(t.expr, src)?;
                 Ok(t)
@@ -728,7 +747,6 @@ impl<'a> Builder<'a> {
         Ok(ModelContract {
             alignment: ALIGNMENT,
             tensors,
-            groups: Vec::new(),
             factors,
         })
     }
@@ -794,31 +812,56 @@ pub fn own_contract(
     Ok(contract)
 }
 
-/// `join` as the weight it makes states it in an artifact ([`JOINED_KEY`]).
+/// Of `joins`, those the artifact `src` stores: each one it holds whole; and
+/// where it holds one's legs only in part (legs of unlike formats are not
+/// stored as one), the runs of the others it holds joined, told by the name
+/// such a run goes by ([`crate::Join::name_of`]).
 #[must_use]
-pub fn stating_join(join: &crate::Join) -> Value {
-    let legs = join.legs.iter().map(|leg| Value::Text(leg.clone()));
-    let legs = (Value::Text("legs".into()), Value::Array(legs.collect()));
-    let axis = (Value::Text("axis".into()), Value::Uint(join.axis.into()));
-    Value::Map(vec![legs, axis])
+pub fn joins_in(joins: &[crate::Join], src: &ztensor::Source) -> Vec<crate::Join> {
+    let mut held = Vec::new();
+    for join in joins {
+        if src.get(&join.name).is_some() {
+            held.push(join.clone());
+            continue;
+        }
+        let lacked: Vec<&str> = (join.legs.iter().map(String::as_str))
+            .filter(|leg| src.get(leg).is_none())
+            .collect();
+        let mut at = 0;
+        while at + 1 < lacked.len() {
+            let run = (at + 2..=lacked.len()).rev().find_map(|end| {
+                let legs = &lacked[at..end];
+                let name = (names_of(legs).into_iter()).find(|name| src.get(name).is_some())?;
+                Some((name, end))
+            });
+            let Some((name, end)) = run else {
+                at += 1;
+                continue;
+            };
+            held.push(crate::Join {
+                name,
+                legs: lacked[at..end].iter().map(|leg| leg.to_string()).collect(),
+                axis: join.axis,
+            });
+            at = end;
+        }
+    }
+    held
 }
 
-/// The joins of its program's weights the artifact `src` states it stores
-/// ([`stating_join`]).
-#[must_use]
-pub fn stated_joins(src: &ztensor::Source) -> Vec<crate::Join> {
-    let stated = |tensor: ztensor::Tensor<'_>| {
-        let joined = tensor.attributes()?.get(JOINED_KEY)?;
-        let legs = joined.get("legs")?.as_array()?.iter();
-        Some(crate::Join {
-            name: tensor.name().to_string(),
-            legs: legs
-                .map(|leg| leg.as_text().map(str::to_string))
-                .collect::<Option<_>>()?,
-            axis: u32::try_from(joined.get("axis")?.as_u64()?).ok()?,
-        })
-    };
-    src.tensors().filter_map(stated).collect()
+/// The names `legs` may go by joined: their own, or, of biases each named
+/// for its weight (`q_bias`, `k_bias`), their weights' and what follows
+/// (`qk_bias`).
+fn names_of(legs: &[&str]) -> Vec<String> {
+    let mut names = vec![crate::Join::name_of(legs)];
+    for (at, _) in legs[0].match_indices(['_', '.']) {
+        let suffix = &legs[0][at..];
+        let bare: Option<Vec<&str>> = legs.iter().map(|leg| leg.strip_suffix(suffix)).collect();
+        if let Some(bare) = bare.filter(|bare| bare.iter().all(|leg| !leg.is_empty())) {
+            names.push(format!("{}{suffix}", crate::Join::name_of(&bare)));
+        }
+    }
+    names
 }
 
 /// Each joined `[gate | up]` weight `interleaved` names stored with its
@@ -1059,6 +1102,37 @@ fn input_scale(src: &ztensor::Source, names: &[String], of: &str) -> Result<Expr
     constant(of, &[largest], Vec::new(), checkpoint::types::DType::F32)
 }
 
+/// The static input scale of legs whose own are the reciprocals of `names`,
+/// one f32 each: the largest where they differ, as [`input_scale`]'s, read
+/// here and stated as a constant. (No release known states two: each gives the
+/// legs of one product one scale.) A checkpoint of headers alone holds none to
+/// read, and its contract is never run: a unit scale stands.
+fn reciprocal_input_scale(
+    src: &ztensor::Source,
+    names: &[String],
+    of: &str,
+) -> Result<Expr, Error> {
+    let value = |name: &String| -> Option<f32> {
+        consult(name);
+        let bytes = src.tensor(name).ok()?.bytes().ok()?.into_owned();
+        Some(f32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+    };
+    let values = names.iter().map(value).collect::<Option<Vec<f32>>>();
+    let least = values.map_or(1.0, |v| v.into_iter().fold(f32::MAX, f32::min));
+    if least <= 0.0 {
+        return Err(Error::Illegible {
+            name: of.to_string(),
+            detail: format!("`{}` holds {least}, which no scale divides by", names[0]),
+        });
+    }
+    constant(
+        of,
+        &[least.recip()],
+        Vec::new(),
+        checkpoint::types::DType::F32,
+    )
+}
+
 /// `contract` with the legs of `join` (each read as its own weight, its
 /// planes beside it) joined along their rows under the joined name, plane by
 /// plane, the legs kept as the internal reads it is made of; nothing where the
@@ -1130,12 +1204,31 @@ pub fn join_read(
                 join.name
             ));
         }
-        // A plane of no axis (a static input scale) is one for the product:
-        // the first leg's, the others the same value. Legs stating none are
-        // each given one constant ([`interned`]), the product's too.
-        let unstated =
-            matches!(lead.expr, Expr::Const { .. }) && legs.iter().all(|t| t.expr == lead.expr);
-        if lead.shape.as_deref() == Some(&[]) && !unstated {
+        // A plane of no axis (a static input scale) is one for the product, the
+        // largest of its legs'. Legs stating none are each given one constant
+        // ([`interned`]), as those whose release states its reciprocal are.
+        let constants: Option<Vec<f32>> = legs
+            .iter()
+            .map(|t| match &t.expr {
+                Expr::Const { bytes, .. } => {
+                    Some(f32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+                }
+                _ => None,
+            })
+            .collect();
+        if lead.shape.as_deref() == Some(&[])
+            && let Some(constants) = constants
+        {
+            let largest = (constants.iter().enumerate())
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(at, _)| at);
+            made.push(TensorContract {
+                name,
+                ..legs[largest].clone()
+            });
+            continue;
+        }
+        if lead.shape.as_deref() == Some(&[]) {
             let names: Vec<String> = legs
                 .iter()
                 .map(|t| match &t.expr {
@@ -1215,7 +1308,8 @@ pub fn join_read(
             }
         }
         // Quantized legs are joined before quantizing, so the joined weight's scales are the
-        // loader's; a plane of factors cast as it is read, before the cast.
+        // loader's; a plane of factors cast as it is read, before the cast. Legs stored in
+        // codes of two kinds, which no plane holds, are joined as what each lands.
         fn quantized(t: &TensorContract) -> Option<(&Expr, &checkpoint::types::Encoding)> {
             match &t.expr {
                 Expr::Cast { src, to, chunks: 0 } if t.scales.is_none() || src.is_affine() => {
@@ -1224,6 +1318,10 @@ pub fn join_read(
                 _ => None,
             }
         }
+        let stored = |leg: &Expr| {
+            let of = leg.sources().first().copied()?;
+            stored_encoding(src, of).ok()
+        };
         let cast = legs
             .iter()
             .map(|t| quantized(t))
@@ -1231,6 +1329,9 @@ pub fn join_read(
             .filter(|casts| {
                 (plane.is_empty() || casts.iter().all(|(src, _)| src.is_affine()))
                     && casts.iter().all(|(_, to)| *to == casts[0].1)
+                    && casts
+                        .iter()
+                        .all(|(leg, _)| stored(leg) == stored(casts[0].0))
             });
         let expr = if let Some(casts) = cast {
             inlined.extend(legs.iter().map(|t| t.name.clone()));
@@ -1267,7 +1368,6 @@ pub fn join_read(
                 s
             }),
             zero_points: lead.zero_points.as_deref().map(rename),
-            composite_axis: None,
             visibility: lead.visibility,
         });
     }
@@ -1934,6 +2034,67 @@ pub fn offset_zero_points(src: &ztensor::Source, contract: &mut ModelContract) {
     contract.tensors.extend(zeros);
 }
 
+/// Refuses the checkpoint `path` where an expert table
+/// ([`poem_ir::Trace::expert_tables`]) names an expert the model `trace` is of
+/// does not have. A table is read as a load reads it, by `contract`; one that
+/// cannot be is left to the load, which says why.
+pub fn expert_tables_name_experts(
+    path: &std::path::Path,
+    contract: &ModelContract,
+    trace: &poem_ir::Trace,
+) -> Result<(), Error> {
+    let tables: Vec<(&crate::Param, u32)> = (trace.expert_tables().into_iter())
+        .filter_map(|(param, experts)| Some((trace.params.get(param as usize)?, experts)))
+        .collect();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let mut read = contract.clone();
+    let names: Vec<String> = tables.iter().map(|(p, _)| p.name.clone()).collect();
+    prune(&mut read, &names);
+    let Some((plan, held)) = checkpoint::file::zt::parse(path)
+        .and_then(|metadata| {
+            checkpoint::plan::compile(&metadata, &read, checkpoint::plan::StorageTarget::default())
+        })
+        .and_then(|plan| {
+            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            let held = checkpoint::executor::Execution::new(&plan, dir).run()?;
+            Ok((plan, held))
+        })
+        .ok()
+    else {
+        return Ok(());
+    };
+    for (param, experts) in tables {
+        let landed = plan.tensors.iter().find(|decl| decl.name == param.name);
+        let (Some(landed), Some(bytes)) = (landed, held.tensors.get(&param.name)) else {
+            continue;
+        };
+        let ids: Vec<i64> = match landed.encoding {
+            Encoding::Raw(DType::I64) => (bytes.as_chunks::<8>().0.iter())
+                .map(|id| i64::from_le_bytes(*id))
+                .collect(),
+            Encoding::Raw(DType::I32) => (bytes.as_chunks::<4>().0.iter())
+                .map(|id| i64::from(i32::from_le_bytes(*id)))
+                .collect(),
+            _ => continue,
+        };
+        let picks = param.shape.last().copied().unwrap_or(1).max(1) as usize;
+        let past = |id: &i64| !(0..i64::from(experts)).contains(id);
+        if let Some(at) = ids.iter().position(past) {
+            return Err(Error::Said(format!(
+                "`{}` routes token {} to expert {}, and this model has {experts} there (0 to \
+                 {}): import its release again at this model's own size",
+                param.name,
+                at / picks,
+                ids[at],
+                experts.saturating_sub(1),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// What `src` stores each tensor as that `name` of `contract` is read from,
 /// through the tensors it is made of.
 fn stored_as(src: &ztensor::Source, contract: &ModelContract, name: &str) -> Vec<Encoding> {
@@ -2081,6 +2242,37 @@ fn decoded_legs(
     Some(Ok(tensors))
 }
 
+/// MLX's codes `part`, `columns` wide, decoded to a bf16 tensor of its own
+/// that `w` reads as its leg `at`: what makes it, the tensor, and its shape.
+fn affine_leg(
+    src: &ztensor::Source,
+    w: &Weight,
+    part: &str,
+    at: usize,
+    columns: u64,
+) -> Result<(Vec<TensorContract>, Expr, Vec<i64>), Error> {
+    let Some(tensor) = src.get(part) else {
+        return Err(Error::Missing(part.to_string()));
+    };
+    let mut shape = tensor.shape().to_vec();
+    if let Some(last) = shape.last_mut() {
+        *last = columns;
+    }
+    let leg = Weight {
+        name: format!("{}.leg{at}", w.name),
+        shape,
+        dtype: Dtype::Bf16,
+        shard: Split::Replicated,
+        ..w.clone()
+    };
+    let mut read = affine_decoded(src, &leg, part.to_string())?;
+    if let Some(landed) = read.pop() {
+        read.push(landed.internal());
+    }
+    let shape = extents(&leg);
+    Ok((read, Expr::out(leg.name), shape))
+}
+
 fn affine_legs(
     src: &ztensor::Source,
     w: &Weight,
@@ -2095,26 +2287,9 @@ fn affine_legs(
     let mut tensors = Vec::new();
     let mut legs = Vec::with_capacity(parts.len());
     for (at, part) in parts.iter().enumerate() {
-        let Some(tensor) = src.get(part) else {
-            return Err(Error::Missing(part.clone()));
-        };
-        let mut shape = tensor.shape().to_vec();
-        if let Some(last) = shape.last_mut() {
-            *last = columns;
-        }
-        let leg = Weight {
-            name: format!("{}.leg{at}", w.name),
-            shape,
-            dtype: Dtype::Bf16,
-            shard: Split::Replicated,
-            ..w.clone()
-        };
-        let mut read = affine_decoded(src, &leg, part.clone())?;
-        if let Some(landed) = read.pop() {
-            read.push(landed.internal());
-        }
+        let (read, leg, _) = affine_leg(src, w, part, at, columns)?;
         tensors.extend(read);
-        legs.push(Expr::out(leg.name));
+        legs.push(leg);
     }
     let joined = Expr::concat(pack_axis(w), legs);
     tensors.push(match encoding(w.dtype) {
@@ -2559,6 +2734,19 @@ fn planes(
         placed_wants_its_own_order(w, "a raw plane")?;
         return Ok(vec![copy(src, w, from)?]);
     }
+    if matches!(
+        w.dtype,
+        Dtype::E4m3row | Dtype::E4m3tile128 | Dtype::E4m3g128
+    ) {
+        return Err(Error::Illegible {
+            name: w.name.clone(),
+            detail: format!(
+                "it is held as {:?}, and `{from}` is read with no scale of its codes: its \
+                 importer reads it by the codec's `read_weight`",
+                w.dtype
+            ),
+        });
+    }
     if stored_block(src, &from)? && matches!(encoding(w.dtype), Encoding::Quant(_)) {
         // Native pass-through: the file already holds this exact self-contained
         // scheme (e.g. a PTQ1_0 ternary block served as-is). Keep the raw block
@@ -2696,61 +2884,38 @@ fn affine_planes(
     parts: Vec<String>,
 ) -> Result<Vec<TensorContract>, Error> {
     let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
-    if parts.len() == 1
+    let held = parts.iter().try_fold(true, |all, part| {
+        Ok::<bool, Error>(all && holds_codes(src, w, part, axis)?)
+    })?;
+    if !held
+        && parts.len() == 1
         && let Some((bits, group)) = mlx_unnamed(src, w, &parts[0])?
     {
-        if (bits, group, w.dtype) == (8, 128, Dtype::U8g64) && layout::is(&parts[0], Scheme::Affine)
-        {
-            let part = &parts[0];
-            let scales = beside(w, part, Plane::Scales)?;
-            let biases = beside(w, part, Plane::Biases)?;
-            let bf16 = encoding(Dtype::Bf16);
-            let axis = channel_axis(w);
-            let shape = extents(w);
-            let held = divided(&shape, axis.into(), group, &w.name)?;
-            if stored_encoding(src, &scales)? == bf16
-                && stored_encoding(src, &biases)? == bf16
-                && stored_shape(src, &scales).as_ref() == Some(&held)
-                && stored_shape(src, &biases).as_ref() == Some(&held)
-            {
-                holds_the_declared_rectangle(w, 0, &[unpacked_extents(src, w, part)?])?;
-                let take: Vec<_> = (0..2 * held[usize::from(axis)]).map(|i| i / 2).collect();
-                let spread = |name, from| {
-                    let expr = Expr::src(from).gather(axis, take.clone());
-                    TensorContract::inferred(name, expr, bf16.clone())
-                };
-                return Ok(vec![
-                    TensorContract::inferred(
-                        w.name.clone(),
-                        Expr::src(part.clone()).transmute(TensorType::new(shape, grouped(w))),
-                        grouped(w),
-                    ),
-                    spread(crate::scales_name(&w.name), scales).scaling(scaling(w)),
-                    spread(crate::biases_name(&w.name), biases).offsetting(w.name.clone()),
-                ]);
-            }
-        }
         return unnamed_decoded(src, w, &parts[0], bits, group);
     }
-    if parts.len() > 1
+    if !held
+        && parts.len() > 1
         && parts.iter().try_fold(false, |any, part| {
             Ok::<bool, Error>(any || mlx_unnamed(src, w, part)?.is_some())
         })?
     {
         return affine_legs(src, w, &parts);
     }
-    let stored = stored_affine(src, w, &parts[0], axis)?;
-    if stored != w.dtype {
-        return affine_reencoded(src, w, parts, axis, stored);
+    if !held {
+        let stored = stored_affine(src, w, &parts[0], axis)?;
+        if stored != w.dtype {
+            return affine_reencoded(src, w, parts, axis, stored);
+        }
     }
+    let mut made = Vec::new();
     let mut codes = Vec::new();
     let mut scales = Vec::new();
     let mut biases = Vec::new();
     let mut legs = Vec::new();
-    for part in &parts {
-        let unpacked = unpacked_extents(src, w, part)?;
-        legs.push(unpacked.clone());
-        codes.push(Expr::src(part.clone()).transmute(TensorType::new(unpacked, grouped(w))));
+    for (at, part) in parts.iter().enumerate() {
+        let (leg, unpacked) = affine_codes(src, w, part, at, 0, &mut made)?;
+        legs.push(unpacked);
+        codes.push(leg);
         scales.push(beside(w, part, Plane::Scales)?);
         biases.push(beside(w, part, Plane::Biases)?);
     }
@@ -2762,7 +2927,7 @@ fn affine_planes(
         pairing.group_size,
         &w.name,
     )?;
-    Ok(vec![
+    made.extend([
         TensorContract::inferred(w.name.clone(), joined(axis, codes), grouped(w)),
         factors(
             src,
@@ -2774,7 +2939,8 @@ fn affine_planes(
         .scaling(pairing),
         factors(src, crate::biases_name(&w.name), &biases, counted, axis)?
             .offsetting(w.name.clone()),
-    ])
+    ]);
+    factors_twice(src, w, &parts, made)
 }
 
 fn column_axis(src: &ztensor::Source, name: &str) -> Result<u8, Error> {
@@ -2786,45 +2952,49 @@ fn column_axis(src: &ztensor::Source, name: &str) -> Result<u8, Error> {
 
 /// Columns `start .. start + len` of the MLX affine bank `from`, read as
 /// `w`'s planes: its words, scales and biases each sliced over the columns.
+/// The bits and the grouping its row is packed at are told by `row`, the
+/// columns it holds: words and scales alone fit several, so a reader that
+/// states none is refused.
 fn affine_columns(
     src: &ztensor::Source,
     w: &Weight,
     from: &str,
     start: i64,
     len: i64,
+    row: Option<i64>,
 ) -> Result<Vec<TensorContract>, Error> {
     let refuse = |detail: String| Error::Illegible {
         name: w.name.clone(),
         detail,
     };
-    if !matches!(
-        w.dtype,
-        Dtype::U4g64 | Dtype::U8g64 | Dtype::U4g32 | Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128
-    ) {
-        return Err(refuse(format!(
-            "`{from}` holds MLX affine codes and this model reads its columns as {:?}, \
-             which is not an affine bank",
-            w.dtype
-        )));
-    }
     let (scales, biases) = (
         beside(w, from, Plane::Scales)?,
         beside(w, from, Plane::Biases)?,
     );
-    let per_word = word_codes(w.dtype);
-    let group = i64::from(group_of(w.dtype));
-    let codes = unpacked_extents(src, w, from)?;
     let groups = src
         .get(&scales)
         .and_then(|t| t.shape().last().copied())
         .map(|n| i64::try_from(n).expect("an extent inside i64"));
+    let Some(row) = row.filter(|row| *row > 0) else {
+        return Err(refuse(format!(
+            "`{from}` holds packed codes, and the importer reads columns of it without \
+             stating how many a row has (`b.read_columns(..., row = ...)`)"
+        )));
+    };
+    let stored = mlx_stored(src, w, from, row)?;
+    let stored_w = Weight {
+        dtype: stored,
+        ..w.clone()
+    };
+    let per_word = word_codes(stored);
+    let group = i64::from(group_of(stored));
+    let codes = unpacked_extents(src, &stored_w, from)?;
     let columns = *codes.last().expect("a bank has a contracted axis");
     if groups.map(|g| g * group) != Some(columns) {
         return Err(refuse(format!(
             "`{from}` holds {columns} columns of codes against {groups:?} groups in \
              `{scales}`, which is not one group of {group} per scale: it is stored \
-             at another width or grouping than {:?}",
-            w.dtype
+             at another width or grouping than {stored:?}"
         )));
     }
     if start % group != 0 || len % group != 0 || start + len > columns {
@@ -2844,7 +3014,7 @@ fn affine_columns(
             extents(w)
         )));
     }
-    let pairing = scaling(w);
+    let pairing = scaling(&stored_w);
     let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &w.name)?;
     let factor = |name: String, of: &str| -> Result<TensorContract, Error> {
         let expr = Expr::src(of.to_string()).slice(axis, start / group, len / group);
@@ -2862,22 +3032,32 @@ fn affine_columns(
     let mut words = shape.clone();
     *words.last_mut().expect("a contracted axis") = len / per_word;
     let sliced = format!("{}.words", w.name);
-    Ok(vec![
-        TensorContract::new(
-            sliced.clone(),
-            Expr::src(from.to_string()).slice(axis, start / per_word, len / per_word),
-            words,
-            Encoding::Raw(DType::U32),
-        )
-        .internal(),
-        TensorContract::inferred(
-            w.name.clone(),
-            Expr::out(sliced).transmute(TensorType::new(shape.clone(), grouped(w))),
-            grouped(w),
-        ),
-        factor(crate::scales_name(&w.name), &scales)?.scaling(pairing),
-        factor(crate::biases_name(&w.name), &biases)?.offsetting(w.name.clone()),
-    ])
+    let cut = TensorContract::new(
+        sliced.clone(),
+        Expr::src(from.to_string()).slice(axis, start / per_word, len / per_word),
+        words,
+        Encoding::Raw(DType::U32),
+    )
+    .internal();
+    let grouped = grouped(&stored_w);
+    let codes = Expr::out(sliced).transmute(TensorType::new(shape, grouped.clone()));
+    if stored == w.dtype {
+        return Ok(vec![
+            cut,
+            TensorContract::inferred(w.name.clone(), codes, grouped),
+            factor(crate::scales_name(&w.name), &scales)?.scaling(pairing),
+            factor(crate::biases_name(&w.name), &biases)?.offsetting(w.name.clone()),
+        ]);
+    }
+    let name = format!("{}.stored", w.name);
+    let mut read = vec![
+        cut,
+        TensorContract::inferred(name.clone(), codes, grouped).internal(),
+        factor(format!("{name}.scales"), &scales)?.internal(),
+        factor(format!("{name}.biases"), &biases)?.internal(),
+    ];
+    read.extend(decoded(w, &name)?);
+    Ok(read)
 }
 
 /// The rows of a bank a read keeps: a run of them, or a list in order.
@@ -2993,11 +3173,21 @@ fn affine_rows(
     }
     // Stored at another width than declared: the rows are decoded to bf16
     // and brought to `w`'s dtype from there.
-    let stored_name = format!("{}.stored", w.name);
-    let stored_scales = format!("{stored_name}.scales");
-    let stored_biases = format!("{stored_name}.biases");
-    let scaled = format!("{stored_name}.scaled");
-    let values = format!("{stored_name}.values");
+    let name = format!("{}.stored", w.name);
+    let mut read = vec![
+        TensorContract::inferred(name.clone(), codes_of(), grouped(&stored_w)).internal(),
+        factor(format!("{name}.scales"), &scales)?.internal(),
+        factor(format!("{name}.biases"), &biases)?.internal(),
+    ];
+    read.extend(decoded(w, &name)?);
+    Ok(read)
+}
+
+/// `w` at its own dtype from the affine codes `stored`, their factors at
+/// `{stored}.scales` and `{stored}.biases`, decoded to bf16 first.
+fn decoded(w: &Weight, stored: &str) -> Result<Vec<TensorContract>, Error> {
+    let scaled = format!("{stored}.scaled");
+    let values = format!("{stored}.values");
     let bf16 = encoding(Dtype::Bf16);
     let want = encoding(w.dtype);
     let landed = match want {
@@ -3014,19 +3204,16 @@ fn affine_rows(
         ),
     };
     Ok(vec![
-        TensorContract::inferred(stored_name.clone(), codes_of(), grouped(&stored_w)).internal(),
-        factor(stored_scales.clone(), &scales)?.internal(),
-        factor(stored_biases.clone(), &biases)?.internal(),
         TensorContract::new(
             scaled.clone(),
-            Expr::out(stored_name).scale_per_block(Expr::out(stored_scales)),
+            Expr::out(stored).scale_per_block(Expr::out(format!("{stored}.scales"))),
             extents(w),
             bf16.clone(),
         )
         .internal(),
         TensorContract::new(
             values,
-            Expr::out(scaled).bias_per_block(Expr::out(stored_biases)),
+            Expr::out(scaled).bias_per_block(Expr::out(format!("{stored}.biases"))),
             extents(w),
             bf16,
         )
@@ -3486,8 +3673,8 @@ fn affine_reencoded(
 
 /// The width and grouping of `part`, where MLX stored it at a width and
 /// grouping no affine row here names (six bits in a mixed recipe's
-/// embedding, eight in groups of 128): no deployment serves such codes, so
-/// they are read decoded unless their eight-bit groups can be split exactly.
+/// embedding, eight in groups of 128): no deployment serves such codes as
+/// they lie, so they are read widened ([`mlx_widens`]) or decoded.
 fn mlx_unnamed(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<(u8, u32)>, Error> {
     let Some(scales) = layout::of(part).and_then(|l| l.planes.get(&Plane::Scales).cloned()) else {
         return Ok(None);
@@ -3521,6 +3708,121 @@ fn mlx_unnamed(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<(
         u8::try_from(bits).expect("a width inside u8"),
         u32::try_from(group).expect("a group inside u32"),
     )))
+}
+
+/// The width of `part`'s codes, where MLX stored them at one no dtype here
+/// names and `w`'s holds each as it is, in more bits under the same scale and
+/// bias a group.
+fn mlx_widens(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<u8>, Error> {
+    let Encoding::Quant(to) = encoding(w.dtype) else {
+        return Ok(None);
+    };
+    Ok(mlx_unnamed(src, w, part)?.and_then(|(bits, group)| {
+        let from = QuantSpec {
+            bits_per_element: bits,
+            group_size: group,
+            ..to.clone()
+        };
+        from.widens_to(&to).then_some(bits)
+    }))
+}
+
+/// Whether `w` holds `part`'s MLX codes as they are: at its own bits and
+/// grouping, narrower ([`mlx_widens`]), or in groups of two of its own.
+fn holds_codes(src: &ztensor::Source, w: &Weight, part: &str, axis: u8) -> Result<bool, Error> {
+    Ok(mlx_widens(src, w, part)?.is_some()
+        || mlx_twice(src, w, part)?
+        || mlx_unnamed(src, w, part)?.is_none() && stored_affine(src, w, part, axis)? == w.dtype)
+}
+
+/// Whether MLX stored `part` in eight bits a bf16 scale and bias to 128
+/// columns, and `w` holds eight bits in groups of 64.
+fn mlx_twice(src: &ztensor::Source, w: &Weight, part: &str) -> Result<bool, Error> {
+    let bf16 = encoding(Dtype::Bf16);
+    Ok(w.dtype == Dtype::U8g64
+        && mlx_unnamed(src, w, part)? == Some((8, 128))
+        && stored_encoding(src, &beside(w, part, Plane::Scales)?)? == bf16
+        && stored_encoding(src, &beside(w, part, Plane::Biases)?)? == bf16)
+}
+
+/// `read`, what `w` reads of `parts`, where a scale and a bias of a part cover
+/// two of its groups ([`mlx_twice`]): each read twice, no value changed.
+fn factors_twice(
+    src: &ztensor::Source,
+    w: &Weight,
+    parts: &[String],
+    read: Vec<TensorContract>,
+) -> Result<Vec<TensorContract>, Error> {
+    let (mut out, mut twice) = (Vec::new(), std::collections::BTreeMap::new());
+    for part in parts {
+        if !mlx_twice(src, w, part)? {
+            continue;
+        }
+        for plane in [Plane::Scales, Plane::Biases] {
+            let stored = beside(w, part, plane)?;
+            let held = (src.get(&stored)).ok_or_else(|| Error::Missing(stored.clone()))?;
+            let mut shape: Vec<i64> = held.shape().iter().map(|&n| n as i64).collect();
+            let last = shape.len() - 1;
+            shape[last] *= 2;
+            let expr = Expr::src(stored.clone()).gather(
+                last as u8,
+                (0..shape[last]).map(|group| group / 2).collect(),
+            );
+            // (named apart from the planes a join takes beside a weight)
+            let name = format!("{}.twice.{}", w.name, out.len());
+            let bf16 = encoding(Dtype::Bf16);
+            out.push(TensorContract::new(name.clone(), expr, shape, bf16).internal());
+            twice.insert(stored, name);
+        }
+    }
+    out.extend(read.into_iter().map(|mut tensor| {
+        tensor.expr = sourced_from_outputs(tensor.expr, &twice).0;
+        tensor
+    }));
+    Ok(out)
+}
+
+/// The MLX codes `part` as `w`'s leg `at`, under `lead` axes of one, and its
+/// extents: read as they lie, or, stored narrower ([`mlx_widens`]), each in
+/// `w`'s bits, a tensor of its own `made` for it.
+fn affine_codes(
+    src: &ztensor::Source,
+    w: &Weight,
+    part: &str,
+    at: usize,
+    lead: usize,
+    made: &mut Vec<TensorContract>,
+) -> Result<(Expr, Vec<i64>), Error> {
+    let lifted = |leg: Vec<i64>| [vec![1; lead], leg].concat();
+    let Some(bits) = mlx_widens(src, w, part)? else {
+        let leg = lifted(unpacked_extents(src, w, part)?);
+        let codes = Expr::src(part.to_string());
+        return Ok((
+            codes.transmute(TensorType::new(leg.clone(), grouped(w))),
+            leg,
+        ));
+    };
+    let tensor = (src.get(part)).ok_or_else(|| Error::Missing(part.to_string()))?;
+    let mut leg: Vec<i64> = (tensor.shape().iter())
+        .map(|&extent| i64::try_from(extent).expect("an extent no i64 holds"))
+        .collect();
+    if let (Some(last), Some(columns)) = (leg.last_mut(), extents(w).pop()) {
+        *last = columns;
+    }
+    let leg = lifted(leg);
+    let stored = match grouped(w) {
+        Encoding::Quant(spec) => Encoding::Quant(QuantSpec {
+            bits_per_element: bits,
+            ..spec
+        }),
+        raw @ Encoding::Raw(_) => raw,
+    };
+    let name = format!("{}.leg{at}.codes", w.name);
+    let codes = Expr::src(part.to_string())
+        .transmute(TensorType::new(leg.clone(), stored))
+        .cast(grouped(w));
+    made.push(TensorContract::inferred(name.clone(), codes, grouped(w)).internal());
+    Ok((Expr::out(name), leg))
 }
 
 /// `part`'s MLX codes at `bits` decoded to bf16, then brought to `w`'s dtype.
@@ -3750,6 +4052,52 @@ fn affine_decoded(
     Ok(out)
 }
 
+/// The bank `w` of `rows` whose MLX codes are not at `w`'s dtype (a mixed
+/// recipe's rows in groups it has none of, or a bank read at bf16): each row's parts decoded
+/// to bf16 and joined along their rows, the rows stacked and brought to it.
+fn affine_stacked_decoded(
+    src: &ztensor::Source,
+    w: &Weight,
+    rows: &[Vec<String>],
+) -> Result<Vec<TensorContract>, Error> {
+    let columns = *w.shape.last().expect("a bank has a contracted axis");
+    let bf16 = encoding(Dtype::Bf16);
+    let mut tensors = Vec::new();
+    let mut stacked = Vec::with_capacity(rows.len());
+    let mut at = 0;
+    for parts in rows {
+        let mut legs = Vec::with_capacity(parts.len());
+        let mut held: Vec<Vec<i64>> = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (read, leg, shape) = affine_leg(src, w, part, at, columns)?;
+            tensors.extend(read);
+            legs.push(leg);
+            held.push(shape);
+            at += 1;
+        }
+        let mut row = Weight {
+            shape: w.shape[1..].to_vec(),
+            ..w.clone()
+        };
+        holds_the_declared_rectangle(&row, 0, &held)?;
+        row.shape.insert(0, 1);
+        stacked.push(joined(0, legs).transmute(TensorType::new(extents(&row), bf16.clone())));
+    }
+    let values = joined(0, stacked);
+    tensors.push(match encoding(w.dtype) {
+        Encoding::Quant(_) => {
+            TensorContract::inferred(w.name.clone(), values.cast(grouped(w)), grouped(w))
+        }
+        want @ Encoding::Raw(_) => TensorContract::new(
+            w.name.clone(),
+            ladder(&w.name, values, &bf16, &want)?,
+            extents(w),
+            want,
+        ),
+    });
+    Ok(tensors)
+}
+
 fn affine_stacked(
     src: &ztensor::Source,
     w: &Weight,
@@ -3759,16 +4107,20 @@ fn affine_stacked(
         name: w.name.clone(),
         detail,
     };
-    let Encoding::Quant(QuantSpec {
-        scheme: QuantScheme::MlxAffineU4,
-        ..
-    }) = encoding(w.dtype)
-    else {
-        return Err(illegible(format!(
-            "it is {:?}, and only an MLX affine bank stacks from `.weight/.scales/.biases` rows",
-            w.dtype
-        )));
-    };
+    let affine = matches!(
+        encoding(w.dtype),
+        Encoding::Quant(QuantSpec {
+            scheme: QuantScheme::MlxAffineU4,
+            ..
+        })
+    );
+    let as_stored = affine
+        && rows.iter().flatten().try_fold(true, |all, part| {
+            Ok::<bool, Error>(all && holds_codes(src, w, part, 0)?)
+        })?;
+    if !as_stored {
+        return affine_stacked_decoded(src, w, &rows);
+    }
     let declared = extents(w);
     let pairing = scaling(w);
     let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name)?;
@@ -3778,6 +4130,8 @@ fn affine_stacked(
     let mut biases = Vec::new();
     let mut factor_stored: Option<Encoding> = None;
     let mut row_shape: Option<Vec<i64>> = None;
+    let mut made = Vec::new();
+    let mut at_leg = 0;
     for parts in &rows {
         let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
         let mut row_codes = Vec::new();
@@ -3785,8 +4139,8 @@ fn affine_stacked(
         let mut row_biases = Vec::new();
         let mut shape: Option<Vec<i64>> = None;
         for part in parts {
-            let mut leg = unpacked_extents(src, w, part)?;
-            leg.insert(0, 1);
+            let (leg_codes, leg) = affine_codes(src, w, part, at_leg, 1, &mut made)?;
+            at_leg += 1;
             let mut factor_shape = leg.clone();
             let last = factor_shape.len() - 1;
             if factor_shape[last] % group != 0 {
@@ -3820,7 +4174,7 @@ fn affine_stacked(
                     }
                 }
             }
-            row_codes.push(Expr::src(part.clone()).transmute(TensorType::new(leg, grouped(w))));
+            row_codes.push(leg_codes);
             for (name, into) in [
                 (beside(w, part, Plane::Scales)?, &mut row_scales),
                 (beside(w, part, Plane::Biases)?, &mut row_biases),
@@ -3868,11 +4222,13 @@ fn affine_stacked(
     let biases_name = crate::biases_name(&w.name);
     let scales = ladder(&scales_name, joined(0, scales), &stored, &want)?;
     let biases = ladder(&biases_name, joined(0, biases), &stored, &want)?;
-    Ok(vec![
+    made.extend([
         TensorContract::inferred(w.name.clone(), joined(0, codes), grouped(w)),
         TensorContract::new(scales_name, scales, counted.clone(), want.clone()).scaling(pairing),
         TensorContract::new(biases_name, biases, counted, want).offsetting(w.name.clone()),
-    ])
+    ]);
+    let parts: Vec<String> = rows.into_iter().flatten().collect();
+    factors_twice(src, w, &parts, made)
 }
 
 fn mx_planes(
@@ -3886,7 +4242,17 @@ fn mx_planes(
     let mut scales = Vec::new();
     let mut legs = Vec::new();
     for part in &parts {
-        let unpacked = unpacked_extents(src, w, part)?;
+        // The same codes, two a byte or eight a word.
+        let unpacked = match (stored_encoding(src, part)?, src.get(part)) {
+            (Encoding::Raw(DType::U8), Some(held)) => {
+                let mut dims: Vec<i64> = held.shape().iter().map(|&n| n as i64).collect();
+                if let Some(bytes) = dims.last_mut() {
+                    *bytes *= 2;
+                }
+                dims
+            }
+            _ => unpacked_extents(src, w, part)?,
+        };
         let scale = beside(w, part, Plane::Exponents)?;
         let stored = stored_encoding(src, &scale)?;
         if stored != Encoding::Raw(DType::U8) {
@@ -4062,6 +4428,9 @@ fn nv_planes(
     }
     let pairing = scaling(w);
     let f32_raw = encoding(Dtype::F32);
+    let stated =
+        |part: &str, plane| layout::of(part).is_some_and(|l| l.planes.contains_key(&plane));
+    let mut made = Vec::new();
     let mut codes = Vec::new();
     let mut scales = Vec::new();
     let mut tensors = Vec::new();
@@ -4096,7 +4465,17 @@ fn nv_planes(
                  per 16-code group, {counted:?}"
             )));
         }
-        let tensor = beside(w, part, Plane::Global)?;
+        // A tensor scale, or what it is the reciprocal of.
+        let divides = stated(part, Plane::GlobalDivisor);
+        let tensor = beside(
+            w,
+            part,
+            if divides {
+                Plane::GlobalDivisor
+            } else {
+                Plane::Global
+            },
+        )?;
         one_f32(src, &tensor, &w.name)?;
         let rows = usize::try_from(unpacked[0]).expect("a row count inside usize");
         codes
@@ -4104,9 +4483,24 @@ fn nv_planes(
         scales.push(Expr::src(scale));
         // One f32, stored as a scalar or as `[1]` (a weight-only export's).
         let one = if src.get(&tensor).is_some_and(|t| t.shape() == [1]) {
-            Expr::src(tensor)
+            Expr::src(tensor.clone())
         } else {
-            Expr::src(tensor).transmute(TensorType::new(vec![1], f32_raw.clone()))
+            Expr::src(tensor.clone()).transmute(TensorType::new(vec![1], f32_raw.clone()))
+        };
+        let one = if divides {
+            let turned = format!("{tensor}.recip");
+            made.push(
+                TensorContract::new(
+                    turned.clone(),
+                    one.unary(UnaryOp::Recip),
+                    vec![1],
+                    f32_raw.clone(),
+                )
+                .internal(),
+            );
+            Expr::out(turned)
+        } else {
+            one
         };
         tensors.push(if rows > 1 {
             one.gather(0, vec![0; rows])
@@ -4122,9 +4516,18 @@ fn nv_planes(
     let input_expr = if w.act.is_none()
         && parts
             .iter()
-            .all(|part| layout::of(part).is_some_and(|l| !l.planes.contains_key(&Plane::Input)))
+            .all(|part| !stated(part, Plane::Input) && !stated(part, Plane::InputDivisor))
     {
         constant(&w.name, &[1.0], Vec::new(), checkpoint::types::DType::F32)?
+    } else if stated(&parts[0], Plane::InputDivisor) {
+        let names = parts
+            .iter()
+            .map(|part| beside(w, part, Plane::InputDivisor))
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in &names {
+            one_f32(src, name, &w.name)?;
+        }
+        reciprocal_input_scale(src, &names, &w.name)?
     } else {
         let inputs: Vec<String> = parts
             .iter()
@@ -4140,7 +4543,7 @@ fn nv_planes(
         &w.name,
     )?;
     let rows = extents(w)[..1].to_vec();
-    Ok(vec![
+    made.extend([
         TensorContract::inferred(w.name.clone(), joined(axis, codes), grouped(w)),
         TensorContract::new(
             crate::scales_name(&w.name),
@@ -4162,7 +4565,8 @@ fn nv_planes(
             Vec::new(),
             f32_raw,
         ),
-    ])
+    ]);
+    Ok(made)
 }
 
 /// That `name` is one stored f32.
@@ -5154,13 +5558,11 @@ mod tests {
             encoding: checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16),
             scales: None,
             zero_points: None,
-            composite_axis: None,
             visibility: checkpoint::types::Visibility::Public,
         };
         let mut contract = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
@@ -5176,7 +5578,6 @@ mod tests {
         let mut odd = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 6)],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
@@ -5195,15 +5596,85 @@ mod tests {
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
         a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
         every_joined_leg_s_input_scale_is_consulted();
+        offset_binary_codes_are_read_as_affine_ones_or_widened();
         a_bank_of_two_block_formats_is_refused_by_name();
         a_bank_s_columns_are_read_in_an_order_of_whole_groups();
         a_k_quant_lands_affine_and_what_it_rounds_is_told();
+        columns_of_packed_codes_are_their_values_at_a_float();
+    }
+
+    /// Columns 64 to 128 of MLX's four-bit codes, 256 wide, read as they lie
+    /// or at bf16: there, the values the codes make.
+    fn columns_of_packed_codes_are_their_values_at_a_float() {
+        use checkpoint::executor::{Execution, sink::MemorySink};
+        use layout::{Plane, Scheme};
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("t.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("a container");
+        let words: Vec<u8> = (0..128u8).map(|at| at.wrapping_mul(37)).collect();
+        let bf16 = |of: [f32; 4]| of.map(|v| (v.to_bits() >> 16) as u16);
+        let (scales, biases) = (bf16([1.0, 2.0, 4.0, 8.0]), bf16([0.0, -1.0, -2.0, -4.0]));
+        let bytes = |of: [u16; 4]| of.map(u16::to_le_bytes).concat();
+        for (name, shape, leaf, bytes) in [
+            ("t.biases", [1u64, 4], ztensor::Leaf::BF16, &bytes(biases)),
+            ("t.scales", [1, 4], ztensor::Leaf::BF16, &bytes(scales)),
+            ("t.weight", [1, 32], ztensor::Leaf::U32, &words),
+        ] {
+            writer.add(name, shape.to_vec(), leaf, bytes).expect(name);
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it opens");
+        let metadata = checkpoint::file::read::parse_metadata(&path).expect("its metadata reads");
+        let planes = [
+            (Plane::Scales, "t.scales".to_string()),
+            (Plane::Biases, "t.biases".to_string()),
+        ];
+        let affine = layout::Layout {
+            scheme: Scheme::Affine,
+            dtype: Dtype::U4g64,
+            planes: planes.into(),
+        };
+        let landed = |dtype: Dtype| {
+            let w = Weight::sym("w", [1, 64], dtype);
+            let layouts = [("t.weight".to_string(), affine.clone())].into();
+            let tensors = layout::stating(layouts, || {
+                affine_columns(&src, &w, "t.weight", 64, 64, Some(256))
+            });
+            let contract = ModelContract {
+                alignment: 64,
+                tensors: tensors.expect("the columns are read"),
+                factors: Default::default(),
+            };
+            let target = checkpoint::plan::StorageTarget {
+                tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+                ..Default::default()
+            };
+            let plan = checkpoint::plan::compile(&metadata, &contract, target).expect("a plan");
+            let mut sink = MemorySink::default();
+            (Execution::new(&plan, dir.path()).sink(&mut sink).run()).expect("it executes");
+            sink.tensors["w"].clone()
+        };
+        let own = &words[32..64];
+        assert_eq!(landed(Dtype::U4g64), own);
+        let values: Vec<u8> = (own.iter().flat_map(|b| [b & 15, b >> 4]))
+            .flat_map(|code| {
+                let value = f32::from(code) * 2.0 - 1.0;
+                ((value.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        assert_eq!(landed(Dtype::Bf16), values);
+        let w = Weight::sym("w", [1, 64], Dtype::U4g64);
+        let layouts = [("t.weight".to_string(), affine)].into();
+        let unstated = layout::stating(layouts, || {
+            affine_columns(&src, &w, "t.weight", 64, 64, None)
+        });
+        let why = unstated.expect_err("no width stated").to_string();
+        assert!(why.contains("how many a row has"), "{why}");
     }
 
     /// Where u4g32 is asked of i4g32 codes, or u8g32 of i8g32 ones, they land
     /// as they are, their gains in bf16 and −8 (−128) of each the zero point; where bf16 is asked of i8g32
     /// codes, each lands under its gain, and of e4m3 ones under their one f32 scale.
-    #[test]
     fn offset_binary_codes_are_read_as_affine_ones_or_widened() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
@@ -5264,18 +5735,6 @@ mod tests {
                 (o.shape([2, 64]).term(term)).planes([&nibbles[..32], &at[..4], &at[4..]])
             })
             .expect("the bank lands");
-        use ztensor::Leaf;
-        let inverted: Vec<_> = bytes.iter().map(|b| !b).collect();
-        let pair = [&bytes[..], &inverted].concat();
-        let mut add = |name, columns, dtype, data: &[u8]| {
-            writer.add(name, [1, columns], dtype, data).unwrap();
-        };
-        add("zz.split.biases", 2, Leaf::BF16, &at[4..]);
-        add("zz.split.scales", 2, Leaf::BF16, &at[..4]);
-        add("zz.split.weight", 64, Leaf::U32, &pair);
-        add("zz.wide.biases", 2, Leaf::F32, &[0; 8]);
-        add("zz.wide.scales", 2, Leaf::F32, &[0; 8]);
-        add("zz.wide.weight", 64, Leaf::U32, &pair);
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5297,16 +5756,7 @@ mod tests {
             param("z", Dtype::Bf16),
             param("zeroed", Dtype::Bf16),
         ];
-        let mut contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
-        let w = Weight::sym("split", [1, 256], Dtype::U8g64);
-        let read = |name| {
-            layout::as_released(&[name], Scheme::Affine, false, || planes(&src, &w, name)).unwrap()
-        };
-        contract.tensors.extend(read("zz.split.weight"));
-        assert!(matches!(
-            &read("zz.wide.weight").last().unwrap().expr,
-            Expr::Cast { .. }
-        ));
+        let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
         let target = StorageTarget::for_backend(checkpoint::types::BackendKind::Metal, 0, 1);
         let plan = compile(&metadata, &contract, target).expect("a Metal load compiles it");
@@ -5358,10 +5808,6 @@ mod tests {
                 "{at}: {got}, {want}"
             );
         }
-        assert_eq!(sink.tensors["split"], pair);
-        let [s0, s1, b0, b1] = factors.map(u16::to_le_bytes);
-        assert_eq!(sink.tensors["split.scales"], [s0, s0, s1, s1].concat());
-        assert_eq!(sink.tensors["split.biases"], [b0, b0, b1, b1].concat());
     }
 
     /// Q4_K or Q8_0 columns read 128 at a time in another order (a GGUF's tiled
@@ -5384,7 +5830,6 @@ mod tests {
             let contract = ModelContract {
                 alignment: 64,
                 tensors: computed(&src, &w, expr)?,
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let target = checkpoint::plan::StorageTarget {
@@ -5431,7 +5876,6 @@ mod tests {
                 .into_iter()
                 .flat_map(|w| read(w).expect("a read"))
                 .collect(),
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let told = requantized(&contract, &src).expect("told");
@@ -5799,7 +6243,6 @@ mod tests {
             let mut contract = checkpoint::contract::ModelContract {
                 alignment: 1,
                 tensors: [leg("q", unit.clone()), leg("k", second)].concat(),
-                groups: Vec::new(),
                 factors: Default::default(),
             };
             let join = crate::Join {
@@ -5814,6 +6257,58 @@ mod tests {
         };
         assert_eq!(joined(unit.clone()), Ok(unit.clone()));
         joined(Expr::src("k.input_scales")).expect_err("one leg states a scale, one none");
+    }
+
+    /// Legs a load joins, stored in codes of two kinds and each widened (a GGUF
+    /// at Q2_K keeps its value projections in Q3_K), land at their own values.
+    #[test]
+    fn legs_in_codes_of_two_kinds_are_joined_at_their_values() {
+        use checkpoint::executor::{Execution, walk::decode_gguf_block_into};
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        let (mut held, mut tensors) = (Vec::new(), Vec::new());
+        let kinds = [QuantScheme::GgufQ2K, QuantScheme::GgufQ3K];
+        for (leg, kind, scheme) in [("q", "q2_k", kinds[0]), ("v", "q3_k", kinds[1])] {
+            let row = ztensor::vocab::gguf::row_of(kind).expect("a block");
+            let mut block = vec![0x55; row.block_bytes as usize - 4];
+            block.extend([0, 0x38, 0, 0x3c]);
+            let mut values = [0.0; 256];
+            decode_gguf_block_into(scheme, &block, &mut values);
+            let bf16 = checkpoint::types::DType::Bf16;
+            let values = checkpoint::codec::cast::encode_values(&values.map(f64::from), bf16);
+            held.push(values.expect("bf16 values"));
+            let sizes = [("elems_per_block", 256), ("block_bytes", row.block_bytes)];
+            let object = writer.object(leg, |o| {
+                (o.shape(vec![1, 256]).layout(row.layout_id()))
+                    .attributes(ztensor::format::cbor::map(sizes))
+                    .term(row.term().expect("its type"))
+                    .bytes(&block)
+            });
+            object.expect("a block lands");
+            let bf16 = encoding(Dtype::Bf16);
+            let read = Expr::src(leg).cast(bf16.clone());
+            tensors.push(TensorContract::new(leg, read, vec![1, 256], bf16));
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it reads back");
+        let (alignment, factors) = (1, Default::default());
+        let mut contract = ModelContract {
+            alignment,
+            tensors,
+            factors,
+        };
+        let join = crate::Join {
+            name: "qv".into(),
+            legs: vec!["q".into(), "v".into()],
+            axis: 0,
+        };
+        join_read(&src, &mut contract, &join).expect("they join");
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+        let plan = checkpoint::plan::compile(&metadata, &contract, Default::default());
+        let plan = plan.expect("the join has a plan");
+        let landed = Execution::new(&plan, dir.path()).run().expect("it lands");
+        assert_eq!(landed.tensors["qv"], held.concat());
     }
 
     /// A bank of four experts over two ranks of three slots: rank 1 holds
@@ -5912,7 +6407,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -6017,7 +6511,6 @@ mod tests {
         let contract = ModelContract {
             alignment: ALIGNMENT,
             tensors: read,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -6139,7 +6632,6 @@ mod tests {
         let contract = ModelContract {
             alignment: 64,
             tensors: landed,
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let target = checkpoint::plan::StorageTarget {
@@ -6162,5 +6654,162 @@ mod tests {
             declare(&src, &w, expr).is_err(),
             "read as stored, two schemes are not one weight's representation"
         );
+    }
+
+    /// Eight-bit MLX codes under a scale and a bias a 128 columns are held as
+    /// they lie, each factor over two groups of 64: every code, under factors
+    /// of a release's own, decodes to the bytes it does of the release's groups.
+    #[test]
+    fn eight_bit_codes_in_groups_of_128_are_held_in_two_of_64() {
+        use checkpoint::executor::{Execution, sink::MemorySink};
+        let bytes = |of: &[u16]| of.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // Every code under each pair of Qwen3-0.6B-MLX-8bit's first factors.
+        let codes: Vec<u8> = (0..4u32).flat_map(|_| 0..=255u8).collect();
+        let scales = [
+            0xba32u16, 0x3a37, 0x3a32, 0x39d0, 0xb9d2, 0xba31, 0xba2a, 0xb9fa,
+        ];
+        let biases = [
+            0x3dd3u16, 0xbdc4, 0xbdea, 0xbd56, 0x3d8d, 0x3dbd, 0x3ddc, 0x3d84,
+        ];
+        let landed = |group: u64, scales: &[u16], biases: &[u16], w: Weight| {
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            let path = dir.path().join("model.zt");
+            let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+            for (plane, last, leaf, held) in [
+                ("biases", 512 / group, ztensor::Leaf::BF16, bytes(biases)),
+                ("scales", 512 / group, ztensor::Leaf::BF16, bytes(scales)),
+                ("weight", 128, ztensor::Leaf::U32, codes.clone()),
+            ] {
+                (writer.add(format!("t.{plane}").as_str(), vec![2, last], leaf, &held))
+                    .expect(plane);
+            }
+            writer.finish().expect("the container closes");
+            let src = ztensor::Source::open(&path).expect("it opens");
+            let layout = layout::Layout {
+                scheme: Scheme::Affine,
+                dtype: w.dtype,
+                planes: [Plane::Scales, Plane::Biases]
+                    .into_iter()
+                    .zip(["t.scales".to_string(), "t.biases".to_string()])
+                    .collect(),
+            };
+            let layouts = [("t.weight".to_string(), layout)].into();
+            let tensors = layout::stating(layouts, || planes(&src, &w, "t.weight".to_string()));
+            let contract = ModelContract {
+                alignment: 64,
+                tensors: tensors.expect("it is read"),
+                factors: Default::default(),
+            };
+            let target = checkpoint::plan::StorageTarget {
+                tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+                ..Default::default()
+            };
+            let metadata = checkpoint::file::read::parse_metadata(&path).expect("it parses");
+            let plan = checkpoint::plan::compile(&metadata, &contract, target).expect("a plan");
+            let mut sink = MemorySink::default();
+            (Execution::new(&plan, dir.path()).sink(&mut sink).run()).expect("it executes");
+            sink.tensors
+        };
+        let held = landed(
+            128,
+            &scales,
+            &biases,
+            Weight::sym("w", [2, 512], Dtype::U8g64),
+        );
+        let twice = |of: [u16; 8]| of.iter().flat_map(|v| [*v, *v]).collect::<Vec<u16>>();
+        assert_eq!(held["w"], codes);
+        assert_eq!(held["w.scales"], bytes(&twice(scales)));
+        assert_eq!(held["w.biases"], bytes(&twice(biases)));
+        let bf16 = || Weight::sym("w", [2, 512], Dtype::Bf16);
+        assert_eq!(
+            landed(64, &twice(scales), &twice(biases), bf16())["w"],
+            landed(128, &scales, &biases, bf16())["w"]
+        );
+    }
+
+    /// MLX's five-bit codes land at `u8g64` as they are, a byte each beside
+    /// the scales and biases they are stored with: an expert a tensor, or a
+    /// projection of its own.
+    #[test]
+    fn five_bit_mlx_codes_land_a_byte_each_as_they_are() {
+        use checkpoint::executor::{Execution, sink::MemorySink};
+        let code = |leg: usize, at: usize| ((at * 7 + leg * 11) % 32) as u8;
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        let mut layouts = std::collections::BTreeMap::new();
+        for leg in 0..2 {
+            // Two rows of 64 codes, ten words each, low bits first.
+            let mut words = vec![0u8; 2 * 40];
+            for at in 0..128 {
+                let bit = at * 5;
+                let held = u16::from(code(leg, at)) << (bit % 8);
+                words[bit / 8] |= held as u8;
+                if bit / 8 + 1 < words.len() {
+                    words[bit / 8 + 1] |= (held >> 8) as u8;
+                }
+            }
+            let [scales, biases] = [0x3c00u16, 0xbf80].map(|v| {
+                let rows = [v, v + leg as u16 + 1];
+                rows.iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()
+            });
+            let stem = format!("e{leg}");
+            for (plane, shape, leaf, bytes) in [
+                ("biases", [2u64, 1], ztensor::Leaf::BF16, &biases),
+                ("scales", [2, 1], ztensor::Leaf::BF16, &scales),
+                ("weight", [2, 10], ztensor::Leaf::U32, &words),
+            ] {
+                let name = format!("{stem}.{plane}");
+                let shape = shape.to_vec();
+                writer.add(name.as_str(), shape, leaf, bytes).expect(plane);
+            }
+            layouts.insert(
+                format!("{stem}.weight"),
+                layout::Layout {
+                    scheme: Scheme::Affine,
+                    dtype: Dtype::U8g64,
+                    planes: [
+                        (Plane::Scales, format!("{stem}.scales")),
+                        (Plane::Biases, format!("{stem}.biases")),
+                    ]
+                    .into(),
+                },
+            );
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it opens");
+        let metadata = checkpoint::file::read::parse_metadata(&path).expect("its metadata reads");
+        let part = |leg: usize| format!("e{leg}.weight");
+        let bank = Weight::sym("bank", [2, 2, 64], Dtype::U8g64);
+        let one = Weight::sym("one", [2, 64], Dtype::U8g64);
+        let tensors = layout::stating(layouts, || {
+            let mut read = affine_stacked(&src, &bank, vec![vec![part(0)], vec![part(1)]])?;
+            read.extend(affine_planes(&src, &one, vec![part(1)])?);
+            Ok::<_, Error>(read)
+        })
+        .expect("both are read");
+        let contract = ModelContract {
+            alignment: 64,
+            tensors,
+            factors: Default::default(),
+        };
+        let target = checkpoint::plan::StorageTarget {
+            tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+            ..Default::default()
+        };
+        let plan = checkpoint::plan::compile(&metadata, &contract, target).expect("a plan");
+        let mut sink = MemorySink::default();
+        (Execution::new(&plan, dir.path()).sink(&mut sink).run()).expect("it executes");
+        let codes = |leg: usize| (0..128).map(move |at| code(leg, at));
+        assert_eq!(
+            sink.tensors["bank"],
+            codes(0).chain(codes(1)).collect::<Vec<u8>>()
+        );
+        assert_eq!(sink.tensors["one"], codes(1).collect::<Vec<u8>>());
+        let rows = |v: u16| [v, v + 1, v, v + 2].map(u16::to_le_bytes).concat();
+        assert_eq!(sink.tensors["bank.scales"], rows(0x3c00));
+        assert_eq!(sink.tensors["bank.biases"], rows(0xbf80));
     }
 }

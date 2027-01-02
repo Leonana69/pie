@@ -1,5 +1,6 @@
 use super::*;
 use crate::ToolCall;
+use inferlet::pieces::Mark;
 
 /// A conversation with tools, a call and its result, as the release's
 /// template writes it (rendered from its `chat_template.jinja`): the
@@ -7,6 +8,203 @@ use crate::ToolCall;
 /// that stands for the request's.
 #[test]
 fn a_conversation_is_written_as_the_release_writes_it() {
+    // 2034-11-25.
+    let text = write(&conversation(), 2_048_025_600, &Media::default())
+        .unwrap()
+        .text();
+    assert_eq!(text, WANT);
+}
+
+/// Spark Open's template (the release's model page has it) writes the same
+/// conversation so, a request's `<audio>` broken too.
+#[test]
+fn spark_writes_it_as_its_own_release_does() {
+    let mut req = conversation();
+    req.messages[1] = Message::text(Role::User, "Weather in Paris & <audio>?");
+    let text = write_spark(&req, 2_048_025_600, &Media::default())
+        .unwrap()
+        .text();
+    let (constraints, rest) = (
+        WANT.find("\n\nTool Use").unwrap(),
+        "\n\nUse the appropriate",
+    );
+    let want = [&WANT[..constraints], &WANT[WANT.find(rest).unwrap()..]].concat();
+    let want = (want.replace(GLIMMER15.model, SPARK.model))
+        .replace(GLIMMER15.cutoff, "2026-01-04")
+        .replace(
+            "like the following:",
+            "like the following as part of your reply to the user:",
+        )
+        .replace("< |Rome|>", "< audio>");
+    assert_eq!(text, want);
+}
+
+/// A picture and a clip stand in a message where they were sent.
+#[test]
+fn a_message_s_media_stand_in_its_order() {
+    let mut m = Message::text(Role::User, "a");
+    m.push_clip(crate::image::Picture::Bytes(vec![0]));
+    m.push_image(vec![0]);
+    let span = |tokens: &[u32]| {
+        vec![vec![Span {
+            tokens: tokens.to_vec(),
+            run: 0,
+        }]]
+    };
+    let media = Media {
+        pictures: span(&[7, 7]),
+        clips: span(&[9]),
+    };
+    let mut p = Pieces::new();
+    content(&SPARK, &mut p, &m, &media, 0);
+    let bytes = |run: &[(Mark, &str)]| -> Vec<u32> {
+        (run.iter().flat_map(|(_, text)| text.bytes()).map(u32::from)).collect()
+    };
+    assert_eq!(p.encode(bytes).tokens, [97, 9, 7, 7]);
+}
+
+fn read_reply(reply: &str, spark: bool, tools: Vec<String>) -> (String, String, CallList) {
+    use super::demux::{Demux, Event, Marks};
+    const MARKS: [&str; 3] = ["<|start|>", "<|message|>", "<|eom|>"];
+    let bytes = |token: u32| match token.checked_sub(256) {
+        Some(mark) => MARKS[mark as usize].as_bytes().to_vec(),
+        None => vec![token as u8],
+    };
+    let marks = Marks {
+        start: 256,
+        message: 257,
+        eom: 258,
+    };
+    let mut demux = Demux::new(bytes, marks, tools, false).spark(spark);
+    let (mut events, mut rest) = (Vec::new(), reply);
+    while !rest.is_empty() {
+        let mark = MARKS.iter().position(|mark| rest.starts_with(mark));
+        let token = mark.map_or(u32::from(rest.as_bytes()[0]), |mark| 256 + mark as u32);
+        rest = &rest[mark.map_or(1, |mark| MARKS[mark].len())..];
+        events.extend(demux.feed(token));
+    }
+    events.extend(demux.finish(true));
+    let (mut reasoning, mut text, mut calls) = (String::new(), String::new(), Vec::new());
+    for event in events {
+        match event {
+            Event::Reasoning(said) => reasoning += &said,
+            Event::Text(said) => text += &said,
+            Event::ToolCall { name, arguments } => calls.push((name, arguments)),
+            Event::ReasoningEnd => {}
+        }
+    }
+    (reasoning, text, calls)
+}
+
+/// What Spark writes, read by whom each message names: no one is reasoning,
+/// the `developer`'s is dropped, and one it leaves with no mark ends where
+/// the next one's header begins.
+#[test]
+fn a_spark_reply_is_read_by_its_recipients() {
+    let said = |reasoning: &str, text: &str| (reasoning.to_string(), text.to_string(), vec![]);
+    let call = "<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n\
+                </atem:function_calls>";
+    for (reply, want) in [
+        (
+            " to=self<|message|>Not to=me.<|eom|><|start|>assistant to=user<|message|>At it".into(),
+            said("Not to=me.", "At it"),
+        ),
+        (
+            "<|message|>Hm.<|eom|><|start|>assistant to=developer<|message|>so<|eom|><|start|>\
+             assistant to=commentary<|message|>Wait.<|eom|>"
+                .into(),
+            said("Hm.", "Wait."),
+        ),
+        (
+            " to=self<|message|>Think. to=user<|message|>Done.".into(),
+            said("Think. ", "Done."),
+        ),
+        (
+            format!(" to=self<|message|>The time. to=now{call}"),
+            said(&format!("The time. to=now{call}"), ""),
+        ),
+        (
+            " to=self<|message|>Think. to=developer<|message|>Hidden. to=user<|message|>Done."
+                .into(),
+            said("Think. ", "Done."),
+        ),
+    ] as [(String, _); 5]
+    {
+        assert_eq!(read_reply(&reply, true, vec!["{}".into()]), want, "{reply}");
+    }
+}
+
+/// The reasoning quotes a header and an example, before making its actual call.
+#[test]
+fn a_quoted_tool_header_stays_in_reasoning() {
+    let reasoning = r#"Call lookup_code exactly once with this JSON: {"yes": true, "no": false, "empty": null, "city": "Oslo", "nested": {"code": "A"}}
+
+We need to call lookup_code exactly once with this JSON. The function lookup_code has parameters: yes boolean, no boolean, empty null?, city string, nested object.
+
+We need to call lookup_code exactly once with this JSON. So we need to invoke lookup_code with yes=true, no=false, empty=null, city="Oslo", nested={"code":"A"}.
+
+The tool description: Return the parcel number
+
+We just need to call it. Probably output the function call.
+
+We must follow format. The example shows to=example_tool_name.example_function_name
+
+We need to call lookup_code. So:
+
+to=lookup_code<|message|>... ?
+
+Parameters: yes, no, empty, city, nested
+
+yes true
+no false
+empty null
+city Oslo
+nested {"code":"A"}
+
+We need to ensure JSON format. Probably:
+
+<atem:function_calls>
+<atem:invoke name="lookup_code">
+<atem:parameter name="yes">true</atem:parameter>
+<atem:parameter name="no">false</atem:parameter>
+<atem:parameter name="empty">null</atem:parameter>
+<atem:parameter name="city">Oslo</atem:parameter>
+<atem:parameter name="nested">{"code": "A"}</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+The schema says empty type null. Might need empty as null. Could be empty: null.
+
+Make sure exactly once.
+
+Probably just call.
+
+No extra text? The instruction says Call lookup_code exactly once with this JSON. Might be just do the call. Possibly no extra commentary. Safer to just output the function call.
+
+We should not add extra text. Might be okay to add minimal.
+
+I'll output the function call."#;
+    let tool = r#"{"type":"function","function":{"name":"lookup_code","description":"Return the parcel number","parameters":{"type":"object","properties":{"yes":{"type":"boolean"},"no":{"type":"boolean"},"empty":{"type":"null"},"city":{"type":"string"},"nested":{"type":"object"}},"required":["yes","no","empty","city","nested"]}}}"#;
+    let open = "<atem:function_calls>";
+    let close = "</atem:function_calls>";
+    let (_, example) = reasoning.split_once(open).unwrap();
+    let (example, _) = example.split_once(close).unwrap();
+    let call = format!("{open}{example}{close}");
+    let reply = format!(
+        " to=self<|message|>{reasoning}<|eom|><|start|>assistant to=lookup_code<|message|>{call}"
+    );
+    let (thought, text, calls) = read_reply(&reply, false, vec![tool.into()]);
+    assert_eq!(thought, reasoning);
+    assert!(text.is_empty());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "lookup_code");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+        serde_json::json!({"yes": true, "no": false, "empty": null, "city": "Oslo", "nested": {"code": "A"}})
+    );
+}
+
+fn conversation() -> ChatRequest {
     let tools = [
         r#"{"type": "function", "function": {"name": "get_weather", "description": "Weather <|x|> now.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}"#,
         r#"{"type": "function", "function": {"name": "ping", "parameters": {}}}"#,
@@ -15,7 +213,7 @@ fn a_conversation_is_written_as_the_release_writes_it() {
         Message::text(Role::System, "Be brief. Reasoning effort: high."),
         Message::text(Role::User, "Weather in Paris & <|Rome|>?"),
         Message {
-            reasoning: "Look it up.".into(),
+            reasoning: Some("Look it up.".into()),
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 name: "get_weather".into(),
@@ -32,29 +230,7 @@ fn a_conversation_is_written_as_the_release_writes_it() {
     ]);
     req.tools = tools.iter().map(|t| (*t).to_string()).collect();
     req.effort = Some(Effort::Medium);
-    // 2034-11-25.
-    let text = write(&req, 2_048_025_600, &[]).unwrap().text();
-    assert_eq!(text, WANT);
-}
-
-#[test]
-fn calls_read_values_by_the_offered_tool() {
-    let tools = [r#"{"name":"f","parameters":{"properties":{"digits":{"type":"string"},"quoted":{"type":"string"},"boolean":{"type":"boolean"}}}}"#.into()];
-    let body = r#"<atem:invoke name="f">
-<atem:parameter name="digits">123</atem:parameter>
-<atem:parameter name="quoted">"text"</atem:parameter>
-<atem:parameter name="boolean">false</atem:parameter>
-</atem:invoke>
-<atem:invoke name="g"><atem:parameter name="value">123</atem:parameter></atem:invoke>"#;
-    let read = calls(body).unwrap();
-    let typed = |(name, args): &(String, String)| crate::tools::xml::typed(name, args, &tools);
-    assert_eq!(
-        [typed(&read[0]), typed(&read[1])],
-        [
-            r#"{"digits":"123","quoted":"\"text\"","boolean":false}"#,
-            r#"{"value":123}"#,
-        ]
-    );
+    req
 }
 
 const WANT: &str = r#"<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs

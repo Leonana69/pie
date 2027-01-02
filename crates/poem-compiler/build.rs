@@ -13,7 +13,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use poem_ir::{KernelSpec, PatternSpec};
+use poem_ir::{KernelSpec, PatternSpec, SpecTable};
 
 const BACKENDS: &[&str] = &["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"];
 
@@ -54,12 +54,29 @@ fn collect_libs(models_lib_dir: &Path) -> Vec<(String, String)> {
     libs
 }
 
+/// One hash over every kernel source of a target, its headers among them,
+/// whether a manifest names it or not.
+fn sources_digest(target_dir: &Path, files: &[PathBuf]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for path in files {
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !SOURCE_EXTS.contains(&ext) {
+            continue;
+        }
+        let rel = path.strip_prefix(target_dir).unwrap().to_string_lossy();
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        hasher.update(rel.replace('\\', "/").as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("crates/poem-compiler lives two levels below workspace root");
+    // Spelled through the package's root, which is how cargo tells that a target
+    // directory was last baked from another checkout.
+    let workspace_root = manifest_dir.join("../..");
     let kernels_dir = workspace_root.join("kernels");
     let models_lib_dir = workspace_root.join("models/lib");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -81,12 +98,14 @@ fn main() {
     let mut backend_patterns: BTreeMap<&str, Vec<PatternSpec>> = BTreeMap::new();
     let mut backend_specs: BTreeMap<&str, Vec<KernelSpec>> = BTreeMap::new();
     let mut embedded_sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut sources_digests: Vec<(&str, [u8; 32])> = Vec::new();
 
     for &target in BACKENDS {
         let target_dir = kernels_dir.join(target);
         println!("cargo:rerun-if-changed={}", target_dir.display());
         let mut all_files = Vec::new();
         walk_files(&target_dir, &mut all_files);
+        sources_digests.push((target, sources_digest(&target_dir, &all_files)));
 
         let mut patterns_for_target: Vec<PatternSpec> = Vec::new();
         let mut seen_pats: BTreeSet<(String, String)> = BTreeSet::new();
@@ -205,36 +224,45 @@ fn main() {
     generated.push_str("pub(crate) const BUILTIN_KERNEL_SOURCES: &[(&str, &str)] = &[\n");
     for (rel, path) in &embedded_sources {
         let abs = path.to_string_lossy();
-        if rel.starts_with("wgpu/") {
-            generated.push_str(&format!("    ({rel:?}, include_str!({abs:?})),\n"));
+        // CUDA and ROCm compile a launch's source as they load; the others' engines
+        // carry theirs built or embedded, and this crate's tests alone read them here.
+        let read = if rel.starts_with("cuda/") || rel.starts_with("rocm/") {
+            "not(target_arch = \"wasm32\")"
         } else {
-            generated.push_str(&format!(
-                "    #[cfg(not(target_arch = \"wasm32\"))]\n    ({rel:?}, include_str!({abs:?})),\n"
-            ));
-        }
+            "test"
+        };
+        generated.push_str(&format!(
+            "    #[cfg({read})]\n    ({rel:?}, include_str!({abs:?})),\n"
+        ));
     }
     generated.push_str("];\n\n");
+    generated.push_str(&format!(
+        "pub(crate) const SOURCES_DIGESTS: &[(&str, [u8; 32])] = &{sources_digests:?};\n\n"
+    ));
 
-    for (&target, pats) in &backend_patterns {
-        let fname = format!("builtin_patterns_{target}.bin");
-        let bytes = rmp_serde::to_vec_named(pats).expect("encode builtin patterns");
-        fs::write(out_dir.join(&fname), &bytes).expect("write builtin patterns");
-        let upper = target.to_ascii_uppercase();
+    // (a target of no manifest has its sources' digest alone)
+    generated.push_str("pub(crate) fn builtin() -> Vec<super::Builtin> {\n    Vec::from([\n");
+    for (target, specs) in backend_specs.into_iter().filter(|(_, s)| !s.is_empty()) {
+        let patterns = format!("builtin_patterns_{target}.bin");
+        let bytes = rmp_serde::to_vec_named(&backend_patterns[target]).expect("encode patterns");
+        fs::write(out_dir.join(&patterns), &bytes).expect("write builtin patterns");
+        let specs_file = format!("builtin_specs_{target}.bin");
+        let bytes = rmp_serde::to_vec_named(&SpecTable::of(specs)).expect("encode specs");
+        fs::write(out_dir.join(&specs_file), &bytes).expect("write builtin specs");
+        // A tab runs WebGPU's kernels and no other's.
+        if target != "wgpu" {
+            generated.push_str("    #[cfg(not(target_arch = \"wasm32\"))]\n");
+        }
+        let table = |file: &str| format!("include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"))");
         generated.push_str(&format!(
-            "pub(crate) const BUILTIN_PATTERNS_{upper}_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{fname}\"));\n"
+            "    super::Builtin {{\n        target: {target:?},\n        \
+             patterns: std::sync::LazyLock::new(|| super::patterns({})),\n        \
+             specs: std::sync::LazyLock::new(|| super::specs({})),\n    }},\n",
+            table(&patterns),
+            table(&specs_file),
         ));
     }
-    generated.push('\n');
-
-    for (&target, specs) in &backend_specs {
-        let fname = format!("builtin_specs_{target}.bin");
-        let bytes = rmp_serde::to_vec_named(specs).expect("encode builtin specs");
-        fs::write(out_dir.join(&fname), &bytes).expect("write builtin specs");
-        let upper = target.to_ascii_uppercase();
-        generated.push_str(&format!(
-            "pub(crate) const BUILTIN_SPECS_{upper}_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{fname}\"));\n"
-        ));
-    }
+    generated.push_str("    ])\n}\n");
 
     fs::write(out_dir.join("builtin_kernels.rs"), generated).expect("write builtin_kernels.rs");
 }

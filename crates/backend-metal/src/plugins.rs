@@ -1,5 +1,4 @@
-//! Tier-1 `.poem` `configure(call, dev)` launcher and MSL dispatch bridge for
-//! `backend-metal` (v6).
+//! Launches a manifest's `configure(call, dev)` on Metal.
 //!
 //! Evaluates `KernelImpl::PoemConfigure` specs from `kernels/metal/**/*.poem`
 //! once per `(symbol, bucket_rows)` shape, caches materialized
@@ -189,7 +188,7 @@ impl LoadedMetalPacks {
     }
 
     /// Dispatches a direct primitive op (non-`fused.*`) through its registered
-    /// Tier-1 `.poem` `PoemConfigure` spec. Returns `Ok(false)` when no spec is
+    /// `.poem` `PoemConfigure` spec. Returns `Ok(false)` when no spec is
     /// registered or `configure(call, dev)` declines, so the caller falls back cleanly.
     pub(crate) fn try_dispatch_primitive(
         &self,
@@ -221,16 +220,10 @@ impl LoadedMetalPacks {
         self.dispatch_spec(run, spec_idx, spec, cfg, call, rows, meta)
     }
 
-    /// Deterministic 32-byte BLAKE3 consensus digest of this Metal kernel catalog.
-    #[must_use]
-    pub fn catalog_digest(&self) -> [u8; 32] {
-        poem_compiler::kernels::catalog_consensus_digest("metal", &self.specs)
-    }
-
     /// Dispatches `cand` through `KernelImpl::PoemConfigure` if `cand.binding`
     /// points to a `PoemConfigure` spec whose `configure(call, dev)` matches.
     /// Returns `Ok(false)` when no matching plan exists so the caller falls back
-    /// to its symbol arms or Layer-0 Reference Floor leaves.
+    /// to its symbol arms.
     pub fn try_dispatch(
         &self,
         run: &mut Run<'_>,
@@ -338,13 +331,16 @@ impl LoadedMetalPacks {
             None => {
                 let slots = self.slots.get(&call.symbol);
                 let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
-                let computed =
-                    eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
-                        KernelError::Backend {
-                            op: "metal_poem_configure",
-                            detail: format!("configure() failed for `{}`: {e}", call.symbol),
-                        }
-                    })?;
+                let dev = DevSnapshot {
+                    tensor_ops: run.tuning().tensor_ops(),
+                    ..self.dev.clone()
+                };
+                let computed = eval_configure_variants(cfg, &call_snap, &dev).map_err(|e| {
+                    KernelError::Backend {
+                        op: "metal_poem_configure",
+                        detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                    }
+                })?;
                 if let Ok(mut g) = self.plans.lock() {
                     g.insert(cache_key, computed.clone());
                 }
@@ -776,6 +772,7 @@ fn eval_metal_arg(
             };
             Ok(ArgValue::U32(w))
         }
+        LaunchArg::FirstElement { .. } => Ok(ArgValue::U32(0)),
         LaunchArg::ConstU32(v) => Ok(ArgValue::U32(*v)),
         LaunchArg::ConstI32(v) => Ok(ArgValue::I32(*v)),
         LaunchArg::ConstF32(v) => Ok(ArgValue::F32(*v)),
@@ -863,11 +860,7 @@ fn build_call_snapshot_from_run(
             .cloned()
             .unwrap_or_else(|| idx.to_string());
         if let Ok(t) = run.tensor(*vid) {
-            let is_weight = matches!(
-                run.values().get(vid.0 as usize).map(|d| &d.def),
-                Some(poem_ir::Def::Weight(_))
-            );
-            let (rows, cols) = if is_weight && t.width == 1 && t.rows > 1 {
+            let (rows, cols) = if is_weight(run, *vid) && t.width == 1 && t.rows > 1 {
                 (1, t.rows)
             } else {
                 (t.rows, t.width)
@@ -1011,6 +1004,12 @@ fn build_call_snapshot_from_run(
     Ok(snap)
 }
 
+/// Whether `vid` is a weight, whose one column is read as a row.
+fn is_weight(run: &Run<'_>, vid: ValueId) -> bool {
+    let decl = run.values().get(vid.0 as usize);
+    matches!(decl.map(|d| &d.def), Some(poem_ir::Def::Weight(_)))
+}
+
 /// How many rows of the call's first output one token takes: a value laid
 /// `k` rows a token (an expert select's routes) fans `k` (`call.fan`), as
 /// CUDA's `plane_fan` reads it.
@@ -1027,14 +1026,15 @@ fn call_fan(run: &Run<'_>, call: &BoundCall) -> u32 {
     }
 }
 
-/// What `configure(call, dev)` reads of a call, hashed: the spec, the bucket,
-/// the fan, each operand's id, width (or rows, for a column), and dtype, and
-/// every attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
+/// What `configure(call, dev)` reads of a call, hashed: the spec, whether the
+/// device has tensor ops, the bucket, the fan, each operand's id, width (or
+/// rows, for a column), and dtype, and every attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
 /// cached plan is the plan this call would configure.
 fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec_idx.hash(&mut h);
+    run.tuning().tensor_ops().hash(&mut h);
     bucket_rows.hash(&mut h);
     call_fan(run, call).hash(&mut h);
     call.symbol.hash(&mut h);
@@ -1042,7 +1042,7 @@ fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) 
         vid.hash(&mut h);
         if let Some(vid) = *vid {
             if let Ok(t) = run.tensor(vid) {
-                (1u8, t.rows, t.width, t.dtype).hash(&mut h);
+                (1u8, t.rows, t.width, t.dtype, is_weight(run, vid)).hash(&mut h);
             } else if let Ok(Some(bank)) = run.banked(vid) {
                 (
                     2u8,
@@ -1279,7 +1279,6 @@ mod tests {
     #[test]
     fn metal_poem_configure_specs_lower_to_metal_fire_with_threadgroup_and_constants() {
         let packs = LoadedMetalPacks::builtin();
-        assert_ne!(packs.catalog_digest(), [0u8; 32]);
         let dev = metal_dev_snapshot();
 
         let mut call = CallSnapshot {

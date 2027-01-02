@@ -1,6 +1,5 @@
-#![cfg(target_vendor = "apple")]
 //! What moves a plane's voxels without weights answers a host reference over
-//! two clips of a fire: a bilinear resize, a block's largest value, and
+//! two clips of a fire: each voxel said over, a bilinear resize, a block's largest value, and
 //! windows (padded, whole and one across an axis) with their bounds and
 //! their inverse.
 
@@ -8,7 +7,9 @@ use crate::common::{bytes, f32s, vals};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::Tensor;
-use backend_metal::kernels_metal::conv::resample::{max_down, resize_bilinear, unwindows, windows};
+use backend_metal::kernels_metal::conv::resample::{
+    max_down, resize_bilinear, unwindows, upsample_nearest, windows,
+};
 use poem_ir::{Dtype, Tiling};
 
 const C: usize = 5;
@@ -42,10 +43,10 @@ fn voxels(clips: &[[usize; 3]]) -> Vec<(usize, usize, [usize; 3])> {
 
 #[test]
 fn a_resampled_plane_answers_its_host_reference() {
-    let _device = crate::device_alone();
-    let Ok(dev) = Context::bind() else {
+    let Some(_device) = crate::device_alone() else {
         return;
     };
+    let dev = Context::bind().expect("the device binds");
     let handles = Handles::new();
     let pipes = Pipelines::new();
     let upload = |bytes: &[u8]| {
@@ -76,6 +77,25 @@ fn a_resampled_plane_answers_its_host_reference() {
         x[(first + (a * h + b) * w + c) * C + col]
     };
     let firsts = [0, clips[0].iter().product::<usize>()];
+
+    // (a voxel said over is moved whole, whatever its two bytes say)
+    let out = clips.map(|[t, h, w]| [t, 2 * h, 3 * w]);
+    let (o_grid, o_rows) = table(&out);
+    let ob = upload(&o_grid);
+    for dtype in [Dtype::Bf16, Dtype::F16] {
+        let yb = upload(&vec![0; o_rows * C * 2]);
+        fire(&|sink| {
+            let (x, y) = (at(&xb, rows, C, dtype), at(&yb, o_rows, C, dtype));
+            let og = at(&ob, 2, 4, Dtype::I32);
+            upsample_nearest(sink, x, gt, [1, 2, 3], false, og, y, [0; 2]).unwrap();
+        });
+        let want: Vec<f32> = (voxels(&out).iter())
+            .flat_map(|&(l, _, [t, h, w])| {
+                (0..C).map(move |col| cell(firsts[l], clips[l], [t, h / 2, w / 3], col))
+            })
+            .collect();
+        assert_eq!(f32s(&read(&yb)), want, "{dtype:?}");
+    }
 
     for align in [false, true] {
         let out = [[3, 9, 4], [2, 1, 21]];

@@ -40,6 +40,7 @@ dashmap = "6.2.1"
 boxcar = "0.2.14"
 thiserror = "2.0.19"
 futures = "0.3.33"
+half = "2"
 waker = { path = "../waker" }
 tokenizer = { path = "../tokenizer" }
 grammar = { path = "../grammar" }
@@ -135,11 +136,9 @@ wasmtime = { version = "49.0.2", default-features = false, features = ["pulley"]
 
 [features]
 default = []
-profile-fire = []
-# Test fills of memory nothing should read.
-test-slot-fill = []
 
 [dev-dependencies]
+backend-cpu = { path = "../backend-cpu" }
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }
 tempfile = "3"

@@ -206,8 +206,8 @@ pub fn conv3d(
     expect_voxels("`conv::conv3d`'s input", x);
     expect_grid("`conv::conv3d`'s grid", grid);
     assert!(
-        matches!(x.dtype(), Dtype::Bf16 | Dtype::F16),
-        "`conv::conv3d` reads bf16 or f16 rows, not {:?}",
+        matches!(x.dtype(), Dtype::Bf16 | Dtype::F16 | Dtype::F32),
+        "`conv::conv3d` reads bf16, f16 or f32 rows, not {:?}",
         x.dtype()
     );
     let taps = conv.taps();
@@ -723,6 +723,32 @@ pub fn unpatchify(x: &Value, tgrid: &Value, p: [u32; 3], grid: &Value) -> Value 
             y: y.id(),
         },
         &[x, tgrid, grid],
+    );
+    y
+}
+
+/// Each voxel row of `of`'s clip's row of `x`, one i32 a clip, as
+/// [`poem_ir::Conv::OfClip`]; `grid` boxes `of`'s rows.
+pub(crate) fn of_clip(x: &Value, grid: &Value, of: &Value) -> Value {
+    expect_grid("`conv::of_clip`'s grid", grid);
+    expect_voxels("`conv::of_clip`'s rows", of);
+    assert!(
+        matches!(x.ty(), Ty::Tensor { shape, dtype: Dtype::I32 } if shape[..] == [Dim::Clips]),
+        "`conv::of_clip` reads an i32 a clip, not {:?}",
+        x.ty()
+    );
+    let rec = x.rec();
+    let y = rec.fresh(Ty::Tensor {
+        shape: vec![of.rows()],
+        dtype: Dtype::I32,
+    });
+    rec.push(
+        Conv::OfClip {
+            x: x.id(),
+            grid: grid.id(),
+            y: y.id(),
+        },
+        &[x, grid],
     );
     y
 }

@@ -1,9 +1,7 @@
-//! **CAPTIONING THROUGH THE MEDIA DOOR** — `.wiki/alto/media-door.md` §1's
-//! guest surface, written exactly as it spells it, and the gate M-1(b) closes
-//! on.
+//! **CAPTIONING THROUGH THE MEDIA DOOR**: a picture, laid into the prompt.
 //!
 //! ```text
-//! let (span, img) = vision.picture(&bytes)?; // laid out, cut, spelled
+//! let (span, img) = vision.picture(&bytes.into())?; // laid out, cut, spelled
 //! pieces.span(span);                         // the run, where it lands
 //! fwd.embed(&toks)?;
 //! fwd.media(0, &[At { token_offset, span: Span::Image(&img) }])?;
@@ -34,6 +32,7 @@
 mod png;
 
 use compat::formats::named::Format;
+use compat::vision::Vision;
 use compat::{ChatRequest, Message, Role};
 use inferlet::eta::prelude::*;
 use inferlet::media;
@@ -161,12 +160,10 @@ async fn main(input: Input) -> Result<Output> {
         None if input.color == "textured" => vec![png::textured(input.side)],
         None => vec![png::solid(input.side, rgb)],
     };
-    let vision = template
-        .vision()
-        .ok_or_else(|| format!("`{}` reads no pictures", template.name()))?;
+    let vision = Vision::of_model()?.ok_or("this model reads no pictures")?;
     let (spans, images): (Vec<_>, Vec<media::Image>) = pictures
         .iter()
-        .map(|bytes| vision.picture(bytes))
+        .map(|bytes| vision.picture(&bytes.clone().into()))
         .collect::<std::result::Result<Vec<_>, String>>()?
         .into_iter()
         .unzip();

@@ -1,27 +1,24 @@
 #![cfg(feature = "device")]
 //! `attn.dense` over one stream's lanes where another stream's lane comes
-//! first in the fire: the selection's lane bounds count the fire's rows, so
-//! its rows are read from where the bounds count them, not the window its
-//! own rows start at. An image lane, then two text lanes (the fire lays the
+//! first in the fire: the selection's lane bounds count its rows packed, so
+//! its rows are packed, read between them, and laid back where the fire has
+//! them. An image lane, then two text lanes (the fire lays the
 //! image class's rows first), each text lane's rows attending its own:
 //! against the host, at a head the tensor-core kernel takes (64) and one the
 //! plain kernel takes (128). An attending lane's answer is bit for bit the
 //! same whatever the lane in front holds, the lane behind it holds, or the
 //! fire before it held.
 
-use crate::common_dit::{Lcg, Rig, WIDTH, Weights, attach, bf, lane, matmul_bf16};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Value, Weight, fact, ops};
+use crate::common::{Lcg, Weights, bf16, matmul_bf16};
+use crate::common_dit::{Rig, WIDTH, attach, lane};
+use poem::{Dtype, Input, Value, Weight, fact, ops};
 use poem_ir::InputAxis;
 
 struct Behind {
     head_dim: u32,
 }
 
-impl ForwardHybrid for Behind {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Behind {
     fn forward(&self, inputs: Input) {
         inputs
             .recorder()
@@ -33,7 +30,8 @@ impl ForwardHybrid for Behind {
         let w = |name: &str, out: u32, inner: u32| {
             Weight::sym(name, [u64::from(out), u64::from(inner)], Dtype::Bf16)
         };
-        let x_att = x.on(text.clone());
+        let perm = attending.row_permutation();
+        let x_att = ops::gather::pack_rows(&x.on(text.clone()), &perm);
         let q = ops::linear::matmul(&x_att, &w("q", hd, WIDTH));
         let k = ops::linear::matmul(&x_att, &w("k", hd, WIDTH));
         let v = ops::linear::matmul(&x_att, &w("v", hd, WIDTH));
@@ -45,6 +43,7 @@ impl ForwardHybrid for Behind {
             hd,
             1.0 / (hd as f32).sqrt(),
         );
+        let o = ops::gather::unpack_rows(&o, &perm);
         let y_att = ops::linear::matmul(&o, &w("o", WIDTH, hd));
         let x_front = x.on(!text);
         let out = Value::merge(vec![ops::elemwise::add(&x_front, &x_front), y_att]);
@@ -53,7 +52,7 @@ impl ForwardHybrid for Behind {
 }
 
 fn rows_of(rng: &mut Lcg, rows: u32) -> Vec<f32> {
-    (0..rows * WIDTH).map(|_| bf(rng.unit())).collect()
+    (0..rows * WIDTH).map(|_| bf16(rng.wide())).collect()
 }
 
 /// An attending lane's answer on the host: its own rows' attention, projected
@@ -75,7 +74,7 @@ fn reference(weights: &Weights, hd: usize, x: &[f32]) -> Vec<f32> {
         let mass: f32 = weights.iter().sum();
         for d in 0..hd {
             let acc: f32 = (0..rows).map(|j| weights[j] / mass * v[j * hd + d]).sum();
-            o[i * hd + d] = bf(acc);
+            o[i * hd + d] = bf16(acc);
         }
     }
     let y = matmul_bf16(&o, rows, hd, weights.get("o"), width);
@@ -88,7 +87,8 @@ fn a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s() 
         return;
     }
     for head_dim in [64u32, 128] {
-        let plan = poem::trace_hybrid("behind", &Behind { head_dim }, Platform::Cuda);
+        let plan =
+            crate::common::recorded("behind", |inputs| (Behind { head_dim }).forward(inputs));
         let weights = Weights::random(&plan, 11);
         let mut rig = Rig::load_plan(plan, &weights, 32, vec![32]);
         let (text_rows, first_rows, second_rows) = (5u32, 7u32, 9u32);

@@ -22,7 +22,7 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pie-worker",
     version,
-    about = "Cluster model worker daemon for Pie (`--rendezvous` / `--join` for TP, PP, and EP meshes)"
+    about = "Serve a model in a cluster, beside pie-controller and pie-gateway (one machine alone: pie-server)"
 )]
 struct Cli {
     #[command(flatten)]
@@ -199,7 +199,7 @@ fn run_sync(args: Cli) -> Result<ExitCode> {
             .worker_threads
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
         let rt = cli::build_tokio_runtime(worker_threads)?;
-        return rt.block_on(async move {
+        let serve = async move {
             let ctx = daemon::init(
                 daemon::BootSpec::new("worker")
                     .version(env!("CARGO_PKG_VERSION"))
@@ -207,12 +207,14 @@ fn run_sync(args: Cli) -> Result<ExitCode> {
                 args.global.clone(),
             )?;
             serve_join(ctx, &args, follower_doc, &leader_addr).await
-        });
+        };
+        return daemon::stop::run(&rt, serve, server::device_ended, cli::exit_code);
     }
 
     let cfg = build_worker_config(&raw_config, config_path.as_deref(), &args)?;
     let rt = cli::build_tokio_runtime(cfg.server.worker_threads)?;
-    rt.block_on(run_leader_or_single(args, cfg))
+    let serve = run_leader_or_single(args, cfg);
+    daemon::stop::run(&rt, serve, server::device_ended, cli::exit_code)
 }
 
 async fn run_leader_or_single(args: Cli, cfg: server::Config) -> Result<ExitCode> {
@@ -497,6 +499,9 @@ async fn serve_join(
             if cfg.engine.max_patches.is_none() {
                 cfg.engine.max_patches = welcome.max_patches;
             }
+            if cfg.engine.max_lanes.is_none() {
+                cfg.engine.max_lanes = welcome.max_lanes;
+            }
             cfg.cluster.ep_group = Some(welcome.ep_group);
             if args.controller.is_none() {
                 cfg.cluster.controller = welcome.controller_addr;
@@ -560,6 +565,7 @@ async fn run_worker_until_exit(
             let _ = tx.send(reason);
         }
     }));
+    let drain = Duration::from(cfg.server.drain);
     let handle = server::run_mesh(cfg, mesh).await?;
     tracing::info!(url = %handle.url(), "pie cluster runtime serving");
     println!("✓ Cluster runtime ready at {}", handle.url());
@@ -593,13 +599,26 @@ async fn run_worker_until_exit(
             fault_rx,
             server::DRAIN_GRACE,
             async move {
-                if let Some(h) = h_sig.lock().await.take() {
-                    h.drain(Duration::from_secs(15)).await;
-                    h.shutdown().await;
-                }
+                let Some(h) = h_sig.lock().await.take() else {
+                    return true;
+                };
+                h.drain(drain).await;
+                let written = h.finish_writes().await;
+                daemon::stop::tear_down(
+                    "worker",
+                    daemon::stop::TEARDOWN,
+                    move || server::WorkerHandle::leaving(written),
+                    |stage| async move {
+                        stage.at("the engine and its device");
+                        h.shutdown().await;
+                    },
+                )
+                .await;
+                written
             },
             async move {
                 if let Some(mut h) = h_flt.lock().await.take() {
+                    h.last_words().await;
                     h.disconnect_control_plane().await;
                     h.shutdown().await;
                 }
@@ -636,13 +655,6 @@ fn apply_worker_fields(worker: &mut server::Config, args: &Cli) {
     if let Some(min_tokens) = args.offload_min_tokens {
         worker.offload.prefill_min_suffix_tokens = Some(min_tokens);
     }
-}
-
-#[cfg(test)]
-fn apply_worker_overrides(worker: &mut server::Config, args: &Cli) -> Result<()> {
-    cli::apply_common_overrides(worker, &args.common_overrides())?;
-    apply_worker_fields(worker, args);
-    worker.validate()
 }
 
 #[cfg(test)]
@@ -699,21 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_rejects_rendezvous_and_join_together() {
-        let res = Cli::try_parse_from([
-            "pie-worker",
-            "--weights",
-            "/tmp/qwen.zt",
-            "--rendezvous",
-            "127.0.0.1:9100",
-            "--join",
-            "127.0.0.1:9100",
-        ]);
-        assert!(res.is_err(), "--rendezvous and --join must conflict");
-    }
-
-    #[test]
-    fn apply_worker_overrides_sets_mesh_degrees_and_memory_budgets() {
+    fn a_flag_wins_over_the_config_and_what_it_leaves_stands() {
         let toml_with_cfg_budget = r#"
 [server]
 listen = "127.0.0.1:8080"
@@ -728,7 +726,6 @@ budget_device = "8GiB"
 budget_host = "4GiB"
 yield = 0.25
 "#;
-        let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
         let mut no_cli = empty_worker_cli();
         no_cli.model.weights = None;
         no_cli.model.arch = None;
@@ -739,7 +736,7 @@ yield = 0.25
         no_cli.budget_device = None;
         no_cli.budget_host = None;
         no_cli.yield_ratio = None;
-        apply_worker_overrides(&mut cfg, &no_cli).unwrap();
+        let cfg = build_worker_config(toml_with_cfg_budget, None, &no_cli).unwrap();
         assert_eq!(
             cfg.engine.memory.residency().device.budget,
             Some(8u64 << 30)
@@ -759,7 +756,7 @@ yield = 0.25
         with_cli.budget_device = Some(2_300_000_000);
         with_cli.budget_host = Some(1_500_000_000);
         with_cli.yield_ratio = Some(0.75);
-        apply_worker_overrides(&mut cfg, &with_cli).unwrap();
+        let cfg = build_worker_config(toml_with_cfg_budget, None, &with_cli).unwrap();
         assert_eq!(cfg.model.name, "default");
         assert_eq!(cfg.model.weights, "org/model-\"quoted\"\\path.zt");
         assert_eq!(cfg.model.arch.as_deref(), Some("family.poem"));

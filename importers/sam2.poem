@@ -2,21 +2,7 @@
 # `models/sam2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("../models/sam2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb", "told")
-
-def read_conv(b, cv, stem):
-    w = stem + ".weight"
-    b.read_expr(cv.w, src(w).transmute(cv.w.shape, stored(w)))
-    b.read(cv.bias, stem + ".bias")
-
-def read_deconv(b, ct, stem, in_ch, out_ch, factor):
-    w = stem + ".weight"
-    b.read_expr(
-        ct.proj,
-        src(w).permute([in_ch, out_ch, factor, factor], [1, 2, 3, 0], stored(w)).transmute([out_ch * factor * factor, in_ch], stored(w)),
-    )
-    b.read(ct.bias, stem + ".bias")
+load("./lib/codec.poem", "flattened", "read_conv", "read_deconv", "read_wb")
 
 def read_mlp3(b, mp, stem):
     read_wb(b, mp.proj_in, stem + ".proj_in")
@@ -77,9 +63,9 @@ def read_hf(b, s, c):
 
     d = c.dec_dim
     up = s.mask_up
-    read_deconv(b, up.up1, "mask_decoder.upscale_conv1", d, d // 4, 2)
+    read_deconv(b, up.up1.proj, up.up1.bias, "mask_decoder.upscale_conv1", d, d // 4, 2)
     read_wb(b, up.up_ln, "mask_decoder.upscale_layer_norm")
-    read_deconv(b, up.up2, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
+    read_deconv(b, up.up2.proj, up.up2.bias, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
 
     md = s.mask_dec
     pe = "prompt_encoder.shared_embedding.positional_embedding"
@@ -111,6 +97,15 @@ def read_hf(b, s, c):
     read_mlp3(b, md.obj_score_head, "mask_decoder.pred_obj_score_head")
     read_mlp3(b, md.obj_pointer_proj, "object_pointer_proj")
 
+    for i in range(2):
+        read_conv(b, s.mask_prompt.down_convs[i], "prompt_encoder.mask_embed.conv{}".format(i + 1))
+        read_wb(b, s.mask_prompt.down_lns[i], "prompt_encoder.mask_embed.layer_norm{}".format(i + 1))
+    read_conv(b, s.mask_prompt.proj, "prompt_encoder.mask_embed.conv3")
+
+    if c.video:
+        read_memories(b, s, c)
+
+def read_memories(b, s, c):
     ma = s.mem_attn
     for i, l in enumerate(ma.layers):
         lp = "memory_attention.layers.{}.".format(i)
@@ -148,14 +143,14 @@ def read_hf(b, s, c):
         b.read(fb.scale, fp + "scale")
     read_conv(b, me.out_proj, "memory_encoder.projection")
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
+    if not c.video:
+        b.leaves_out("what follows an object through a clip", ["memory_attention.", "memory_encoder.", "memory_temporal_positional_encoding", "temporal_positional_encoding_projection_layer.", "occlusion_spatial_embedding_parameter", "no_object_pointer"])
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: (
                 has("vision_encoder.backbone.patch_embed.projection.weight")
                 and has("mask_decoder.transformer.final_attn_token_to_image.q_proj.weight")
@@ -164,3 +159,23 @@ def checkpoints(b, s, m):
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]
+
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    # A width the codes' groups of 64 do not tile stays as it is; a stage's
+    # first block reads the stage before it.
+    dims = c.dims
+    rules = {
+        "mask_dec.final_t2i.**": target,
+        "mask_dec.hyper_mlps.**": compute(target),
+        # The scores of one object's masks lie nearer than codes tell apart.
+        "mask_dec.iou_head.**": compute(target),
+        "mem_enc.fuser.**": compute(target),
+    }
+    for i, dim in enumerate(dims):
+        if dim % 64 != 0:
+            rules["vision.stages.{}.**".format(i)] = compute(target)
+        if i > 0 and dims[i - 1] % 64 != 0:
+            for name in ["proj", "qkv"]:
+                rules["vision.stages.{}.0.{}.w".format(i, name)] = compute(target)
+    return rules

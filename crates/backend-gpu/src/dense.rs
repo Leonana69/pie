@@ -133,22 +133,6 @@ impl Dense {
         out
     }
 
-    /// Every vector kernel this choice takes at any rows, over every plane.
-    #[must_use]
-    pub fn vector_kernels(&self) -> Vec<Tactic> {
-        let mut all: Vec<Tactic> = Vec::new();
-        let every = self
-            .by_rows
-            .iter()
-            .chain(self.planes.iter().flat_map(|(_, by)| by.iter()));
-        for &(_, t) in every {
-            if t.vector > 0 && !all.contains(&t) {
-                all.push(t);
-            }
-        }
-        all
-    }
-
     /// The rows the choice has an entry at: a recording backend's rung tops,
     /// an eager one's row counts.
     #[must_use]
@@ -197,6 +181,7 @@ fn tier_code(tier: crate::kernels_slang::Tier) -> u32 {
         crate::kernels_slang::Tier::Subgroup => 1,
         crate::kernels_slang::Tier::Fp16 => 2,
         crate::kernels_slang::Tier::Coopmat => 3,
+        crate::kernels_slang::Tier::Bf16Matrix => 4,
     }
 }
 
@@ -271,37 +256,11 @@ pub fn settle_code(kernels: u32, dense: &Dense) -> u32 {
     )
 }
 
-/// Which of a settle's candidates' timings (`samples`, each candidate's
-/// fires, the incumbent first) decides its range: the one whose median
-/// widened by its spread (`median · (1 + spread)`) lies under every other's
-/// median narrowed by its own (`median · (1 − spread)`), so no repeat's noise
-/// could turn the two around; `None` where no candidate separates so (a tie
-/// inside the spreads: the incumbent stands). A candidate with no timing
-/// takes no part. Derived from the measured spreads alone, no margin chosen.
-#[must_use]
-pub fn settle_pick(samples: &[Vec<f64>]) -> Option<usize> {
-    let timed: Vec<(usize, f64, f64)> = samples
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.is_empty())
-        .map(|(i, s)| {
-            let (median, spread) = crate::rates::median_spread(s);
-            (i, median, spread)
-        })
-        .collect();
-    let &(winner, median, spread) = timed.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
-    let high = median * (1.0 + spread);
-    timed
-        .iter()
-        .filter(|&&(i, ..)| i != winner)
-        .all(|&(_, m, sp)| high < m * (1.0 - sp))
-        .then_some(winner)
-}
-
 /// The name a kernel is said by.
 pub(crate) fn name(tactic: &Tactic) -> String {
     match (tactic.vector, tactic.tier, tactic.wide) {
         (0, crate::kernels_slang::Tier::Coopmat, _) => "coopmat".to_owned(),
+        (0, crate::kernels_slang::Tier::Bf16Matrix, _) => "bf16 coopmat".to_owned(),
         (0, _, false) => "tiled".to_owned(),
         (0, _, true) => "wide tiled".to_owned(),
         (rows, ..) => format!("gemv x{rows}"),
@@ -358,8 +317,9 @@ impl std::fmt::Display for Weighed {
         if self.held {
             return write!(
                 f,
-                "rung {}: {} held from the rung below, or the profile's path's below none (no \
-                 kernel was timed at these rows at any of the model's planes)",
+                "rung {}: {} held from the last rung timed, else by the work's shape, else the \
+                 profile's path's (no kernel was timed at these rows at any of the model's \
+                 planes)",
                 self.top,
                 name(&self.costs[self.taken].0)
             );
@@ -396,7 +356,7 @@ fn rows_a_workgroup(target: Target, tactic: &Tactic) -> u32 {
 /// under SPIR-V's cooperative-matrix tier, else the narrow and the wide.
 #[must_use]
 pub fn tiled_kernels(target: Target, base: Tactic) -> Vec<Tactic> {
-    if target == Target::Spirv && base.tier == crate::kernels_slang::Tier::Coopmat {
+    if target == Target::Spirv && base.tier.multiplies() {
         vec![Tactic { vector: 0, ..base }]
     } else {
         [false, true]
@@ -461,62 +421,6 @@ pub fn planes(counts: &Counts, multiplied: Option<&[(u32, u32)]>) -> Vec<(u32, u
         planes.push((vocab, depth, 1, counts.head_bytes as f64));
     }
     planes
-}
-
-/// `tactic`'s time, ns, at `rows` of one `n x k` plane by its curve there
-/// (`rates`): past the curve's last point at that point's rate, never
-/// below it. `None` where no point was timed at the plane.
-#[must_use]
-pub fn plane_ns(
-    target: Target,
-    rates: &profile::rates::Rates,
-    tactic: Tactic,
-    (n, k): (u32, u32),
-    rows: u32,
-) -> Option<f64> {
-    let curves = rates.kernel_curves.as_deref()?;
-    let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-    let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
-    let (&(first, _), &(most, last)) = (found.curve.first()?, found.curve.last()?);
-    let flops = |at: u32| 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
-    if rows > most {
-        return (last > 0.0).then(|| flops(rows) / (last * 1e3));
-    }
-    let at = rows.max(first);
-    profile::curves::interpolate(&found.curve, f64::from(at)).map(|t| flops(at) / (t * 1e3))
-}
-
-/// How many times `standing`'s dense matmul time at `rows` over `planes`
-/// `option`'s takes, by the kernels' curves (`rates`): the most it could
-/// lengthen a step `standing` is estimated at. `None` where a curve does
-/// not price a kernel either takes at a plane.
-#[must_use]
-pub fn slower_by(
-    target: Target,
-    rates: &profile::rates::Rates,
-    planes: &[(u32, u32, u32, f64)],
-    standing: &Dense,
-    option: &Dense,
-    rows: u32,
-) -> Option<f64> {
-    let curves = rates.kernel_curves.as_deref()?;
-    let time = |tactic: Tactic, n: u32, k: u32| -> Option<f64> {
-        let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-        let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
-        let (&(first, _), &(most, _)) = (found.curve.first()?, found.curve.last()?);
-        if rows > most {
-            return None;
-        }
-        let at = rows.max(first);
-        let flops = 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
-        profile::curves::interpolate(&found.curve, f64::from(at)).map(|t| flops / (t * 1e3))
-    };
-    let (mut was, mut is) = (0.0, 0.0);
-    for &(n, k, count, _) in planes {
-        was += f64::from(count) * time(standing.at(rows, n, k), n, k)?;
-        is += f64::from(count) * time(option.at(rows, n, k), n, k)?;
-    }
-    (was > 0.0).then_some(is / was)
 }
 
 /// The dense tactic over `rungs` (ascending rows) on `target`, the model's
@@ -662,8 +566,7 @@ fn pick(
     // cheaper than where it was last timed). `None` where no point was
     // timed at the plane.
     let timed_at = |tactic: Tactic, n: u32, k: u32, rows: u32| -> Option<(f64, bool)> {
-        let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-        let found = curves.iter().find(|c| c.id() == (kind, key, n, k))?;
+        let found = crate::rates::curve_at(target, tactic, n, k, curves)?;
         let curve = &found.curve;
         let (&(first, _), &(most, last)) = (curve.first()?, curve.last()?);
         let flops = |at: u32| 2.0 * f64::from(at) * f64::from(n) * f64::from(k);
@@ -706,11 +609,9 @@ fn pick(
     // `rows` (`KernelCurve::BEATEN`): shown slower there than a tile.
     let beaten_by = |tactic: Tactic, rows: u32| -> bool {
         planes.iter().any(|&(n, k, ..)| {
-            let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-            curves.iter().any(|c| {
-                c.id() == (kind, key, n, k)
-                    && matches!(c.stop, Some((at, why))
-                        if why == profile::curves::KernelCurve::BEATEN && rows >= at)
+            crate::rates::curve_at(target, tactic, n, k, curves).is_some_and(|c| {
+                matches!(c.stop, Some((at, why))
+                    if why == profile::curves::KernelCurve::BEATEN && rows >= at)
             })
         })
     };
@@ -718,10 +619,7 @@ fn pick(
     // repeats, `(max - min) / median`, between its points in log rows): 0
     // where none was measured.
     let spread_at = |tactic: Tactic, n: u32, k: u32, rows: u32| -> f64 {
-        let (kind, key) = crate::rates::curve_key(target, tactic, n, k);
-        curves
-            .iter()
-            .find(|c| c.id() == (kind, key, n, k))
+        crate::rates::curve_at(target, tactic, n, k, curves)
             .and_then(|c| profile::curves::interpolate(&c.spread, f64::from(rows)))
             .unwrap_or(0.0)
     };
@@ -767,6 +665,7 @@ fn pick(
     let mut by_rows: Vec<(u32, Tactic)> = Vec::new();
     let mut weighed = Vec::with_capacity(rungs.len());
     let mut below = 0;
+    let mut timed: Option<Tactic> = None;
     for &rung in rungs {
         // The rung full prompt chunks land on is picked at its top rows,
         // where they land; every other rung over the rows it serves.
@@ -784,12 +683,15 @@ fn pick(
             .collect();
         if costs.is_empty() {
             // Past every curve at every plane: the incumbent's kernel, else
-            // the rung below's, else (no kernel timed at any rows, every
-            // curve stopped at its first by the bound or the buffer) the
-            // profile's path's own.
-            let kept = incumbent
-                .map(|of| of(rung))
-                .unwrap_or_else(|| by_rows.last().map_or_else(|| tiled(rung), |&(_, t)| t));
+            // that of the last rung timed, else (no kernel timed at any rows:
+            // a model whose planes no curve stated is of, or every curve
+            // stopped at its first by the bound or the buffer) the one that
+            // does the least work ([`least_work`]), else the profile's path's
+            // own.
+            let kept = (incumbent.map(|of| of(rung)))
+                .or(timed)
+                .or_else(|| least_work(target, &among, planes, bottom, rung))
+                .unwrap_or_else(|| untimed(target, tiled, rung));
             by_rows.push((rung, kept));
             weighed.push(Weighed {
                 bottom,
@@ -886,6 +788,7 @@ fn pick(
                 by_rows.push((rows, pick));
             }
         }
+        timed = by_rows.last().map(|&(_, tactic)| tactic);
         weighed.push(Weighed {
             bottom,
             top: rung,
@@ -939,24 +842,52 @@ impl Shaped {
     }
 }
 
+/// The profile path's tile at `rows` where nothing timed tells its narrow form
+/// from its wide one: WGSL's of 16 rows to twice as many, past them its of 64.
+fn untimed(target: Target, tiled: &dyn Fn(u32) -> Tactic, rows: u32) -> Tactic {
+    let base = tiled(rows);
+    Tactic {
+        wide: base.wide && !(target == Target::Wgsl && rows <= 32),
+        ..base
+    }
+}
+
+/// The candidate of `among` whose reads and flops ([`Shaped`]) over `planes`
+/// are each no more than every other's at `bottom` and at `top` rows, ties to
+/// the fewest rows a workgroup; `None` where they trade.
+fn least_work(
+    target: Target,
+    among: &[Tactic],
+    planes: &[(u32, u32, u32, f64)],
+    bottom: u32,
+    top: u32,
+) -> Option<Tactic> {
+    let of = |&t: &Tactic| [bottom, top].map(|rows| Shaped::of(target, t, planes, rows));
+    let works: Vec<[Shaped; 2]> = among.iter().map(of).collect();
+    (among.iter().zip(&works))
+        .filter(|(_, [b, p])| (works.iter()).all(|&[low, high]| b.within(low) && p.within(high)))
+        .map(|(&t, _)| t)
+        .min_by_key(|t| rows_a_workgroup(target, t))
+}
+
 /// [`choose`] where no kernel's curve is stated, under a load that skips
 /// measuring (`engine::rates::Measuring::Skip`): each rung's kernel
 /// estimated from the work's shape ([`Shaped`]) at its bottom and top rows
 /// (each row count's own on an eager backend).
 ///
-/// - With the device's roofline stated (`roofline`): each candidate's cost
-///   a plane its launch and the longer of its weight reads at the stated
-///   bandwidth and its padded flops at the stated matmul rate at the rows
-///   it computes, the least regret taken as [`choose`] takes it.
-/// - With none: the candidate whose reads and flops are each no more than
-///   every other's at both ends (by the roofline, `max(bytes / bandwidth,
-///   flops / rate)`, it is no slower on any device); ties to the fewest
-///   rows a workgroup. A vector kernel reads each plane once for the rows
-///   one workgroup carries ([`gemm::VECTOR_ROWS`]) and pads none, so it is
-///   that kernel up to the most rows a vector workgroup carries. Past them
-///   it reads more often and a tile pads more: which is faster turns on the
-///   bandwidth and flops no layer states, and the rung keeps the profile
-///   path's kernel (`tiled`).
+/// - The candidate whose reads and flops are each no more than every
+///   other's at both ends: by the roofline, `max(bytes / bandwidth, flops /
+///   rate)`, it is no slower on any device, whatever rates are stated (a rate
+///   timed over many rows says little of a tile that lands one). Ties to the
+///   fewest rows a workgroup. A vector kernel reads each plane once for the
+///   rows one workgroup carries ([`gemm::VECTOR_ROWS`]) and pads none, so it
+///   is that kernel up to the most rows a vector workgroup carries.
+/// - Past them it reads more often and a tile pads more. With the device's
+///   roofline stated (`roofline`): each candidate's cost a plane its launch
+///   and the longer of its weight reads at the stated bandwidth and its
+///   padded flops at the stated matmul rate at the rows it computes, the
+///   least regret taken as [`choose`] takes it. With none, the rung keeps the
+///   profile path's kernel (`tiled`).
 ///
 /// Each rung's estimate, in words, beside the choice.
 pub fn by_shape(
@@ -995,94 +926,66 @@ pub fn by_shape(
     // The kernel taken over `bottom..=top` rows, and why.
     let decide = |bottom: u32, top: u32| -> (Tactic, String) {
         let among = candidates(top);
-        match roofline {
-            Some(c) => {
-                let costs: Vec<(Tactic, f64, f64)> = among
-                    .iter()
-                    .map(|&t| (t, cost(c, t, bottom), cost(c, t, top)))
-                    .collect();
-                let taken = Weighed::least_regret(&costs, &rows_of);
-                let at = |pick: fn(&(Tactic, f64, f64)) -> f64| {
-                    costs
-                        .iter()
-                        .map(|c| format!("{} {:.1} µs", name(&c.0), pick(c) / 1e3))
-                        .collect::<Vec<_>>()
-                        .join(" vs ")
-                };
-                (
-                    costs[taken].0,
-                    format!(
-                        "{} by the stated roofline over the work's shape ({top} rows: {}; \
-                         {bottom} rows: {})",
-                        name(&costs[taken].0),
-                        at(|c| c.2),
-                        at(|c| c.1)
-                    ),
-                )
-            }
-            None => {
-                let work = |t: Tactic| {
-                    (
-                        Shaped::of(target, t, planes, bottom),
-                        Shaped::of(target, t, planes, top),
-                    )
-                };
-                let no_worse = |t: Tactic| {
-                    let (b, p) = work(t);
-                    among.iter().all(|&o| {
-                        let (ob, op) = work(o);
-                        b.within(ob) && p.within(op)
-                    })
-                };
-                let said = |t: Tactic| {
-                    let (b, p) = work(t);
-                    format!(
-                        "{} {:.1} MB read, {:.2} GFLOP at {top} rows ({:.1} MB, {:.2} GFLOP at \
-                         {bottom})",
-                        name(&t),
-                        p.bytes / 1e6,
-                        p.flops / 1e9,
-                        b.bytes / 1e6,
-                        b.flops / 1e9
-                    )
-                };
-                match among
-                    .iter()
-                    .copied()
-                    .filter(|&t| no_worse(t))
-                    .min_by_key(|t| rows_of(t))
-                {
-                    Some(t) => (
-                        t,
-                        format!(
-                            "{} by the work's shape: it reads no more weight and computes no \
-                             more rows than any other kernel, so no bandwidth or flops makes \
-                             another faster ({})",
-                            name(&t),
-                            said(t)
-                        ),
-                    ),
-                    None => {
-                        let path = tiled(top);
-                        (
-                            path,
-                            format!(
-                                "{} the profile path's: no kernel reads and computes no more \
-                                 than every other (fewer weight reads trade against fewer \
-                                 padded rows, which the device's bandwidth and flops weigh, and \
-                                 no layer states them: {})",
-                                name(&path),
-                                among
-                                    .iter()
-                                    .map(|&t| said(t))
-                                    .collect::<Vec<_>>()
-                                    .join("; ")
-                            ),
-                        )
-                    }
-                }
-            }
+        let work = |t: Tactic| {
+            (
+                Shaped::of(target, t, planes, bottom),
+                Shaped::of(target, t, planes, top),
+            )
+        };
+        let said = |t: Tactic| {
+            let (b, p) = work(t);
+            format!(
+                "{} {:.1} MB read, {:.2} GFLOP at {top} rows ({:.1} MB, {:.2} GFLOP at {bottom})",
+                name(&t),
+                p.bytes / 1e6,
+                p.flops / 1e9,
+                b.bytes / 1e6,
+                b.flops / 1e9
+            )
+        };
+        if let Some(t) = least_work(target, &among, planes, bottom, top) {
+            let why = format!(
+                "{} by the work's shape: it reads no more weight and computes no more rows than \
+                 any other kernel, so no bandwidth or flops makes another faster ({})",
+                name(&t),
+                said(t)
+            );
+            return (t, why);
         }
+        let Some(c) = roofline else {
+            let path = untimed(target, &tiled, top);
+            let why = format!(
+                "{} the profile path's: no kernel reads and computes no more than every other \
+                 (fewer weight reads trade against fewer padded rows, which the device's \
+                 bandwidth and flops weigh, and no layer states them: {})",
+                name(&path),
+                among
+                    .iter()
+                    .map(|&t| said(t))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            return (path, why);
+        };
+        let costs: Vec<(Tactic, f64, f64)> = among
+            .iter()
+            .map(|&t| (t, cost(c, t, bottom), cost(c, t, top)))
+            .collect();
+        let taken = Weighed::least_regret(&costs, &rows_of);
+        let at = |pick: fn(&(Tactic, f64, f64)) -> f64| {
+            costs
+                .iter()
+                .map(|c| format!("{} {:.1} µs", name(&c.0), pick(c) / 1e3))
+                .collect::<Vec<_>>()
+                .join(" vs ")
+        };
+        let why = format!(
+            "{} by the stated roofline over the work's shape ({top} rows: {}; {bottom} rows: {})",
+            name(&costs[taken].0),
+            at(|c| c.2),
+            at(|c| c.1)
+        );
+        (costs[taken].0, why)
     };
     let mut by_rows: Vec<(u32, Tactic)> = Vec::new();
     let mut said = Vec::with_capacity(rungs.len());
@@ -1259,7 +1162,7 @@ mod tests {
     }
 
     /// A profile stating no kernel's curve is refused by the key; one stating
-    /// none at the model's planes takes the profile's path's own tactic; one
+    /// none at the model's planes takes the kernel of the least work; one
     /// stating the tiled kernel's alone picks it.
     #[test]
     fn a_missing_rate_is_refused_by_its_key() {
@@ -1288,10 +1191,10 @@ mod tests {
             true,
             None,
         );
-        // No kernel timed at the model's planes: the profile's path's own,
-        // said as held, never a refused load.
+        // No kernel timed at the model's planes: the one that reads and
+        // computes the least, said as held, never a refused load.
         let (dense, weighed) = refused.unwrap();
-        assert_eq!(dense.at(1, 4096, 4096), coopmat(1));
+        assert_eq!(dense.at(1, 4096, 4096).vector, 1);
         assert!(weighed.iter().all(|w| w.held), "{weighed:?}");
         let (dense, _) = choose(
             Target::Spirv,
@@ -1304,6 +1207,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dense.at(1, 4096, 4096).vector, 0);
+    }
+
+    /// A model whose planes no stated curve is of, beside curves of other
+    /// planes, takes the kernel that reads and computes the least while one
+    /// does, never a tile for one row; past them the path's.
+    #[test]
+    fn a_model_of_untimed_planes_takes_the_least_work() {
+        let mut elsewhere = rates(None, Vec::new());
+        set_vectors(&mut elsewhere, vec![(8, vec![(1, 1.0), (64, 6.0)])]);
+        let planes = [(1152, 1152, 1, 2.0 * 1152.0 * 1152.0)];
+        let rungs = [1, 2, 4, 8, 16, 32, 64];
+        for (target, records) in [(Target::Spirv, true), (Target::Wgsl, false)] {
+            let (dense, _) =
+                choose_unrated(target, &rungs, coopmat, &elsewhere, &planes, records, None)
+                    .unwrap();
+            let picked = |rows: u32| dense.at(rows, 1152, 1152);
+            let vectors = rungs.map(|rows| picked(rows).vector);
+            assert_eq!(vectors, [1, 4, 4, 8, 16, 0, 0], "{target:?}");
+            // (a tile of 64 for 32 rows where the narrow one is of 16)
+            assert_eq!(picked(32).wide, target == Target::Spirv);
+            assert_eq!(picked(64), coopmat(64));
+        }
+    }
+
+    /// Past curves that stop short, the kernel of the last rung timed is held:
+    /// at 256 rows, a full chunk no tile pads, as at 64.
+    #[test]
+    fn past_its_curves_a_model_holds_the_last_rung_s_kernel() {
+        let mut short = rates(None, Vec::new());
+        set_vectors(&mut short, vec![(8, vec![(1, 1.0), (64, 6.0)])]);
+        for (target, records) in [(Target::Spirv, true), (Target::Wgsl, false)] {
+            let (dense, weighed) = choose(
+                target,
+                &[16, 64, 256],
+                coopmat,
+                &short,
+                &[(4096, 4096, 1, 2.0 * 4096.0 * 4096.0)],
+                records,
+                Some(256),
+            )
+            .unwrap();
+            assert_eq!(
+                weighed.iter().map(|w| w.held).collect::<Vec<_>>(),
+                [false, false, true]
+            );
+            assert_eq!(
+                [64, 256].map(|rows| dense.at(rows, 4096, 4096).vector),
+                [8, 8],
+                "{target:?}"
+            );
+        }
     }
 
     /// A curve stopped short of a rung's rows (the phone's head, its vector

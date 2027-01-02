@@ -25,6 +25,13 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     /// The single `[model]` table. Pie serves exactly one model.
     pub model: ModelConfig,
+    /// Adapters served beside the model (`[[adapters]]`), and places kept for
+    /// those programs bring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapters: Vec<AdapterConfig>,
+    /// The files the model's slots are laid from (`[slots]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<SlotsConfig>,
     /// Which backend runs the model, on what devices.
     pub engine: EngineConfig,
     /// Batching and timeout policy. Every field has a measured default; the
@@ -46,6 +53,94 @@ pub struct Config {
     /// `/_pie/*` answers.
     #[serde(default)]
     pub routes: std::collections::BTreeMap<String, RouteConfig>,
+}
+
+/// `[slots]`: the `folder` of files requests pick from by their names, each
+/// laid in a slot of the model while it is asked for: a diffusion model's
+/// ControlNets, as `ztensor import` writes them.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotsConfig {
+    pub folder: PathBuf,
+}
+
+/// One `[[adapters]]`: a LoRA adapter's folder as PEFT writes it, under the
+/// name requests ask for it by (`name = "tldr"`, `path = "/adapters/tldr"`);
+/// or a place for the adapters programs bring themselves, of rank `rank`, at
+/// each linear layer whose path ends in one of `linears`
+/// (`linears = ["attn.q", "attn.v"]`, `rank = 16`). Either is LoRA, or of the
+/// `method` it names: a `.poem` that ships (`"ia3.poem"`), or a path. Or a
+/// `folder` of LoRA adapters a request picks from by their files' names, several
+/// at once and each at a strength, read as they are asked for: with `linears`,
+/// where they may correct the model (every linear layer, where not stated), and
+/// `rank`, the most those of one request may have together.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterConfig {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+    #[serde(default)]
+    pub linears: Vec<String>,
+    #[serde(default)]
+    pub rank: Option<u32>,
+    #[serde(default)]
+    pub method: Option<String>,
+}
+
+impl AdapterConfig {
+    /// The name and folder of one served.
+    #[must_use]
+    pub fn served(&self) -> Option<(&str, &Path)> {
+        Some((self.name.as_deref()?, self.path.as_deref()?))
+    }
+
+    /// The linear layers and the rank of a place kept.
+    #[must_use]
+    pub fn place(&self) -> Option<(&[String], u32)> {
+        // (a method's banks may have no rank: they are asked at 1)
+        let rank = self.rank.or(self.method.as_ref().map(|_| 1))?;
+        (self.name.is_none() && self.folder.is_none()).then_some((&self.linears[..], rank))
+    }
+
+    /// The folder requests pick from, and the places kept for its adapters.
+    #[must_use]
+    pub fn shelf(&self) -> Option<runtime::adapters::Shelf<'_>> {
+        Some(runtime::adapters::Shelf {
+            dir: self.folder.as_deref()?,
+            linears: &self.linears,
+            rank: self.rank.unwrap_or(runtime::adapters::RANK),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        let one = match (self.served(), self.place()) {
+            _ if self.folder.is_some() => {
+                self.name.is_none()
+                    && self.path.is_none()
+                    && self.method.is_none()
+                    && self.rank != Some(0)
+            }
+            (Some((name, _)), None) => {
+                !name.trim().is_empty()
+                    && self.linears.is_empty()
+                    && (self.rank.is_none() || self.method.is_some())
+                    && self.rank != Some(0)
+            }
+            (None, Some((linears, rank))) => !linears.is_empty() && rank > 0 && self.path.is_none(),
+            _ => false,
+        };
+        ensure!(
+            one,
+            "[[adapters]] states a `name` and a `path`, or `linears` and a `rank`, and either a \
+             `method` where it is not LoRA; or a `folder` of LoRA adapters alone, and for it \
+             `linears` and a `rank` where not every one is kept a place at the usual rank"
+        );
+        Ok(())
+    }
 }
 
 /// A route's driver: its file (`"chatml.wasm"`, looked up among the
@@ -159,7 +254,7 @@ impl Config {
     }
 
     /// State a diagnostics word list into `[engine] diagnostics`
-    /// — what `pie serve --diag …` / `pie run --diag …` does to the config it
+    /// — what `pie-server --diag …` does to the config it
     /// just read, so a person debugging never edits a file to turn a trace on.
     ///
     /// The words themselves are the shell's vocabulary and are parsed there
@@ -170,7 +265,7 @@ impl Config {
     ///
     /// An engine flavor with no diagnostics record. A flag that quietly did
     /// nothing would be the same silence the typed record exists to end.
-    /// `pie serve --no-measure`: the load times nothing (`[engine] measure
+    /// `pie-server --no-measure`: the load times nothing (`[engine] measure
     /// = false`), refused by name on an engine that does not skip yet.
     pub fn skip_measuring(&mut self) -> Result<()> {
         self.engine.measure = false;
@@ -206,6 +301,24 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        ensure!(
+            self.adapters
+                .iter()
+                .filter(|one| one.folder.is_some())
+                .count()
+                <= 1,
+            "[[adapters]] states two folders: requests pick from one"
+        );
+        let mut names = std::collections::BTreeSet::from([self.model.name.as_str()]);
+        for adapter in &self.adapters {
+            adapter.validate()?;
+            if let Some((name, _)) = adapter.served() {
+                ensure!(
+                    names.insert(name),
+                    "[[adapters]] name = {name:?}: the model or another adapter is served by it"
+                );
+            }
+        }
         let mut normals: std::collections::BTreeMap<String, &str> = Default::default();
         for (prefix, route) in &self.routes {
             ensure!(
@@ -232,14 +345,6 @@ impl Config {
         self.runtime.validate(Self::max_frames(self.engine.kind))?;
         self.sandbox.validate()?;
         self.cluster.validate()?;
-        self.offload.validate()?;
-        ensure!(
-            self.runtime.loras_dir.is_none()
-                || (self.offload.listen.is_none()
-                    && self.offload.prefill_min_suffix_tokens.is_none()),
-            "runtime.loras_dir with offload.listen or offload.prefill_min_suffix_tokens: a peer \
-             would compute another worker's passes with weights of its own; leave one out"
-        );
         Ok(())
     }
 
@@ -279,67 +384,24 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OffloadConfig {
-    /// Shortest uncached suffix worth a helper's prefill. Unset, this
-    /// worker's passes stay home whatever helpers the cluster names
-    /// (`placement/helpers`).
+    /// Shortest uncached suffix worth a helper's prefill, its pages carried
+    /// by the cluster's `pie-pool`: while the cluster has none, every pass
+    /// runs at home, said once in the log. Unset, this worker's passes stay
+    /// home whatever helpers the cluster names (`placement/helpers`).
     #[serde(default)]
     pub prefill_min_suffix_tokens: Option<usize>,
-    /// How KV pages cross between workers — see [`OffloadTransfer`].
-    #[serde(default)]
-    pub transfer: OffloadTransfer,
     /// Where this worker serves other workers' passes (`host:port`); omit to
     /// serve none. The cluster reads it as the worker's `pie/prefill-listen`:
     /// the default cluster policy names every such worker a helper. Which
-    /// workers prefill this one's passes, and which pools keep its runs, are
-    /// the cluster policy's (`placement/helpers`, `replication/workers`).
+    /// workers prefill this one's passes is the cluster policy's
+    /// (`placement/helpers`).
     #[serde(default)]
     pub listen: Option<String>,
 }
 
-impl Default for OffloadConfig {
-    fn default() -> Self {
-        Self {
-            prefill_min_suffix_tokens: None,
-            transfer: OffloadTransfer::Auto,
-            listen: None,
-        }
-    }
-}
-
-impl OffloadConfig {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            cfg!(feature = "nixl") || self.transfer != OffloadTransfer::Nixl,
-            "[offload] transfer = \"nixl\" needs a build with the `nixl` feature; \"auto\" \
-             takes the bulk link"
-        );
-        Ok(())
-    }
-}
-
-/// How KV pages cross between workers.
-///
-/// `Nixl` reads a peer's kv in place, device to device, where both workers
-/// export kv of one layout; a build without the `nixl` feature (built
-/// against `NIXL_PREFIX`) refuses it. Otherwise the pages' bytes ride the
-/// bulk link, a peer's prefill streamed back a layer at a time as it is
-/// computed. `Auto` takes the bulk link: the stream overlaps the transfer
-/// with the prefill, a read in place starts only once it is done, and only
-/// the operator knows whether NIXL reaches the peer's device memory directly
-/// (RDMA, NVLink) or copies it through host memory over TCP.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OffloadTransfer {
-    Inline,
-    Nixl,
-    #[default]
-    Auto,
-}
-
-/// Cluster topology this worker joins (`pie-controller` + role + gateways).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
@@ -429,21 +491,36 @@ pub struct ServerConfig {
     /// capped at 64.
     #[serde(default = "default_worker_threads")]
     pub worker_threads: usize,
-    /// Largest blob a client may upload in one request.
+    /// Largest body or file a client may send in one request.
     #[serde(default = "default_max_upload")]
     pub max_upload: ByteSize,
     /// Whether clients may install their own programs, each tenant under
     /// its own names. Off, a client runs only the system's: the built-ins
-    /// and what `pie inferlet install` put here.
+    /// and what lies in `[runtime] inferlets_dir`.
     #[serde(default = "default_true")]
     pub allow_upload: bool,
     /// Whether a client may write new weights over the served model's (`reload_weights`).
     #[serde(default)]
     pub allow_weight_reload: bool,
-    /// A file holding the token every client request must carry as
-    /// `Authorization: Bearer <token>`. Unset, no token is asked for.
+    /// A file holding the token client requests must carry as
+    /// Authorization: Bearer <token>. Unset, no token is asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token_file: Option<PathBuf>,
+    /// How long a stop waits for running requests; what still runs then is
+    /// cut off. With the seconds the teardown takes after it
+    /// (`daemon::stop::TEARDOWN`) and what the system takes to have a device's
+    /// memory back it stays under what a supervisor allows:
+    /// Docker kills after 10 s (`stop_grace_period`), systemd after 90
+    /// (`TimeoutStopSec`), so a longer drain takes a longer one there.
+    #[serde(default = "default_drain")]
+    pub drain: Duration,
+}
+
+/// [`ServerConfig::drain`] where none is stated.
+const DRAIN_SECS: u64 = 5;
+
+fn default_drain() -> Duration {
+    Duration::from_secs(DRAIN_SECS)
 }
 
 impl Default for ServerConfig {
@@ -456,6 +533,7 @@ impl Default for ServerConfig {
             allow_upload: true,
             allow_weight_reload: false,
             auth_token_file: None,
+            drain: default_drain(),
         }
     }
 }
@@ -528,14 +606,13 @@ pub struct SandboxConfig {
     /// `allow_fs` is set.
     #[serde(default = "default_scratch_dir")]
     pub scratch_dir: PathBuf,
-    /// Allow outbound network from inferlets at all. `false` is the tight
-    /// setting -- it is the only one that also stops `wasi:http`.
+    /// Allow outbound network from inferlets at all.
     #[serde(default = "default_true")]
     pub allow_network: bool,
-    /// Hosts an inferlet may reach, `["*"]` for any.
-    ///
-    /// Filters `wasi:sockets` only; `wasi:http` bypasses it, so use
-    /// `allow_network = false` instead when that matters.
+    /// The addresses an inferlet's requests may reach (`10.0.0.0/8`,
+    /// `127.0.0.1:8080`, `[::1]:80-90`), `["*"]` for any. No names: a
+    /// request's host is resolved, and refused unless every address it has is
+    /// among these.
     #[serde(default = "default_network_allowed_hosts")]
     pub network_allowed_hosts: Vec<String>,
     /// Instances the wasmtime pooling allocator may hold. A ceiling on
@@ -703,21 +780,29 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// The architecture `arch` and `args` state.
+    /// What `arch` and `args` state; the file unnamed where no `arch` is.
     ///
     /// # Errors
     ///
-    /// No `arch` stated.
-    pub fn arch(&self) -> Result<runtime::arch::Arch> {
-        let file = self.arch.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "model {:?}: name the architecture serving {:?}: `[model] arch = \
-                 \"<family>.poem\"` in the config, or `--arch <family>.poem`",
-                self.name,
-                self.weights,
-            )
-        })?;
-        runtime::arch::Arch::of_table(file, &self.args).map_err(|why| anyhow::anyhow!(why.0))
+    /// An argument that is no scalar.
+    pub fn stated(&self) -> Result<runtime::arch::Arch> {
+        runtime::arch::Arch::of_table(self.arch.as_deref().unwrap_or_default(), &self.args)
+            .map_err(|why| anyhow::anyhow!(why.0))
+    }
+
+    /// The architecture serving `artifact`, the one it names as this config
+    /// restates it; and the driver it names.
+    ///
+    /// # Errors
+    ///
+    /// An artifact that names no .poem.
+    pub fn arch(
+        &self,
+        artifact: &Path,
+    ) -> Result<(runtime::arch::Arch, Option<runtime::arch::Driver>)> {
+        let (named, driver) = runtime::arch::Arch::of_artifact(artifact)
+            .map_err(|why| anyhow::anyhow!("model {:?}: {}", self.name, why.0))?;
+        Ok((named.restated(self.stated()?), driver))
     }
 
     /// Sets each of `args` over what `[model] args` states.
@@ -806,6 +891,13 @@ pub struct RuntimeConfig {
     /// `--no-enable-prefix-caching`). Default `true`.
     #[serde(default = "default_true")]
     pub prefix_caching: bool,
+    /// Whether tokens may be taken back on a model of short convolutions
+    /// alone (LFM2, LFM3, Inkling), as an inferlet that drafts, runs beams or
+    /// retracts asks: its rows then wait in a buffer until they are folded,
+    /// which takes memory and time a plain chat has no use for. A model with
+    /// any other state takes them back regardless. Default `false`.
+    #[serde(default)]
+    pub retraction: bool,
     /// Derived cache directory override; unset uses the OS cache directory (`~/.cache/pie` or `~/Library/Caches/pie`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<PathBuf>,
@@ -816,11 +908,6 @@ pub struct RuntimeConfig {
     /// Optional `<language>.wasm` directory; unset searches `<exe_dir>/../share/pie/languages`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages_dir: Option<PathBuf>,
-    /// Optional directory of the LoRAs a request may name (`.zt` files
-    /// `ztensor import` writes of them), read as each request asks, so one laid
-    /// there needs no restart; unset serves the model's own weights alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loras_dir: Option<PathBuf>,
     /// Optional persistent directory for installed inferlets; unset keeps uploads purely in memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferlets_dir: Option<PathBuf>,
@@ -849,10 +936,10 @@ impl Default for RuntimeConfig {
             worker_policy: default_worker_policy(),
             snapshot_budget: default_snapshot_budget(),
             prefix_caching: true,
+            retraction: false,
             cache_dir: None,
             models_dir: None,
             languages_dir: None,
-            loras_dir: None,
             inferlets_dir: None,
             snapshot_dir: None,
         }
@@ -942,17 +1029,27 @@ pub struct EngineConfig {
     /// not fit.
     #[serde(default)]
     pub max_context: Option<u32>,
+    /// The longest an app that states no `max_context` is served, or the
+    /// model's own where that is shorter ([`crate::embed::Settings`]).
+    #[serde(skip)]
+    pub context_at_most: Option<u32>,
     /// The most patches of pictures one fire reads, so of one picture: a
     /// larger picture is scaled down to it. Omit for 4096 at most (about
     /// one megapixel at 16-pixel patches), or more where the model's
     /// program states more; a higher one takes more of the device's memory.
     #[serde(default)]
     pub max_patches: Option<u32>,
+    /// The most lanes one fire carries, so the most sequences that step
+    /// together: more wait their turn. Omit for the engine's own, which suits
+    /// a server; one user's load at few lanes is ready sooner and keeps less,
+    /// for it prepares no wider fire.
+    #[serde(default)]
+    pub max_lanes: Option<u32>,
     /// Whether a load times the device measurements no stored or committed
     /// profile states under a matching key (its rates, each dense kernel's
     /// curve at the model's planes, the dense settle), and keeps them for
     /// the next boot. `false` times nothing: each is served by the engine's
-    /// estimate, named in the load log, and nothing is stored (`pie serve
+    /// estimate, named in the load log, and nothing is stored (`pie-server
     /// --no-measure`). Vulkan, wgpu, and a one-device cuda engine (CUDA or
     /// ROCm); xla, whose load times nothing on the device, states it to the
     /// runtime, which estimates the host cover rather than timing it.
@@ -983,6 +1080,8 @@ pub struct EngineConfig {
 pub struct MemoryConfig {
     /// The most device memory this load takes (`"20GiB"`), per device, for
     /// a device shared with another process. Omit to use the whole device.
+    /// The cpu engine's device is the host: what a load may take of its
+    /// memory, weights, sequences and fires.
     pub budget_device: Option<ByteSize>,
     /// The tokens of kv the device holds (`3248 * page size`), for a run
     /// that must compare at a fixed cache: the device pool holds exactly
@@ -991,11 +1090,21 @@ pub struct MemoryConfig {
     /// device) cannot hold that. Omit to size the cache by what the device
     /// has. cuda only.
     pub kv_device_tokens: Option<u64>,
-    /// The most pinned host memory suspended kv pages and state slots may
-    /// take (`"32GiB"`), shared by the tensor-parallel ranks. Omit for every
-    /// seat at full context, within half of what the host has free (so
-    /// workers sharing a host each find room). pie cannot compute kv again,
-    /// so this is where memory contention goes: it cannot be turned off.
+    /// The host tier: the most host memory suspended kv pages and state slots
+    /// may take (`"32GiB"`), shared by the tensor-parallel ranks. Omitted, it
+    /// is the engine's to seat. cuda: every seat at the context served, within
+    /// half of what the host has free (so workers sharing a host each find
+    /// room) and four device pools. xla: what the device's pool holds. vulkan
+    /// and webgpu: none, what is suspended goes to the disk (`budget_disk`).
+    /// A device whose memory is the host's (metal, an integrated GPU, the cpu
+    /// engine) has none, and refuses one stated.
+    ///
+    /// A running request pushed out of the device goes to the tiers below and
+    /// is read back. A finished conversation's cached prompt is not kept on
+    /// the disk by the `default` policy: with no host tier it is dropped when
+    /// the device's room runs out, and the next turn reads its prompt again,
+    /// the same answer with a slower first word. Stated on vulkan or webgpu,
+    /// this keeps it.
     pub budget_host: Option<ByteSize>,
     /// The most host memory pinned for routed experts the device does not
     /// hold (`"16GiB"`), so that it reads one in place where a fire asks
@@ -1003,6 +1112,11 @@ pub struct MemoryConfig {
     /// fire asks, which is several times slower. Omit to pin them where that
     /// leaves at least half of the host's free memory. vulkan only.
     pub pinned_experts: Option<ByteSize>,
+    /// Whether weights the device has no room to hold may be streamed to it
+    /// from host memory as fires ask for them (a mixture's experts), which
+    /// answers, many times slower. `false`: the load is refused instead, with
+    /// what it lacked. Omit to let it stream. cuda only.
+    pub stream_weights: Option<bool>,
     /// The disk tier: the most disk suspended kv may spill into once the
     /// host tier is full (`"200GiB"`), shared by the ranks, in slot files
     /// under `disk_path`. Omitted: the engine derives it from what can be
@@ -1027,7 +1141,17 @@ pub struct MemoryConfig {
     /// be read is refused by name. The floor is what the load promised: one
     /// lane at the full `max_context`, the reserved chunks, the activation
     /// span and the dense weights, so a long `max_context` raises the floor
-    /// and with it lowers how far yield can press. Once pressure goes, the
+    /// and with it lowers how far yield can press: at the default context
+    /// (the model's own, where the device holds one sequence of it) the floor
+    /// may be most of the budget, and yield then does little. State a
+    /// `max_context` no longer than the requests need for it to give back
+    /// more. Nothing else that moves
+    /// the budget (the room the host has, a policy's budget) goes below it
+    /// either, for there no request is served; where the device refuses the
+    /// pool even that, a request that finds no room is refused by name until
+    /// the memory is let go.
+    /// The pressure is read each second while nothing runs too, so an idle
+    /// server gives back what it holds unused. Once pressure goes, the
     /// pool grows back only on demand, up to the target: nothing is
     /// allocated for nobody. At `1` the pool trims under moderate pressure
     /// too, by design; `0` never trims. Omitted, it is `0`: the pool holds
@@ -1078,10 +1202,12 @@ impl MemoryConfig {
             // Absent: the engine's derived tier; a stated 0: none.
             disk_kv_budget: self.budget_disk.map(|b| b.as_bytes()),
             disk_kv_dir: self.disk_path.clone(),
-            kv_export: false,
             host_programs: None,
             weights_held: true,
+            weights_stay: self.stream_weights == Some(false),
             pinned_experts: self.pinned_experts.map(|b| b.as_bytes()),
+            // The runtime's to state, of the adapters it read.
+            adapters: engine::Adapters::default(),
         }
     }
 
@@ -1138,6 +1264,12 @@ const fn default_ep_size() -> u32 {
 }
 
 impl EngineConfig {
+    /// The context a load of the served program states.
+    pub(crate) fn context(&self) -> Option<u32> {
+        let own = || crate::backend::declared_context().unwrap_or(u32::MAX);
+        (self.max_context).or_else(|| self.context_at_most.map(|most| most.min(own())))
+    }
+
     /// The named engine's own keys as its options struct.
     ///
     /// # Errors
@@ -1167,6 +1299,10 @@ impl EngineConfig {
         ensure!(
             self.max_patches != Some(0),
             "engine.max_patches = 0 reads no picture; omit it for the engine's own ceiling"
+        );
+        ensure!(
+            self.max_lanes != Some(0),
+            "engine.max_lanes = 0 serves no sequence; omit it for the engine's own ceiling"
         );
         ensure!(
             self.pipeline_parallel_size >= 1,
@@ -1202,6 +1338,12 @@ impl EngineConfig {
             self.memory.kv_device_tokens.is_none() || self.kind == EngineKind::Cuda,
             "engine.memory.kv_device_tokens sizes the cuda engine's device pool; the {} engine \
              does not size its pool by tokens, so omit the key",
+            self.kind.as_str()
+        );
+        ensure!(
+            self.memory.stream_weights.is_none() || self.kind == EngineKind::Cuda,
+            "engine.memory.stream_weights says whether the cuda engine may stream weights; the \
+             {} engine is not told so, so omit the key",
             self.kind.as_str()
         );
         match self.kind {
@@ -1309,6 +1451,22 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_stop_s_drain_is_the_server_s_where_stated() {
+        let with = |line: &str| {
+            let toml: toml::Table = MINIMAL_METAL.parse().unwrap();
+            let mut server = (toml.get("server").cloned())
+                .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+            let stated: toml::Table = line.parse().unwrap();
+            server.as_table_mut().unwrap().extend(stated);
+            let mut toml = toml;
+            toml.insert("server".into(), server);
+            Config::parse(&toml.to_string()).unwrap().server.drain
+        };
+        assert_eq!(with("").as_secs(), DRAIN_SECS);
+        assert_eq!(with("drain = \"40s\"").as_secs(), 40);
+    }
+
+    #[test]
     fn max_patches_is_the_engine_s_where_stated() {
         let with = |line: &str| Config::parse(&MINIMAL_METAL.replace("[engine]", line));
         assert_eq!(with("[engine]").unwrap().engine.max_patches, None);
@@ -1356,6 +1514,24 @@ mod tests {
         assert!(Config::parse(MINIMAL_METAL).unwrap().routes.is_empty());
     }
 
+    /// A cuda load may be told never to stream its weights, and may stream them
+    /// where it is told nothing; no other engine is told.
+    #[test]
+    fn a_cuda_load_may_be_told_to_hold_its_weights() {
+        let told = |text: &str| Config::parse(text).map(|cfg| cfg.engine.memory.residency());
+        let cuda = MINIMAL_METAL
+            .replace("type = \"metal\"", "type = \"cuda\"")
+            .replace("[\"metal:0\"]", "[\"cuda:0\"]");
+        assert!(!told(&cuda).expect("told nothing").weights_stay);
+        let hold = "\n[engine.memory]\nstream_weights = false\n";
+        assert!(told(&format!("{cuda}{hold}")).expect("told").weights_stay);
+        let why = told(&format!("{MINIMAL_METAL}{hold}")).expect_err("metal is not told");
+        assert!(
+            format!("{why:#}").contains("engine.memory.stream_weights"),
+            "{why:#}"
+        );
+    }
+
     /// `[model]` holds four keys: `name`, `arch`, `args`, `weights`; any
     /// other is an unknown key.
     #[test]
@@ -1366,13 +1542,12 @@ mod tests {
              weights = \"./qwen3-0.6b.zt\"",
         ))
         .expect("the four keys");
-        let arch = cfg.model.arch().unwrap();
+        let arch = cfg.model.stated().unwrap();
         assert_eq!(arch.file, "qwen3.poem");
         assert_eq!(arch.args.get("size"), Some(&poem::Arg::Str("0.6b".into())));
         assert_eq!(cfg.model.overrides().unwrap().kv, Some(poem::Dtype::E4m3));
         let unstated = Config::parse(MINIMAL_METAL).unwrap();
-        let why = unstated.model.arch().unwrap_err().to_string();
-        assert!(why.contains("--arch"), "{why}");
+        assert_eq!(unstated.model.stated().unwrap().file, "");
         let stated = MINIMAL_METAL.replace("[model]\n", "[model]\ndtype = \"bf16\"\n");
         let why = Config::parse_file(&stated, None).unwrap_err();
         assert!(

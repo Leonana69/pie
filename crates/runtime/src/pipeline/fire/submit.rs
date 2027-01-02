@@ -295,9 +295,10 @@ pub(super) fn holds_back<'a>(
         [] => None,
     })?;
     Some(format!(
-        "lane {lane} {what}, and this model's recurrent state (short convolutions no buffer \
-         carries) folds every row as it runs: a draft's verify, a beam or a pass that may be \
-         taken back would be answered wrongly on it; fold every row a pass writes, a lane a set"
+        "lane {lane} {what}, and this model's recurrent state folds every row as it runs, no \
+         buffer keeping them: a draft's verify, a beam or a pass that may be taken back would be \
+         answered wrongly on it. Load the model with `[runtime] retraction = true` for one (the \
+         CPU engine has none), or fold every row a pass writes, a lane a set"
     ))
 }
 
@@ -544,6 +545,8 @@ pub(super) fn written_span_of(
     lanes: &[usize],
     page: Option<u32>,
 ) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
+    // (a set written by readings that read no row of the kv list alone)
+    let page = page.filter(|_| !pageless(req, lanes));
     let rows = lanes
         .iter()
         .filter_map(|&lane| req.lanes.get(lane))
@@ -565,6 +568,26 @@ pub(super) fn written_span_of(
         None => 0..0,
     };
     (start..end, pages)
+}
+
+/// Whether none of `lanes` reads a row of the kv list: the rows they write
+/// are the set's ledger's, and take no pages.
+pub(super) fn pageless(req: &crate::engine::FireRequest, lanes: &[usize]) -> bool {
+    let mut read = (lanes.iter()).filter_map(|&lane| req.lanes.get(lane));
+    read.clone().next().is_some() && read.all(|lane| lane.pageless)
+}
+
+/// What `lanes`, one set's, write of it at `span` ([`written_span_of`]).
+pub(super) fn host_written(
+    req: &crate::engine::FireRequest,
+    lanes: &[usize],
+    (slots, pages): &(std::ops::Range<u64>, std::ops::Range<u64>),
+) -> Written {
+    // (no context bounds rows that take no pages)
+    match pageless(req, lanes) {
+        true => Written::Span(0..0, 0),
+        false => Written::Span(pages.clone(), slots.end),
+    }
 }
 
 pub(super) async fn open_pipeline<C: FireContext>(
@@ -599,10 +622,24 @@ pub(super) fn stamp_lane_facts<C: FireContext>(
     req: &mut crate::engine::FireRequest,
 ) -> Anyhow<Result<(), String>> {
     let pass = ctx.resources().get(fwd)?;
-    Ok(
-        crate::pipeline::instance::LaneFacts::stamp(&pass.facts, req)
-            .map_err(|refusal| format!("pipeline: {refusal}")),
-    )
+    if let Err(refusal) = crate::pipeline::instance::LaneFacts::stamp(&pass.facts, req) {
+        return Ok(Err(format!("pipeline: {refusal}")));
+    }
+    let sets = pass.kv_lanes.clone();
+    let placed = pass.devgeo.is_some() || pass.instance.program.binds_pages;
+    for (lane, rep) in req.lanes.iter_mut().zip(sets) {
+        let set: Resource<KvWorkingSet> = Resource::new_borrow(rep);
+        let set = ctx.resources().get(&set)?;
+        lane.adapter = set.adapter.as_ref().map(|adapter| adapter.id());
+        // Rows no reading takes from the kv list take pages of it all the
+        // same where the device names their slots through the set's table,
+        // and in a set that shares: its pages' keys name its checkpoints.
+        lane.pageless = lane.pageless && !placed && {
+            let stores = crate::store::registry::get(set.model, set.engine);
+            !crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| kv.shares(set.id))
+        };
+    }
+    Ok(Ok(()))
 }
 
 /// Each lane's bound spans as runs over its tokens.
@@ -657,7 +694,8 @@ pub(super) fn checked_piece_width(
 fn picture_width_refusal(rows: u32, capacity: usize) -> String {
     format!(
         "pipeline: indivisible media span of {rows} token rows exceeds the {capacity} tokens a fire \
-         holds — this request can never fit on this engine"
+         holds — this request can never fit on this engine. To read it, {}",
+        ::engine::load::PICTURE_ROOM
     )
 }
 
@@ -699,8 +737,10 @@ fn pass_media_fits(
             if limits.max_patch_rows > 0 && laid.span.rows as usize > limits.max_patch_rows {
                 return Err(format!(
                     "pipeline: a still of {} patch rows exceeds the {} patch rows a fire holds — \
-                     this request can never fit on this engine",
-                    laid.span.rows, limits.max_patch_rows
+                     this request can never fit on this engine. To read it, {}",
+                    laid.span.rows,
+                    limits.max_patch_rows,
+                    ::engine::load::PICTURE_ROOM
                 ));
             }
         }
@@ -738,8 +778,10 @@ fn pass_media_fits(
         if whole(&run) && limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
             return Err(format!(
                 "pipeline: indivisible media span of {} patch rows exceeds the {} patch rows a \
-                 fire holds — this request can never fit on this engine",
-                patches, limits.max_patch_rows
+                 fire holds — this request can never fit on this engine. To read it, {}",
+                patches,
+                limits.max_patch_rows,
+                ::engine::load::PICTURE_ROOM
             ));
         }
     }
@@ -756,6 +798,18 @@ fn pass_media_fits(
         ));
     }
     Ok(())
+}
+
+/// The token rows a fire of `req`'s lanes holds at most, every lane's
+/// together: the least their classes state
+/// (`poem_ir::LaneClass::fire_rows`), `None` where none does.
+pub(crate) fn row_ceiling(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+) -> Option<u32> {
+    (req.lanes.iter())
+        .filter_map(|lane| classes.of(lane.word)?.fire_rows)
+        .min()
 }
 
 /// The voxel rows a fire of `req`'s voxel lanes carries at most: the least
@@ -798,7 +852,61 @@ pub(crate) fn voxel_ceiling(
         })
 }
 
-/// Refuses at admission a pass with a lane past the learned position table
+/// Refuses at admission a lane reading out some of its rows alone, where its
+/// class reads each row beside the one read out of it
+/// (`poem_ir::LaneClass::reads_out_whole`): a draft head would take one row's
+/// position and slot for another's.
+pub(crate) fn admit_pass_readouts(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+) -> Result<(), String> {
+    for (at, lane) in req.lanes.iter().enumerate() {
+        if !(classes.of(lane.word)).is_some_and(|class| class.reads_out_whole) {
+            continue;
+        }
+        let rows = lane.tokens.len();
+        let read = match &lane.readout {
+            ::engine::Readout::None => 0,
+            ::engine::Readout::Last => rows.min(1),
+            ::engine::Readout::Rows(rows) => rows.len(),
+        };
+        if read != rows {
+            return Err(format!(
+                "pipeline: lane {at} drafts after each of its {rows} rows and reads out {read}; \
+                 read out every row of a pass that drafts"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses at admission a lane that keeps one group of a clip's frames
+/// (`poem_ir::LaneClass::frames`) on a working set that holds another's: a
+/// record holds them in one place. The first group a set runs stays with it.
+pub(crate) fn admit_pass_frames(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+    sets: &[crate::store::rs::RsWorkingSetId],
+    store: &std::sync::Mutex<crate::store::rs::RsStore>,
+) -> Result<(), String> {
+    for (at, (lane, &set)) in req.lanes.iter().zip(sets).enumerate() {
+        let Some(group) = classes.of(lane.word).and_then(|class| class.frames) else {
+            continue;
+        };
+        let kept = store.lock().unwrap().keep_frames(set, group);
+        if !kept.map_err(|error| format!("pipeline: {error}"))? {
+            return Err(format!(
+                "pipeline: lane {at}'s working set holds the frames another reading of the \
+                 model keeps of a clip, and this one's would lie over them: give each reading \
+                 a working set of its own"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses at admission a pass with a lane past the most rows its program
+/// states (`poem_ir::LaneClass::most`), or past the learned position table
 /// its class reads (`poem_ir::LaneClass::positions`), whose rows past it a
 /// device reads as the table's first. A lane stating no positions runs on
 /// from the rows it is known to hold (`held`). A class reading its table at
@@ -815,9 +923,9 @@ pub(crate) fn admit_pass_positions(
         let Some(class) = classes.of(lane.word) else {
             continue;
         };
-        let Some(rows) = class.positions else {
+        if class.positions.is_none() && class.most.is_none() {
             continue;
-        };
+        }
         let mut end = match lane.positions.iter().max() {
             Some(&last) => u64::from(last) + 1,
             None => u64::from(held(at)) + lane.tokens.len() as u64,
@@ -835,12 +943,21 @@ pub(crate) fn admit_pass_positions(
             };
             end = end.saturating_sub(u64::from(less));
         }
-        if end > u64::from(rows) {
+        if let Some(rows) = class.positions.filter(|&rows| end > u64::from(rows)) {
             return Err(crate::planner::lead_code(
                 crate::planner::CONTEXT_EXCEEDED,
                 format!(
                     "pipeline: lane {at} would hold {end} tokens, past the {rows} its model has \
                      positions for; send fewer tokens"
+                ),
+            ));
+        }
+        if let Some(most) = class.most.filter(|&most| end > u64::from(most)) {
+            return Err(crate::planner::lead_code(
+                crate::planner::CONTEXT_EXCEEDED,
+                format!(
+                    "pipeline: lane {at} would hold {end} tokens, past the {most} its model \
+                     reads; send fewer tokens"
                 ),
             ));
         }
@@ -1062,8 +1179,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
     frame: Option<crate::scheduler::FrameStamp>,
     ahead: u32,
 ) -> Anyhow<Result<(), String>> {
-    let submit_probe = crate::scheduler::probe::host_submit();
-    let submit_clock = crate::scheduler::probe::ProbeClock::start();
     if let Some(refusal) = crate::policy::stopped(ctx.process_id()) {
         return Ok(Err(refusal));
     }
@@ -1075,9 +1190,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         if placed_by_device {
             return submit_placed_by_device(ctx, this, fwd, frame).await;
         }
-        let began = crate::scheduler::probe::ProbeClock::start();
         let opened = open_pipeline(ctx, &this, &fwd).await?;
-        crate::probe_fire_record!(submit_probe.drain_settled_us, began.elapsed());
         let (pipe_fires, pipeline_failure, pipeline_scope) = match opened {
             Ok(opened) => opened,
             Err(error) => return Ok(Err(error)),
@@ -1100,12 +1213,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 )));
             }
             let device_resolved = p.decode_envelope.unwrap_or(PortMask::NONE);
-            let geometry_clock = crate::scheduler::probe::ProbeClock::start();
             let (geometry, attn_mask) = match host_geometry_of(p, device_resolved) {
                 Ok(mapped) => mapped,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            crate::probe_fire_record!(submit_probe.geometry_us, geometry_clock.elapsed());
             if let Some(fires) = &p.host_geometry {
                 fires.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1127,6 +1238,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // from where its record stands: the fire goes ahead of the settle.
         // It could not wait for it: a frame's fires are dispatched once all
         // of them have arrived, this one among them.
+        if let Err(refusal) =
+            states_stand(ctx, &fwd, (&pipe_fires, &pipeline_failure, &pipeline_scope)).await?
+        {
+            return Ok(Err(refusal));
+        }
         let pass_lanes = pass_lanes(ctx, &fwd)?;
         let ws = pass_lanes.kv[0].clone();
         let stores = crate::store::registry::get(ws.model, ws.engine);
@@ -1224,11 +1340,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
         ) {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = admit_pass_voxels(&req, classes) {
+        if let Err(refusal) =
+            admit_pass_voxels(&req, classes).and_then(|()| admit_pass_readouts(&req, classes))
+        {
             return Ok(Err(refusal));
         }
         let wide = reads_each_other(&req);
-        let kv_clock = crate::scheduler::probe::ProbeClock::start();
         let groups = lane_groups(&pass_lanes.kv.iter().map(|ws| ws.id).collect::<Vec<_>>());
         let group_sets: Vec<KvWorkingSet> = groups
             .iter()
@@ -1254,15 +1371,15 @@ pub async fn submit_pass_stamped<C: FireContext>(
             Ok(reserve) => reserve,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = crate::inferlet::process::said(
+        let seated = crate::inferlet::process::said(
             "seat the lanes",
             ctx.process_id(),
             seat_lane_slots(&mut req, &stores, &groups),
-        )
-        .await
-        {
-            return Ok(Err(refusal));
-        }
+        );
+        let seats = match seated.await {
+            Ok(seats) => seats,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         for (group, (_, lanes)) in groups.iter().enumerate() {
             let end = lanes
                 .iter()
@@ -1284,11 +1401,20 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 return Ok(Err(format!("pipeline: KV working set {refusal}")));
             }
         }
-        let rs_ws_ids =
-            match bound_rs_working_sets(ctx, &ws, &rs_reps, &req.qo_indptr(), &pipeline_scope)? {
-                Ok(ids) => ids,
-                Err(error) => return Ok(Err(error)),
-            };
+        let rs_ws_ids = match bound_rs_working_sets(
+            ctx,
+            &fwd,
+            &pass_lanes.kv,
+            &rs_reps,
+            &req.qo_indptr(),
+            &pipeline_scope,
+        )? {
+            Ok(ids) => ids,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(refusal) = admit_pass_frames(&req, classes, &rs_ws_ids, &stores.rs) {
+            return Ok(Err(refusal));
+        }
         // On a set with a recurrent state a run-ahead fire folds
         // no further than the rows the program has accepted, so a stop can
         // take back the rest; a fire whose tokens the host places is
@@ -1338,7 +1464,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let plain = switched.plain();
         let keyable = decode_envelope.is_none()
             && !wide
-            && plain
+            && switched.keyed()
             && groups.len() == 1
             && !adapted
             && !fire_wide_mask;
@@ -1408,7 +1534,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // their way and nothing names its own yet.
         let mut asked_to_share = false;
         let mut key_domain = None;
-        let mut pass_slots = (keyed > 0)
+        let mut pass_slots = (keyed > 0 && !pageless(&full, &[0]))
             .then(|| {
                 let lane = &full.lanes[0];
                 let start = u64::from(lane.kv.held);
@@ -1476,19 +1602,20 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 ),
             )
             .await;
-            crate::offload::prefill::before_pass(
-                pid,
-                &stores,
-                engine,
-                domain,
-                ws.id,
-                u64::from(lane.kv.held),
-                &lane.tokens,
-                slots,
-            )
-            .await;
-            // A pass that computes a run a peer streams taps its fires.
-            crate::offload::stream::bind(pid, &stores, ws.id, u64::from(lane.kv.held), slots);
+            // (a peer is asked for a prompt's rows, not for an adapter's)
+            if lane.adapter.is_none() {
+                crate::offload::prefill::before_pass(
+                    pid,
+                    &stores,
+                    engine,
+                    domain,
+                    ws.id,
+                    u64::from(lane.kv.held),
+                    &lane.tokens,
+                    slots,
+                )
+                .await;
+            }
         }
         let folds = fold.of(0).map_or(0, |count| {
             u64::from(count).min(full.lanes[0].tokens.len() as u64)
@@ -1496,36 +1623,20 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // Pages below the device come back up first; the run stays held
         // until it is mapped in just below.
         let promoted = match &pass_slots {
-            Some(slots)
-                if !matches!(attach, Attach::No) && crate::store::vm::tracker(engine).is_some() =>
-            {
-                super::promote::take_up(
-                    ctx,
-                    &stores,
-                    &ws,
-                    &full,
-                    slots,
-                    attach,
-                    folds,
-                    quorum_pipeline_id,
-                )
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::debug!(%error, "kv supply: taking up sealed pages");
-                    None
-                })
-            }
-            Some(slots) if !matches!(attach, Attach::No) => promote(
+            Some(slots) if !matches!(attach, Attach::No) => super::promote::take_up(
                 ctx,
                 &stores,
                 &ws,
                 &full,
+                &named,
                 slots,
+                attach,
+                folds,
                 quorum_pipeline_id,
             )
             .await
             .unwrap_or_else(|error| {
-                tracing::debug!(%error, "kv supply: bringing sealed pages back to the device");
+                tracing::debug!(%error, "kv supply: taking up sealed pages");
                 None
             }),
             _ => None,
@@ -1547,13 +1658,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     let engine = ws.engine;
                     let pin = |pins| crate::scheduler::pin_vm(engine, pins);
                     let held = super::promote::hold_cached(
-                        &stores, ws.id, &full, slots, attach, folds, page_size, pin,
+                        &stores, ws.id, &full, &named, slots, attach, folds, page_size, pin,
                     );
                     Some(held.await)
                 } else {
                     None
                 };
-                let cached = held.as_ref().map(super::promote::HeldRun::run);
+                let cached = held.as_ref().map(super::promote::HeldRun::found);
                 super::promote::supply_async(
                     ws.engine, &stores, ws.id, &full, &named, slots, attach, folds, page_size,
                     cached,
@@ -1637,6 +1748,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let held = u64::from(full.lanes[0].kv.held);
         // The rows it computes from here, sealed for its claims' waiters
         // once its fires land.
+        let run_ends: Vec<u64> = (named.run_ends())
+            .map(|end| u64::from(held_before) + end)
+            .collect();
         let mut sealing = coalesced.take().map(|claims| SealOnLanding {
             claims,
             stores: stores.clone(),
@@ -1644,6 +1758,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             start: held,
             slots: pass_slots.clone().unwrap_or_default(),
             page_size,
+            ends: run_ends.clone(),
             failure: pipeline_failure.clone(),
         });
         let reach = held + full.lanes[0].tokens.len() as u64;
@@ -1657,6 +1772,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     as usize
             }
         };
+        // A state, a window's ring too, is kept at the very row a picture ends
+        // at, named by the hash of its last.
+        let ends_at = |row: u64| {
+            pass_slots.is_some() && row > u64::from(page_size.max(1)) && run_ends.contains(&row)
+        };
         let checkpoints: Vec<u64> = match state {
             Some(_) if asked_to_share => checkpoint_rows(
                 &ctx.resources().get(&fwd)?.bindings.checkpoints,
@@ -1668,6 +1788,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     let rows = row.saturating_sub(base);
                     base + named.whole(base, rows, u64::from(page_size.max(1)))
                 },
+                ends_at,
             ),
             _ => Vec::new(),
         };
@@ -1687,18 +1808,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
             .iter()
             .map(|lane| lane.tokens.len())
             .sum::<usize>();
-        // A prompt asks the activation rung for the rows a fire takes to
-        // carry it whole beside the other live lanes' decodes (SPEC decision
-        // 6, by demand), from before it is cut until its last piece settles:
-        // the pool raises toward it where room allows, and lowers once no
-        // pass asks past its smallest rung, so no piece cut wider waits on a
-        // lowered rung. A few rows ask as a prompt does, whatever the cap
-        // is now (the smallest rung that covers them, held while they are
-        // queued); only a lone row the rung carries beside the live lanes'
-        // asks nothing, no cap being narrower than it.
-        // A fire asks for the recurrent rows it carries in unfolded too,
-        // where they are more than its own: a rung's replay scratch holds
-        // its tokens of them. The pass carries these into its first fire.
+        // The recurrent rows the pass carries in unfolded: a rung's replay
+        // scratch holds its tokens of them. They go into its first fire.
         let frozen =
             match lanes_frozen(&stores, &rs_ws_ids, &groups, full.lanes.len(), window_state) {
                 Ok(frozen) => frozen,
@@ -1729,13 +1840,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             checkpoints: &checkpoints,
             snapshots,
         };
-        let wanted = prefill_want(rows_total, engine).max(carried);
-        // What its fires take of the rung: a lone row carrying more than
-        // itself asks as a wider pass does.
-        let taken = rows_total.max(carried as usize);
-        let rung_ask = ask_rung(&stores, engine, pid, quorum_pipeline_id, taken, wanted);
-        let mut cut_at = crate::store::shared::fire_cap(engine);
-        let mut cuts = pass_pieces_with_media(
+        let cuts = pass_pieces_with_media(
             &full,
             cuttable,
             rs_ws_ids.is_empty() || window_only,
@@ -1748,7 +1853,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
         );
         let capacity = spec
             .as_ref()
-            .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens);
+            .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens)
+            .min(class_rows(&full) as usize);
         let widest_rows = match checked_piece_width(&cuts, &pass_matched, capacity) {
             Ok(rows) => rows,
             Err(refusal) => return Ok(Err(refusal)),
@@ -1767,29 +1873,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
         if let Err(refusal) = every_lane_in_last_piece(&cuts, full.lanes.len()) {
             return Ok(Err(refusal));
         }
-        // Only a lone lane's rest is cut again once a raise lands.
-        let recuttable = full.lanes.len() == 1 && cuts.len() > 1;
-        // A piece that would not cut to the rung asks for its own width,
-        // and one that carries more rows than its own for those.
-        let pieces: Vec<FireRows> = cuts
-            .iter()
-            .enumerate()
-            .map(|(at, piece)| piece_rows(&full, piece, &frozen, folds_each && at > 0))
-            .collect();
-        let widest = match pieces_rung(&stores, engine, &full, &cuts, &frozen, folds_each, &scratch)
+        if let Err(refusal) =
+            pieces_fit_a_rung(&stores, engine, &full, &cuts, &frozen, folds_each, &scratch)
         {
-            Ok(widest) => widest,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let (wanted, rung_ask) = if widest > wanted {
-            // The wider ask stands before the narrower goes.
-            let taken = taken.max(widest as usize);
-            let wider = ask_rung(&stores, engine, pid, quorum_pipeline_id, taken, widest);
-            drop(rung_ask);
-            (widest, wider)
-        } else {
-            (wanted, rung_ask)
-        };
+            return Ok(Err(refusal));
+        }
         // What one fire would run past what a fire holds is refused here, by
         // name, rather than by the scheduler's row count.
         if widest_rows > capacity {
@@ -1836,20 +1924,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 ),
             )));
         }
-        // The process holds the ask past this pass (an inferlet feeding a
-        // prompt in several passes lowers nothing between them); a pass of a
-        // few rows says its process asks nothing, unless it carries more.
-        let pass_rows = pieces
-            .iter()
-            .map(|rows| rows.carried as usize)
-            .max()
-            .unwrap_or(0)
-            .max(rows_total);
-        crate::store::shared::hold_for_process(
-            pid,
-            engine,
-            (pass_rows > RUNG_WANT_FROM).then_some(wanted),
-        );
         // A sequence's output limit counts one lane of a beam group.
         let read_out = read_outs.iter().copied().max().unwrap_or(0);
         let read = ctx
@@ -1873,8 +1947,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // the pieces of concurrent prompts seal together.
         let frame_size = crate::scheduler::configured_frame_size().max(1);
         // A lone prompt's piece has a frame to itself.
-        let mut alone = crate::inferlet::process::live_count() <= 1;
-        let mut per_frame = steps_a_frame(&cuts, alone, frame_size);
+        let alone = crate::inferlet::process::live_count() <= 1;
+        let per_frame = steps_a_frame(&cuts, alone, frame_size);
         // A cut pass behind fires of its own frame would run its leading
         // pieces (unframed) between them and its last piece (framed with
         // them): no order runs both before it. The frame goes with the fires
@@ -1894,13 +1968,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
             }
             frame => frame,
         };
-        let mut frames = {
+        let frames = {
             let pipeline = ctx.resources().get(&this)?;
             piece_frames(frame, cuts.len(), per_frame, || pipeline.next_frame_seq())
         };
-        let framed = matches!(frame, Some(stamp) if stamp.fires == 1);
-        // Where the frames as they are laid out now began.
-        let mut frames_from = 0;
         let mut submitted: Vec<crate::engine::completion::WorkItemCompletion> = Vec::new();
         // The working sets a piece of this pass has moved the cursor of.
         let mut advanced = vec![false; groups.len()];
@@ -1918,97 +1989,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
         };
         let mut at = 0;
         while at < cuts.len() {
-            if recuttable && at > 0 && at + 1 < cuts.len() {
-                // While the raise is pending the pass runs no further ahead
-                // of the device than a few pieces, so what is left is cut at
-                // the raised rung once it lands.
-                // A framed piece waits only on a frame already whole.
-                let ahead = PIECES_AHEAD.max(frame_size);
-                // A rise short of free room lands only once kv gives room
-                // back: the pass fires at the rung held, and holds back no
-                // piece for it.
-                let held = rung_ask.as_ref().is_some_and(RungAsk::fires_at_held_rung);
-                if at >= ahead && wanted > cut_at && !held {
-                    let behind = submitted[at - ahead].clone();
-                    // The piece behind settling or the cap rising, each its
-                    // own event.
-                    loop {
-                        let watch = crate::store::shared::rung_watch(engine);
-                        tokio::pin!(watch);
-                        watch.as_mut().enable();
-                        if behind.is_settled() || crate::store::shared::fire_cap(engine) > cut_at {
-                            break;
-                        }
-                        tokio::select! {
-                            () = &mut watch => {}
-                            _ = behind.clone() => {}
-                        }
-                    }
-                }
-                let cap = crate::store::shared::fire_cap(engine);
-                // A new frame opens here: the pieces before it filled theirs.
-                let opens =
-                    !framed || at == frames_from || (at - frames_from).is_multiple_of(per_frame);
-                if cap > cut_at && opens {
-                    cut_at = cap;
-                    let start = cuts[at - 1][0].map_or(0, |(_, to)| to);
-                    let rest = host_cuts_from_with_media(
-                        &full,
-                        cuttable,
-                        mask_share(&full, prefill_share(page_size, engine), &stores, engine),
-                        page_size,
-                        &forced,
-                        switched.tails.first().copied().unwrap_or(0),
-                        start,
-                        &lane0_spans,
-                        media_caps,
-                    );
-                    cuts.truncate(at);
-                    cuts.extend(rest.into_iter().map(|cut| vec![Some(cut)]));
-                    let stamp = if framed {
-                        let pipeline = ctx.resources().get(&this)?;
-                        frame.map(|stamp| crate::scheduler::FrameStamp {
-                            seq: pipeline.next_frame_seq(),
-                            ..stamp
-                        })
-                    } else {
-                        frame
-                    };
-                    let pipeline = ctx.resources().get(&this)?;
-                    frames_from = at;
-                    alone = crate::inferlet::process::live_count() <= 1;
-                    per_frame = steps_a_frame(&cuts[at..], alone, frame_size);
-                    frames.truncate(at);
-                    frames.extend(piece_frames(stamp, cuts.len() - at, per_frame, || {
-                        pipeline.next_frame_seq()
-                    }));
-                }
-            }
-            let piece = cuts[at].clone();
-            let piece = &piece;
-            // A piece wider than the rung (one no cut brings under it) waits
-            // for the raise its pass funds, or fails with what the planner
-            // said: it never waits on a rung that does not come. A piece
-            // cut again once a raise landed is counted as it is cut now.
+            let piece = &cuts[at];
             let counted = piece_rows(&full, piece, &frozen, folds_each && at > 0);
-            let width = match replay_rung(
-                &stores,
-                engine,
-                counted,
-                piece_replayed(&full, piece, &frozen, folds_each && at > 0),
-                piece_lanes(piece),
-                scratch.compact(&stores, &full, piece, &frozen, folds_each && at > 0),
-            ) {
-                Ok(width) => width,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
             let piece_compact =
                 scratch.compact(&stores, &full, piece, &frozen, folds_each && at > 0);
-            if let Some(ask) = rung_ask.as_ref()
-                && let Err(refusal) = ask.wait(width).await
-            {
-                return Ok(Err(refusal));
-            }
             let last = at + 1 == cuts.len();
             let mut req = if cuts.len() == 1 {
                 full.clone()
@@ -2066,7 +2050,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .collect();
             let (slots, _) = spans[0].clone();
             let at_row = |rs, row: u64, snapshot| {
-                let pages = row / u64::from(page_size.max(1));
+                let page = u64::from(page_size.max(1));
+                let pages = row.div_ceil(page);
+                // (inside a page, `pass_slots` names it: `ends_at`)
+                let key = if row.is_multiple_of(page) {
+                    keys.get(pages as usize - 1)
+                } else {
+                    (pass_slots.as_ref()).and_then(|slots| slots.get((row - held) as usize - 1))
+                };
                 TakeCheckpoint {
                     kv: ws.id,
                     rs,
@@ -2074,7 +2065,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     declined: false,
                     pages,
                     page_size,
-                    key: keys.get(pages as usize - 1).copied(),
+                    key: key.copied(),
                 }
             };
             let mut checkpoints_here: Vec<TakeCheckpoint> = match state {
@@ -2096,7 +2087,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .map(|&group| {
                     let written = match &paged_reserve {
                         Some(reserves) => Written::Pages(reserves[group].clone()),
-                        None => Written::Span(spans[group].1.clone(), spans[group].0.end),
+                        None => host_written(&req, &piece_groups[group].1, &spans[group]),
                     };
                     (&group_sets[group], written)
                 })
@@ -2166,7 +2157,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             .await;
             let Reserved {
                 leases,
-                copies: (copy_src, copy_dst),
+                copies,
                 kvtxns,
                 rs: rs_prepared,
                 epoch,
@@ -2175,7 +2166,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 Ok(reserved) => reserved,
                 Err(error) => return Ok(Err(error)),
             };
-            crate::probe_fire_record!(submit_probe.kv_prepare_us, kv_clock.elapsed());
             // Every fire logs what it writes where its tokens are known; what
             // it folds seals once it settles.
             let reports = pass_slots.is_none()
@@ -2288,24 +2278,36 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
                 return Ok(Err(refusal));
             }
-            crate::offload::stream::tap(pid, &stores, &mut req);
             rs_prepared.apply_to(&mut req);
             debug_assert_eq!(
                 untagged_device_fold(&req),
                 None,
                 "a lane whose fold the device counts asks for its report"
             );
-            rs::apply_shared(&mut req, stores.shared.as_ref(), Some(&rs_prepared));
+            rs::apply_shared(
+                &mut req,
+                stores.shared.as_ref(),
+                Some(&rs_prepared),
+                &copies,
+            );
             checkpoints_here.extend(
                 rs_prepared
                     .snapshots
                     .iter()
                     .map(|snap| at_row(snap.snapshot, slots.start + u64::from(snap.row), true)),
             );
-            let rs_copy = rs_prepared.state_copy();
+            if rs_prepared.copies_unstated(stores.shared.is_some(), &copies) {
+                record_submit_failure(ctx, &fwd, &pipeline_failure, rs::UNSTATED);
+                return Ok(Err(rs::UNSTATED.to_string()));
+            }
             let rstxns = RsTxnsGuard::new(model, engine, rs_prepared.txn);
-            let give_back =
-                super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
+            let give_back = super::give_back_of(
+                &stores,
+                parts.iter().map(|part| &part.lease),
+                &epoch,
+                parts.iter().map(|part| &part.kvtxn),
+                &rstxns,
+            );
             let completion = ctx
                 .resources()
                 .get_mut(&fwd)?
@@ -2326,25 +2328,19 @@ pub async fn submit_pass_stamped<C: FireContext>(
             let run_ahead_reads =
                 (last && decode_envelope.is_some() && lags && !final_rows).then(|| reads.clone());
 
-            let scheduler_clock = crate::scheduler::probe::ProbeClock::start();
-            let submit_error =
-                crate::scheduler::submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
-                    &scheduler,
-                    req,
-                    instance_id,
-                    pid,
-                    quorum_pipeline_id,
-                    completion.clone(),
-                    copy_src,
-                    copy_dst,
-                    rs_copy,
-                    frames[at],
-                    adapted,
-                    Some(give_back.clone()),
-                )
-                .err()
-                .map(|error| format!("{error:#}"));
-            crate::probe_fire_record!(submit_probe.scheduler_submit_us, scheduler_clock.elapsed());
+            let submit_error = crate::scheduler::submit_prebuilt_tracked_async_on(
+                &scheduler,
+                req,
+                instance_id,
+                pid,
+                quorum_pipeline_id,
+                completion.clone(),
+                frames[at],
+                adapted,
+                Some(give_back.clone()),
+            )
+            .err()
+            .map(|error| format!("{error:#}"));
             if let Some(error) = submit_error {
                 let reason = format!("pipeline: submit failed: {error}");
                 record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
@@ -2362,14 +2358,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
             super::note_device_folds(&give_back, &parts);
             unsettle(&stores, &completion, &mut parts);
             submitted.push(completion.clone());
+            let ridden = Arc::clone(&seats);
+            completion.on_settled(move || drop(ridden));
             if let Some(reservation) = ticket_reservation {
                 reservation.commit();
             }
 
             if last {
-                let began = crate::scheduler::probe::ProbeClock::start();
                 advance_shadow(ctx, &fwd)?;
-                crate::probe_fire_record!(submit_probe.shadow_advance_us, began.elapsed());
             }
 
             // Each set the piece writes ends where the piece does: a pass
@@ -2428,9 +2424,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
             // next pass is, rather than once this one retires.
             at += 1;
         }
-        if let (Some(ask), Some(last)) = (rung_ask, submitted.last()) {
-            ask.until_settled(last);
-        }
         // The claims on what this pass computes stand until its last piece
         // settles, its pages sealed if it landed; a pass that ends early
         // drops them.
@@ -2456,8 +2449,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
             }
         }
         record_writes(ctx, this.rep(), Some(writes), final_rows)?;
-        crate::probe_fire_record!(submit_probe.total_us, submit_clock.elapsed());
-        crate::probe_fire_count!(submit_probe.submits);
         Ok(Ok(()))
     }
 }
@@ -2598,11 +2589,7 @@ pub async fn submit_frame<C: FireContext>(
         return submit_pass_stamped(ctx, this, Resource::new_borrow(rep), None, 0).await;
     }
     {
-        let probe = crate::scheduler::probe::host_submit();
-        let began = crate::scheduler::probe::ProbeClock::start();
         let verdict = validate_frame(ctx, k, &fired)?;
-        crate::probe_fire_record!(probe.validate_frame_us, began.elapsed());
-        crate::probe_fire_count!(probe.validate_frame_calls);
         if let Err(error) = verdict {
             return Ok(Err(error));
         }

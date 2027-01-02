@@ -24,6 +24,9 @@ use web_std::opfs::File;
 /// Slot offsets and lengths are multiples of this, as direct I/O asks.
 pub const ALIGN: usize = 4096;
 
+/// Apple silicon's page, a multiple of the 4 KiB most other systems have.
+const PAGE: usize = 16384;
+
 #[derive(Debug)]
 pub struct SlotFile {
     file: File,
@@ -322,24 +325,6 @@ pub fn derived_need(
         .saturating_add(slot(guest_bytes))
 }
 
-/// The disk tier's bytes derived on their own: [`derived_need`] within the
-/// `free` bytes the tier may take ([`Room::for_us`]); past them it is
-/// seated to them, sparse. Never a share of the host tier (a host budget
-/// below one chunk seated no disk tier at all), a fraction of the free
-/// space, nor the device pool (a hidden multiple of the device budget:
-/// 62 GB at 2 GiB and 125 GB at 5 GiB on one model and mix).
-#[must_use]
-pub fn derived_budget(
-    seats: u64,
-    state_bytes: u64,
-    seat_pages: u64,
-    page_bytes: u64,
-    guest_bytes: u64,
-    free: u64,
-) -> u64 {
-    derived_need(seats, state_bytes, seat_pages, page_bytes, guest_bytes).min(free)
-}
-
 /// Windows reads and writes at an offset through `seek_read`/`seek_write`,
 /// which may stop short: the whole slot is looped through, as Unix's
 /// `read_exact_at`/`write_all_at` do.
@@ -374,8 +359,10 @@ impl FileExt for File {
     }
 }
 
-/// A heap buffer of `len` bytes that starts on an `ALIGN` boundary: the
-/// stage one page goes through on an engine whose kv lives in host memory.
+/// A heap buffer of `len` bytes, the stage one page goes through on an engine
+/// whose kv lives in host memory. It shares no `PAGE` with other data: macOS
+/// takes a page for unchanged after a direct read of a file's hole into any
+/// part of it, and drops all it holds when memory runs short.
 #[derive(Debug, Default)]
 pub struct Aligned {
     bytes: Vec<u8>,
@@ -386,8 +373,8 @@ pub struct Aligned {
 impl Aligned {
     #[must_use]
     pub fn zeroed(len: usize) -> Self {
-        let bytes = vec![0u8; len + ALIGN];
-        let at = bytes.as_ptr().align_offset(ALIGN);
+        let bytes = vec![0u8; len.next_multiple_of(PAGE) + PAGE];
+        let at = bytes.as_ptr().align_offset(PAGE);
         Self { bytes, at, len }
     }
 
@@ -404,26 +391,6 @@ impl Aligned {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
-
-    /// Derived from what can be parked alone: the seats' state and their
-    /// kv at the declared context; the free space bounds it whole, never a
-    /// quarter of it, and nothing of the device pool enters it.
-    #[test]
-    fn the_unstated_disk_tier_is_derived_from_the_load_within_the_free_space() {
-        let page = ALIGN as u64;
-        assert_eq!(derived_budget(2, page, 10, page, 0, u64::MAX), 12 * page);
-        assert_eq!(derived_budget(0, 0, 40, page, 0, u64::MAX), 40 * page);
-        assert_eq!(
-            derived_budget(0, 0, 40, page, 3 * page, u64::MAX),
-            43 * page,
-            "the guest state the device holds live has a home too"
-        );
-        assert_eq!(
-            derived_budget(0, 0, 40, page, 0, 20 * page),
-            20 * page,
-            "the free space whole, not a quarter of it"
-        );
-    }
 
     /// The Mac whose tier was given all 26.7 GB free of its 494 GB keeps 20
     /// of them, and a small disk a tenth of its size.

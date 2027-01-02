@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock};
 
 use dtype::Dtype;
 
-pub use crate::kernels_cuda::elemwise::skeleton::{MAX_WIDTH, Plane, lanes};
+pub use crate::kernels_cuda::elemwise::skeleton::{MAX_WIDTH, Plane};
 pub use poem_loop::Region;
 use poem_loop::{Op, Shape};
 
@@ -123,6 +123,9 @@ pub enum In {
     /// One row every row reads (a norm's weight; a head's, repeated across
     /// the row's heads, where it is one head wide).
     Shared(Dtype),
+    /// [`In::Shared`] of no whole vectors of 8 (a weight of 4 or 12 read
+    /// over and over): only the Universal Loop Floor repeats it.
+    Tiled(Dtype),
     /// Each row a row of a table, picked by id ([`Plane::gathered`]): an
     /// embedding's rows, a lane's modulation.
     Gathered(Dtype),
@@ -135,7 +138,21 @@ pub enum In {
 impl In {
     const fn dtype(self) -> Dtype {
         match self {
-            In::Rows(d) | In::Shared(d) | In::Gathered(d) | In::One(d) | In::Each(d) => d,
+            In::Rows(d)
+            | In::Shared(d)
+            | In::Tiled(d)
+            | In::Gathered(d)
+            | In::One(d)
+            | In::Each(d) => d,
+        }
+    }
+
+    /// One row of `n` elements every row reads.
+    pub(crate) fn shared(dtype: Dtype, n: u32) -> In {
+        if n.is_multiple_of(skeleton::VEC_WIDTH) {
+            In::Shared(dtype)
+        } else {
+            In::Tiled(dtype)
         }
     }
 
@@ -181,6 +198,18 @@ impl Out {
 /// Universal Loop Floor at arbitrary widths.
 fn is_pointwise(body: &Body) -> bool {
     body.passes == 1 && !body.shares && body.table == 0 && !body.source.contains("reduce_")
+}
+
+/// [`skeleton::per`] of rows whose parameters are stored as `ins`, or why the
+/// vectors of 8 hold not all of them.
+fn per(width: u32, ins: &[In]) -> Result<u32, Error> {
+    if let Some(k) = ins.iter().position(|form| matches!(form, In::Tiled(_))) {
+        return Err(refuse(
+            OP,
+            format!("parameter {k} repeats within a vector of 8"),
+        ));
+    }
+    skeleton::per(OP, width)
 }
 
 /// Why the skeleton does not take a region: the condition it breaks.
@@ -256,7 +285,7 @@ pub fn supports(region: &Region, ins: &[In], outs: &[Out]) -> Result<(), Refusal
         return Err(refusal(format!("the region is not one row: {why}")));
     }
     let body = Body::of(region)?;
-    if let Err(why) = skeleton::per(OP, region.width) {
+    if let Err(why) = per(region.width, ins) {
         if is_pointwise(&body) && region.width > 0 {
             return Ok(());
         }
@@ -322,14 +351,6 @@ pub struct Synthesized {
 /// The most parameters (or results) one generated kernel reads/writes.
 const MAX_PARAMS: usize = 32;
 
-/// The kernel for `region` (one [`supports`] takes) over parameters stored
-/// as `ins` and `outs` bf16 results: its body printed ([`Body::of`]), then
-/// [`synth_body`]. Nothing compiles here; [`Synthesized::load`] does.
-pub fn synth(region: &Region, ins: &[In], outs: usize) -> Result<Synthesized, Error> {
-    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
-    synth_typed(region, ins, &out_forms)
-}
-
 /// The kernel for `region` over parameters stored as `ins` and results stored
 /// as `outs` (`Dtype::Bf16` or `Dtype::F32`).
 pub fn synth_typed(region: &Region, ins: &[In], outs: &[Out]) -> Result<Synthesized, Error> {
@@ -347,17 +368,8 @@ pub fn synth_typed_aliased(
     synth_body_typed(&body, ins, outs, region.width, allow_alias)
 }
 
-/// The kernel for `body` (a body in the row skeleton's hook form) over
-/// parameters stored as `ins` and `outs` bf16 results, rows `width` wide: the
-/// same one for every call with the same body and shape. Nothing compiles
-/// here; [`Synthesized::load`] does.
-pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Synthesized, Error> {
-    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
-    synth_body_typed(body, ins, &out_forms, width, false)
-}
-
-/// [`synth_body`] with typed output planes (`Bf16`/`F32`) and optional in-place
-/// aliasing.
+/// The kernel for a printed `body`, its output planes typed (`Bf16`/`F32`), in
+/// place where `allow_alias`.
 pub fn synth_body_typed(
     body: &Body,
     ins: &[In],
@@ -412,7 +424,7 @@ pub fn synth_body_typed(
         spec_bits[i] = s.to_bits();
     }
     let root = unit(body)?;
-    let per = match skeleton::per(OP, width) {
+    let per = match per(width, ins) {
         Ok(per) => per,
         Err(why) => {
             if is_pointwise(body) && width > 0 {
@@ -579,11 +591,6 @@ fn unit(body: &Body) -> Result<Root, Error> {
 }
 
 impl Synthesized {
-    #[must_use]
-    pub const fn kernel(self) -> &'static Kernel {
-        self.kernel
-    }
-
     /// Compiles the kernel (or reads it from the disk cache) and loads it on
     /// the current device: what a fire of it needs done first. If the packed
     /// tile spills to HIP scratch while a narrower `spread` tile loads
@@ -602,18 +609,7 @@ impl Synthesized {
         Ok(())
     }
 
-    /// Fires the kernel over `rows` rows, the stage window's live ones
-    /// (`ctx.stage()`) where one is armed: `ins[k]` is the region's
-    /// parameter `k` and `outs[k]` its result `k`, each a 16-byte aligned
-    /// plane of the dtype the kernel was made for (a scalar parameter's,
-    /// [`In::One`] or [`In::Each`], its element, any alignment), no result
-    /// over a parameter. Refused unless [`Synthesized::load`] loaded it on
-    /// this device.
-    pub fn fire(self, ctx: &Ctx, ins: &[Plane], outs: &[Plane], rows: u32) -> Result<(), Error> {
-        self.fire_parts(ctx, ins, outs, rows, 1)
-    }
-
-    /// [`Synthesized::fire`] over `rows` rows of planes each `parts` of the
+    /// Fires the kernel over `rows` rows of planes each `parts` of the
     /// kernel's rows wide (a row of heads, the kernel's row one head): a
     /// row's planes cut into `parts` rows of the kernel's, a scalar
     /// parameter's element (a position) read by every part of its row.

@@ -110,6 +110,16 @@ impl Serve for Api {
             <Self as Serve>::submit_bound(boot),
             boot.measure,
         )?;
+        // No model changes the guest's steps: in the tab their pipelines are
+        // started here, and made while the load goes on. One that times its
+        // kernels yet keeps the device to itself.
+        #[cfg(target_arch = "wasm32")]
+        if boot.measure == engine::rates::Measuring::Skip {
+            let core = device.core();
+            let one = crate::device::pipelines::exact_guest(core.one_segment());
+            let steps = crate::guest::session::Steps::start(core, one)?;
+            *device.core().steps.lock().expect("steps lock poisoned") = Some(steps);
+        }
         Ok((device, tuning))
     }
 
@@ -261,6 +271,10 @@ impl Serve for Api {
         pipelines.get(device, unit, key).map(drop)
     }
 
+    fn land(pipelines: &Pipelines) -> Result<()> {
+        pipelines.land()
+    }
+
     fn sink<'f>(
         device: &'f Context,
         frame: &'f Frame,
@@ -327,6 +341,31 @@ impl Serve for Api {
 
     fn bound(pipelines: &Pipelines) -> u64 {
         pipelines.bound()
+    }
+
+    fn shelf_room(device: &Context) -> backend_gpu::serve::ShelfRoom {
+        #[cfg(feature = "wgpu")]
+        {
+            let frame = device.core().pooled_scratch();
+            let threads = u32::try_from(crate::landing::guest_threads()).unwrap_or(u32::MAX);
+            let mirrors = if crate::device::pipelines::exact_guest(device.core().one_segment()) {
+                use crate::guest::session::Mirrors;
+                Mirrors::STATUS_BYTES + Mirrors::RECORD_BYTES
+            } else {
+                0
+            };
+            backend_gpu::serve::ShelfRoom {
+                fixed: frame * (1 + crate::device::ctx::GUEST_FRAMES as u64) + mirrors,
+                seat: frame,
+                row: crate::guest::widen::Widen::table_bytes(device, threads, 1),
+                rings: 0,
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = device;
+            backend_gpu::serve::ShelfRoom::default()
+        }
     }
 
     fn shelf(

@@ -1,4 +1,4 @@
-//! The end-to-end search `pie tune` runs on every backend: decisions a
+//! The end-to-end search `pie-tune` runs on every backend: decisions a
 //! kernel bench cannot price are tried on served models, one at a time.
 
 use std::fmt::Write as _;
@@ -16,43 +16,6 @@ pub const LANES: [usize; 3] = [1, 4, 8];
 
 /// Tuned decisions as `(decision id, TOML value)`.
 pub type Entries = Vec<(String, String)>;
-
-/// The fires `pie tune` times at each rung width beside the one before
-/// them, which compiles or records: the median is kept.
-pub const FIRE_REPS: usize = 3;
-
-/// `(tokens, ns)` of a fire at each rung width, ascending in tokens: what a
-/// check of the estimate measures. Never a profile's.
-pub type FireTable = Vec<(u32, u64)>;
-
-/// The fires a check of the estimate times on every backend: a fire of
-/// each width in `widths` (the rungs its load lays, in tokens), `fire`
-/// timing one in nanoseconds (told whether it is timed: the first a width,
-/// which records, is not); the median of [`FIRE_REPS`] is kept.
-pub fn time_fires(
-    widths: &[u32],
-    mut fire: impl FnMut(u32, bool) -> Result<u64, String>,
-    say: &mut dyn FnMut(&str),
-) -> Result<FireTable, String> {
-    let mut widths = widths.to_vec();
-    widths.sort_unstable();
-    widths.dedup();
-    let mut table = Vec::with_capacity(widths.len());
-    for width in widths {
-        fire(width, false)?;
-        let mut times = (0..FIRE_REPS)
-            .map(|_| fire(width, true))
-            .collect::<Result<Vec<u64>, String>>()?;
-        times.sort_unstable();
-        let ns = times[times.len() / 2].max(1);
-        say(&format!(
-            "  a fire of {width} tokens: {:.2} ms",
-            ns as f64 / 1e6
-        ));
-        table.push((width, ns));
-    }
-    Ok(table)
-}
 
 #[derive(Clone, Debug)]
 pub struct Line {
@@ -84,7 +47,7 @@ pub struct Serving {
 
 /// How much each measure of a serving counts in the time a candidate is
 /// judged by: the prompt, then the 1-, 4- and 8-lane decode steps. Which mix
-/// matters is the operator's (`pie tune --mix`): a chat server lives on
+/// matters is the operator's (`pie-tune --mix`): a chat server lives on
 /// one-lane steps, a batch service on its widest; equal weights where none
 /// is stated.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -317,7 +280,7 @@ pub fn knobs(base: &Profile, skip: &[&str], refusable: &str) -> Vec<Knob> {
     out
 }
 
-/// The complete profile `pie tune` writes: `base` with the tuned
+/// The complete profile `pie-tune` writes: `base` with the tuned
 /// decisions replaced, its target `device`, and a provenance that says how
 /// it was made. The file assumes what `base` does, and each `assume` fact
 /// this device has that `base` leaves open. Read back strictly and resolved

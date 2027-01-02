@@ -6,13 +6,12 @@
 # `./lib/clip_text.poem`), and no tokenizer.
 
 load("./lib/clip_text.poem", "read_clip", "read_open_clip")
-load("./lib/codec.poem", "told")
-load("../models/sdxl.poem", "config")
-load("./lib/look.poem", "read_look")
-load("./lib/staged.poem", "reads", "via")
-load("./lib/upscale.poem", "read_upscaler")
-load("./lib/unet2d.poem", "diffusers_names", "read_control", "read_unet", "stability_names")
-load("../models/lib/vae.poem", "vae_names")
+load("./lib/control.poem", "controls")
+load("./lib/look.poem", "looks")
+load("./lib/staged.poem", "via")
+load("./lib/unet2d.poem", "diffusers_names", "read_unet", "stability_names")
+load("./lib/upscale.poem", "upscalers")
+load("./lib/vae.poem", "read_vae", "vaes")
 
 # Where Stability's single file keeps each part.
 SINGLE_FILE = struct(
@@ -33,99 +32,6 @@ OTHER_SCHEDULES = [
 
 def checkpoints_of(c):
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read_gn(reads, n, stem):
-        reads.read(n.w, stem + ".weight")
-        reads.read(n.bias, stem + ".bias")
-
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
-    def conv_head(reads, cv, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(cv.w.shape)
-        natural[0] = rows_stored
-        rows = cv.w.shape[0]
-        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(cv.bias.dtype)
-        head = cv.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
-
-    def read_vae_resnet(reads, r, stem):
-        read_gn(reads, r.norm1, stem + ".norm1")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_gn(reads, r.norm2, stem + ".norm2")
-        read_conv(reads, r.conv2, stem + ".conv2")
-        if r.shortcut != None:
-            sc = stem + (".conv_shortcut" if has(stem + ".conv_shortcut.weight") else ".nin_shortcut")
-            read_conv(reads, r.shortcut, sc)
-
-    def read_vae_mid(reads, mid, stem):
-        if has(stem + ".resnets.0.conv1.weight"):
-            read_vae_resnet(reads, mid.res0, stem + ".resnets.0")
-            n = lambda s: stem + ".attentions.0." + s
-            read_gn(reads, mid.norm, n("group_norm"))
-            read_b(reads, mid.q, n("to_q"))
-            read_b(reads, mid.k, n("to_k"))
-            read_b(reads, mid.v, n("to_v"))
-            read_b(reads, mid.out, n("to_out.0"))
-            read_vae_resnet(reads, mid.res1, stem + ".resnets.1")
-        else:
-            read_vae_resnet(reads, mid.res0, stem + ".block_1")
-            n = lambda s: stem + ".attn_1." + s
-            read_gn(reads, mid.norm, n("norm"))
-            for leg, nm in [(mid.q, "q"), (mid.k, "k"), (mid.v, "v"), (mid.out, "proj_out")]:
-                wname = n(nm) + ".weight"
-                reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)), names = wname)
-                reads.read(leg.bias, n(nm) + ".bias")
-            read_vae_resnet(reads, mid.res1, stem + ".block_2")
-
-    def read_vae(reads, v, p):
-        at = lambda tail: p + tail
-        read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
-        conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
-        diffusers = has(at("decoder.mid_block.resnets.0.conv1.weight"))
-        read_conv(reads, v.dec_in, at("decoder.conv_in"))
-        read_vae_mid(reads, v.dec_mid, at("decoder.mid_block" if diffusers else "decoder.mid"))
-        n_up = len(v.dec_up_res)
-        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
-            for r, block in enumerate(stage):
-                stem = at("decoder.up_blocks.{}.resnets.{}".format(i, r)) if diffusers else at("decoder.up.{}.block.{}".format(n_up - 1 - i, r))
-                read_vae_resnet(reads, block, stem)
-            if upc != None:
-                stem = at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)) if diffusers else at("decoder.up.{}.upsample.conv".format(n_up - 1 - i))
-                read_conv(reads, upc, stem)
-        read_gn(reads, v.dec_norm, at("decoder.conv_norm_out" if diffusers else "decoder.norm_out"))
-        read_conv(reads, v.dec_out, at("decoder.conv_out"))
-
-        read_conv(reads, v.enc_in, at("encoder.conv_in"))
-        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
-            for r, block in enumerate(stage):
-                stem = at("encoder.down_blocks.{}.resnets.{}".format(i, r)) if diffusers else at("encoder.down.{}.block.{}".format(i, r))
-                read_vae_resnet(reads, block, stem)
-            if dnc != None:
-                stem = at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)) if diffusers else at("encoder.down.{}.downsample.conv".format(i))
-                read_conv(reads, dnc, stem)
-        read_vae_mid(reads, v.enc_mid, at("encoder.mid_block" if diffusers else "encoder.mid"))
-        read_gn(reads, v.enc_norm, at("encoder.conv_norm_out" if diffusers else "encoder.norm_out"))
-        read_conv(reads, v.enc_out, at("encoder.conv_out"))
-
-    # What is held beside the model's own parts (`ztensor import --vae
-    # NAME=PATH`, `--look PATH`).
-    def read_beside(reads, m):
-        if m.look != None:
-            read_look(reads, m.look, m.unet)
-        for name in vae_names(c.vaes):
-            read_vae(reads, getattr(m.vaes, name), "vaes.{}.".format(name))
-
     def unet_prefix():
         if has("unet.down_blocks.0.resnets.0.conv1.weight"):
             return "unet."
@@ -135,15 +41,10 @@ def checkpoints_of(c):
 
     def read_pipeline(reads, m):
         read_unet(reads, m.unet, diffusers_names(unet_prefix()))
-        if has("te1.text_model.embeddings.token_embedding.weight"):
-            read_clip(reads, m.te1, "te1.")
-        elif has("te.text_model.embeddings.token_embedding.weight"):
-            read_clip(reads, m.te1, "te.")
-        if has("te2.text_model.embeddings.token_embedding.weight"):
-            read_clip(reads, m.te2, "te2.")
+        read_clip(reads, m.te1, "te1." if has("te1.text_model.embeddings.token_embedding.weight") else "te.")
+        read_clip(reads, m.te2, "te2.")
         if has_prefix("vae."):
-            read_vae(reads, m.vae, "vae.")
-        read_beside(reads, m)
+            read_vae(reads, m.vae, "vae.", c.latent_ch)
 
     def read_single_file(reads, m):
         at = SINGLE_FILE
@@ -151,25 +52,14 @@ def checkpoints_of(c):
             if has(mark):
                 fail("this checkpoint states `{}`: it {}, and this program samples as SDXL Base does, predicting noise on its DDPM schedule; its pictures would be wrong".format(mark, what))
         read_unet(reads, m.unet, stability_names(at.unet, m.unet))
-        if has_prefix(at.te1):
-            read_clip(reads, m.te1, at.te1)
-        if has_prefix(at.te2):
-            read_open_clip(reads, m.te2, at.te2)
-        # One imported in place of the file's own (`ztensor import --vae`) is
-        # a component of its own, as a pipeline's is.
-        vae = "vae." if has_prefix("vae.") else at.vae
-        if has_prefix(vae):
-            read_vae(reads, m.vae, vae)
-        read_beside(reads, m)
+        read_clip(reads, m.te1, at.te1)
+        read_open_clip(reads, m.te2, at.te2)
+        if has_prefix(at.vae):
+            read_vae(reads, m.vae, at.vae, c.latent_ch)
 
-    # The scale of the latents each VAE decodes: SD 1.5's has SDXL's very shapes.
-    held = ["vae"] + ["vaes." + name for name in vae_names(c.vaes)]
-    states = {vae + ".scaling_factor": c.vae_scale for vae in held}
     return [
         checkpoint(
             "hf",
-            told = told,
-            states = states,
             # Its embedding of sizes and pooled text: SD 1.5 holds the same
             # block names.
             recognizes = lambda chk: any([
@@ -180,8 +70,6 @@ def checkpoints_of(c):
         ),
         checkpoint(
             "hf",
-            told = told,
-            states = states,
             # The same embedding, as Stability's code names it.
             recognizes = lambda chk: (
                 has(SINGLE_FILE.unet + "input_blocks.0.0.weight")
@@ -191,39 +79,25 @@ def checkpoints_of(c):
         ),
     ]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     # A single file holds no tokenizer: both encoders read CLIP's vocabulary,
     # which pie ships (`importers/tokenizers/clip`).
     b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt", "shipped:clip/vocab.json+clip/merges.txt"])
     return checkpoints_of(c)
 
-def controls(b, s, m):
-    """A ControlNet of the family in a file of its own, as what the model `m`
-    holds in its first slot."""
-    read_control(reads(b), s.control[0])
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "te1.embed": target,
+        "te2.**": target,
+        "unet.**": target,
+    }
 
-def upscalers(b, s, m):
-    """An upscaler in a file of its own, as what the model `m` holds in the
-    slot of its depth."""
-    read_upscaler(reads(b), s.upscaler)
+# What is laid in its slots (`models/sdxl.poem`).
+slots = {"control": controls, "look": looks, "upscaler": upscalers, "vaes": vaes}
 
-def loras(b, s, m):
-    """The names a LoRA of the family gives the weights it adds to: each
-    reader's own, under what the tools that write LoRAs put before a part's
-    (kohya's `lora_unet_`, `lora_te1_`; diffusers' `unet.`, `text_encoder.`,
-    and none for a U-Net's PEFT adapter; ComfyUI's `diffusion_model.`). A `.`
-    in one stands for kohya's `_` too."""
-    r = reads(b)
-    for p in ["lora_unet_", "unet.", "diffusion_model.", ""]:
-        read_unet(r, s.unet, diffusers_names(p))
-        read_unet(r, s.unet, stability_names(p, s.unet))
-    for te, prefixes in [
-        (s.te1, ["lora_te1_", "text_encoder.", "te1."]),
-        (s.te2, ["lora_te2_", "text_encoder_2.", "te2."]),
-    ]:
-        for p in prefixes:
-            read_clip(r, te, p)
+# The file that answers for it.
+serves = "latent.wasm"

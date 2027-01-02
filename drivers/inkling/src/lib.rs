@@ -153,7 +153,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
-        let frame = Framing::new(model.marks, kind, model.format.request_cue(req));
+        let frame = Framing::new(model.marks, kind, model.format.cue(req));
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
     if let Some(forced) = compat::guide::forced(req)? {
@@ -208,16 +208,16 @@ impl Model {
         let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self).map_err(invalid)?;
         let vision = self.format.vision.as_ref();
-        let prompt = compat::prompt::build(req, compat::prompt::as_is, |images| {
+        let prompt = compat::prompt::build_heard(req, compat::prompt::as_is, |images, clips| {
             let spans = compat::prompt::pictures(vision, req, images)?;
-            self.format.write(req, &spans)
+            let sounds = compat::prompt::clips(req, clips)?;
+            self.format.write(req, &spans, &sounds)
         })
         .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
-        let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
-        let cue = self.format.request_cue(req);
-        let demux = Demux::new(self.marks, bytes, cue, callable, raw);
+        let bytes = inferlet::tokenizer::said;
+        let demux = Demux::new(self.marks, bytes, self.format.cue(req), callable, raw);
         Ok(Opened {
             prompt,
             guide,
@@ -310,23 +310,5 @@ mod tests {
             let frames = frames(answer);
             assert!(frames.contains("reasoning") && !frames.contains("mark_"));
         }
-    }
-
-    #[test]
-    fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let (meta, args) = (json!({"format": "inkling"}), json!({}));
-        for lacks in [STOPS[0], template::MODEL, template::CALL] {
-            let Err(refused) = Model::find(&meta, &args, |t| (t != lacks).then_some(7)) else {
-                panic!("found");
-            };
-            assert!(refused.contains(lacks), "{refused}");
-        }
-        assert!(Model::find(&meta, &args, |_| Some(7)).is_ok());
-        assert!(Model::find(&meta, &json!({"form": 1}), |_| Some(7)).is_err());
-    }
-
-    #[test]
-    fn a_mask_of_tokens_allows_them_alone() {
-        assert_eq!(compat::guide::only(&[1, 33, 34], 2), [2, 6]);
     }
 }

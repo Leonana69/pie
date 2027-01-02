@@ -2,7 +2,7 @@
 //! (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
 
 use super::*;
-use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::jit::{kernel, reads};
 
 pub fn gdn_gates(
     ctx: &Ctx,
@@ -12,8 +12,9 @@ pub fn gdn_gates(
     gates: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gdn_gates";
-    dtype_dispatch!(OP, ba.dtype, { Bf16 => () });
-    debug_assert_eq!(a_log.dtype, Dtype::F32, "`{OP}` reads an f32 decay bank");
+    let elem = conv1d::element(OP, ba.dtype)?;
+    reads(OP, "`dt_bias`", dt_bias.dtype, ba.dtype)?;
+    reads(OP, "`a_log`", a_log.dtype, Dtype::F32)?;
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` lands an f32 decay row");
     if ba.width == 0 || !ba.width.is_multiple_of(2) {
         return Err(refuse(
@@ -34,7 +35,7 @@ pub fn gdn_gates(
         OP,
         Fire::at(kernel(
             GDN_PREP,
-            "::pie::ssm::gdn_prep_ba_gates<::pie::bf16>",
+            &format!("::pie::ssm::gdn_prep_ba_gates<{elem}>"),
         ))
         .apply(Launch::grid(
             [rows, v_heads.div_ceil(BLOCK), 1],
@@ -76,15 +77,19 @@ impl Delta {
                 ),
             ));
         }
-        debug_assert_eq!(
+        reads(
+            op,
+            "the `[q | k | v]` row's width",
             u64::from(qkv.width),
             2 * u64::from(k_heads) * u64::from(k_dim) + u64::from(v_heads) * u64::from(v_dim),
-            "the post-convolution qkv's row is the four stated head numbers"
-        );
-        debug_assert!(
-            gates.rows == qkv.rows && gates.width == 2 * v_heads,
-            "the fused `[g_log | beta]` row is two entries per value head"
-        );
+        )?;
+        reads(
+            op,
+            "the `[g_log | beta]` row's width",
+            gates.width,
+            2 * v_heads,
+        )?;
+        debug_assert_eq!(gates.rows, qkv.rows, "one gate row a row");
         debug_assert!(
             y.rows == qkv.rows && u64::from(y.width) == u64::from(v_heads) * u64::from(v_dim),
             "the recurrence lands one value plane per row"
@@ -123,6 +128,7 @@ impl Delta {
         gates: Tensor,
         planes: StagePlanes,
     ) -> Result<DeltaStaged, Error> {
+        let elem = conv1d::element(op, qkv.dtype)?;
         let key = self.elems(self.k_heads, self.k_dim);
         let val = self.elems(self.v_heads, self.v_dim);
         let decay = self.elems(self.v_heads, 1);
@@ -145,7 +151,7 @@ impl Delta {
             op,
             Fire::at(kernel(
                 GDN_PREP,
-                "::pie::ssm::gdn_prep_qk_norm<::pie::bf16, 128>",
+                &format!("::pie::ssm::gdn_prep_qk_norm<{elem}, 128>"),
             ))
             .apply(Launch::grid([self.n, self.k_heads, 1], [PREP_BLOCK, 1, 1])),
             &[
@@ -163,7 +169,7 @@ impl Delta {
             op,
             Fire::at(kernel(
                 GDN_PREP,
-                "::pie::ssm::gdn_prep_v_gates<::pie::bf16, 128>",
+                &format!("::pie::ssm::gdn_prep_v_gates<{elem}, 128>"),
             ))
             .apply(Launch::grid([self.n, self.v_heads, 1], [PREP_BLOCK, 1, 1])),
             &[

@@ -2,59 +2,6 @@ use poem_exec::{DispatchFused, KernelError};
 
 use crate::run::Run;
 
-/// The cover symbols this backend's dispatch turns away: every one but the
-/// ones a built-in `kernels/metal` manifest launches or an arm below fires.
-#[allow(dead_code)]
-pub(crate) fn refuses_symbol(symbol: &str) -> bool {
-    let manifest = crate::specs().iter().any(|spec| {
-        spec.symbol == symbol && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
-    });
-    !manifest && !fires_symbol(symbol)
-}
-
-/// The cover symbols an arm of [`DispatchFused::cover`] fires.
-pub(crate) fn fires_symbol(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "fused.matmul_swiglu_matmul"
-            | "fused.residual_add_rmsnorm"
-            | "fused.softcap"
-            | "fused.mla_latents"
-            | "fused.mla_latents_rope"
-            | "fused.hc_mix"
-            | "fused.hc_inject"
-            | "fused.clamp"
-            | "fused.standardize"
-            | "fused.snake"
-            | "fused.ple_gate"
-            | "fused.hc_rmsnorm_f32"
-            | "fused.hc_gates"
-            | "fused.hc_collapse"
-            | "fused.hc_fold"
-            | "fused.merge_lse"
-            | "fused.index_layernorm_rope"
-            | "fused.index_rope"
-            | "fused.gate_sigmoid_mul"
-            | "fused.hadamard"
-            | "fused.relu2"
-            | "fused.moe_sigmoid_gate_add"
-            | "fused.modulate"
-            | "fused.moe_bias_sum"
-            | "fused.add_bias"
-            | "fused.gdn_gates"
-            | "fused.residual_add"
-            | "fused.glu"
-            | "fused.layernorm"
-            | "fused.rmsnorm_gated"
-            | "fused.rmsnorm"
-            | "fused.norm_gate"
-            | "fused.res_blend"
-            // Inkling 2's, fired by their manifest launches.
-            | "fused.l2_clip"
-            | "fused.message_mix"
-    )
-}
-
 impl DispatchFused for Run<'_> {
     fn cover(
         &mut self,
@@ -874,26 +821,12 @@ impl Run<'_> {
         )
     }
 
-    /// Window-major `rows` start at the first clip's: a cut of them is no
-    /// window of a fire-wide grid's.
-    fn whole_windows(
-        &self,
-        op: &poem_ir::Conv,
-        grid: poem_ir::ValueId,
-        rows: poem_ir::ValueId,
-    ) -> Result<(), crate::kernels_metal::Error> {
-        use poem_ir::Operands as _;
-        match self.grid_base(grid, rows)? {
-            0 => Ok(()),
-            _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-        }
-    }
-
     fn spatial(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_metal::Error> {
         use crate::kernels_metal::conv;
         use poem_ir::Conv;
         match op {
             Conv::Grid { grid, rule, y } => {
+                let first = self.grid_base(*y, *y)?;
                 let (kind, a, b, c, d, flag) = match *rule {
                     poem_ir::GridRule::Conv {
                         k,
@@ -939,7 +872,7 @@ impl Run<'_> {
                         poem_ir::BoundAttr::U32(d[2]),
                         poem_ir::BoundAttr::U32(flag),
                     ],
-                    [0, 0],
+                    [0, first],
                 )? {
                     return Ok(());
                 }
@@ -976,6 +909,7 @@ impl Run<'_> {
                         }
                     },
                     self.tensor(*y)?,
+                    first,
                 )
             }
             Conv::Conv3d {
@@ -1341,6 +1275,13 @@ impl Run<'_> {
                     bases,
                 )
             }
+            Conv::OfClip { x, grid, y } => conv::rule::of_clip(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                self.tensor(*y)?,
+                self.grid_base(*grid, *y)?,
+            ),
             Conv::Cells {
                 tgrid,
                 positions,
@@ -1402,29 +1343,23 @@ impl Run<'_> {
                 tiling,
                 y,
                 indptr,
-            } => {
-                self.whole_windows(op, *grid, *y)?;
-                conv::resample::windows(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*grid)?,
-                    tiling.size,
-                    self.tensor(*y)?,
-                    self.tensor(*indptr)?,
-                    self.grid_base(*grid, *x)?,
-                )
-            }
-            Conv::Unwindows { x, grid, tiling, y } => {
-                self.whole_windows(op, *grid, *x)?;
-                conv::resample::unwindows(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*grid)?,
-                    tiling.size,
-                    self.tensor(*y)?,
-                    self.grid_base(*grid, *y)?,
-                )
-            }
+            } => conv::resample::windows(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                tiling.size,
+                self.tensor(*y)?,
+                self.tensor(*indptr)?,
+                self.grid_base(*grid, *x)?,
+            ),
+            Conv::Unwindows { x, grid, tiling, y } => conv::resample::unwindows(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                tiling.size,
+                self.tensor(*y)?,
+                self.grid_base(*grid, *y)?,
+            ),
         }
     }
 }

@@ -12,15 +12,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use allocative::Allocative;
 use poem_ir::kernel::BlasGemmKind;
 use poem_ir::{
-    BindingAbi, BlasGemmPass, BoundAttr, BucketArm, ConcreteLaunchPlan, ConfigureVariant,
-    ConstantValue, Dim, Dtype, GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg,
-    LaunchPass, LayoutReq, MemsetZeroPass, MosaicSpec, PassOp, PatternAlt, PatternSpec,
-    PoemConfigureSpec, RowSource, ScratchSpec, StepPrepareSpec, StructKind, TensorReq, WhenValue,
+    BindingAbi, BlasGemmPass, BoundAttr, ConcreteLaunchPlan, ConfigureVariant, ConstantValue, Dim,
+    Dtype, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, LayoutReq, MemsetZeroPass,
+    PassOp, PatternAlt, PatternSpec, PoemConfigureSpec, RowSource, StepPrepareSpec, StructKind,
+    TensorReq, WhenValue,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{
@@ -44,10 +44,10 @@ use crate::star::values::{DtypeValue, PrecisionValue, WeightValue};
 #[derive(Default)]
 struct ManifestCtx {
     path: String,
-    source: String,
+    source: Arc<str>,
     base_dir: String,
     default_target: String,
-    libraries: Vec<(String, String)>,
+    libraries: Arc<[(String, String)]>,
 }
 
 thread_local! {
@@ -358,18 +358,6 @@ impl fmt::Display for TensorReqValue {
 #[starlark_value(type = "tensor_req")]
 impl<'v> StarlarkValue<'v> for TensorReqValue {}
 
-/// Declarative 4-lifetime scratch & step-plan budget constructed by `scratch(...)`.
-#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct ScratchSpecValue(#[allocative(skip)] pub ScratchSpec);
-starlark_simple_value!(ScratchSpecValue);
-impl fmt::Display for ScratchSpecValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
-    }
-}
-#[starlark_value(type = "scratch_spec")]
-impl<'v> StarlarkValue<'v> for ScratchSpecValue {}
-
 /// Concrete call-site snapshot passed as `call` into `configure(call, dev)` at `load()` time.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CallSnapshot {
@@ -433,6 +421,8 @@ pub struct DevSnapshot {
     pub warp_block_scale: bool,
     /// Maximum supported 1D CTA cluster size on this device (`1` on pre-SM90, `8` on consumer SM120, up to `16` on SM90/SM100).
     pub max_cluster: u32,
+    /// Whether the GPU multiplies on Metal 4's tensor ops (Apple10 on).
+    pub tensor_ops: bool,
 }
 
 impl Default for DevSnapshot {
@@ -452,6 +442,7 @@ impl Default for DevSnapshot {
             tcgen05: false,
             warp_block_scale: false,
             max_cluster: 1,
+            tensor_ops: false,
         }
     }
 }
@@ -634,6 +625,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
             "tcgen05" => Some(Star::new_bool(self.0.tcgen05)),
             "warp_block_scale" => Some(Star::new_bool(self.0.warp_block_scale)),
             "max_cluster" => Some(heap.alloc(self.0.max_cluster.max(1) as i32)),
+            "tensor_ops" => Some(Star::new_bool(self.0.tensor_ops)),
             _ => None,
         }
     }
@@ -655,6 +647,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "tcgen05"
                 | "warp_block_scale"
                 | "max_cluster"
+                | "tensor_ops"
         )
     }
 }
@@ -743,18 +736,6 @@ impl fmt::Display for VariantValue {
 }
 #[starlark_value(type = "kernel_variant")]
 impl<'v> StarlarkValue<'v> for VariantValue {}
-
-/// Declarative backend realization (`KernelImpl`).
-#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct KernelImplValue(#[allocative(skip)] pub KernelImpl);
-starlark_simple_value!(KernelImplValue);
-impl fmt::Display for KernelImplValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
-    }
-}
-#[starlark_value(type = "kernel_impl")]
-impl<'v> StarlarkValue<'v> for KernelImplValue {}
 
 fn unpack_u32<'v>(v: Star<'v>) -> anyhow::Result<u32> {
     if let Some(n) = v.unpack_i32() {
@@ -987,82 +968,6 @@ fn unpack_fn_name<'v>(v: Star<'v>) -> anyhow::Result<String> {
     )
 }
 
-fn unpack_scratch<'v>(v: NoneOr<Star<'v>>) -> anyhow::Result<ScratchSpec> {
-    match v {
-        NoneOr::None => Ok(ScratchSpec::default()),
-        NoneOr::Other(s) => s
-            .downcast_ref::<ScratchSpecValue>()
-            .map(|x| x.0.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!("`scratch` must be `scratch(...)`, got {}", s.get_type())
-            }),
-    }
-}
-
-fn build_generic_launch<'v>(
-    binary: &str,
-    entry: NoneOr<&str>,
-    grid: NoneOr<Star<'v>>,
-    block: NoneOr<Star<'v>>,
-    max_dynamic_smem: i32,
-    shared_mem_bytes: i32,
-    args: NoneOr<UnpackList<Star<'v>>>,
-    passes: NoneOr<UnpackList<Star<'v>>>,
-    scratch: NoneOr<Star<'v>>,
-) -> anyhow::Result<GenericLaunchSpec> {
-    let scratch = unpack_scratch(scratch)?;
-    let pass_list = match passes {
-        NoneOr::Other(list) => list
-            .items
-            .into_iter()
-            .map(|v| {
-                v.downcast_ref::<LaunchPassValue>()
-                    .map(|p| p.pass.clone())
-                    .ok_or_else(|| anyhow::anyhow!("`passes` element must be `launch(...)`"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?,
-        NoneOr::None => {
-            let entry = entry
-                .into_option()
-                .ok_or_else(|| anyhow::anyhow!("single-pass launch requires `entry`"))?
-                .to_owned();
-            let grid = match grid {
-                NoneOr::Other(g) => unpack_dim3(g)?,
-                NoneOr::None => [1, 1, 1],
-            };
-            let block = match block {
-                NoneOr::Other(b) => unpack_dim3(b)?,
-                NoneOr::None => [256, 1, 1],
-            };
-            vec![LaunchPass {
-                source: binary.to_owned(),
-                entry,
-                grid,
-                block,
-                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
-                shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
-                cluster: 0,
-                cooperative: false,
-                arch_accelerated: false,
-                programmatic: false,
-                constants: Vec::new(),
-                threadgroup_mem: Vec::new(),
-                tier: 0,
-                page_strides_slot: None,
-                args: unpack_launch_args(args)?,
-                native: None,
-            }]
-        }
-    };
-    Ok(GenericLaunchSpec {
-        binary: binary.to_owned(),
-        binary_bytes: Vec::new(),
-        step_prepare: None,
-        passes: pass_list,
-        scratch,
-    })
-}
-
 fn unpack_dtype<'v>(v: Star<'v>) -> anyhow::Result<Dtype> {
     if let Some(d) = v.downcast_ref::<DtypeValue>() {
         return Ok(d.0);
@@ -1123,35 +1028,11 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     const COL_MAJOR: &str = "col_major";
     const U4G64_TILED: &str = "u4g64_tiled";
     const DEVICE_RESIDENT: &str = "device_resident";
-    const OTHERWISE: NoneType = NoneType;
 
-    /// Relative path helper (`file("my_kernel.cubin")`) resolved against the
-    /// enclosing `.star` manifest directory during `$PIE_HOME/kernels/` overlay.
+    /// Relative path helper (`file("my_kernel.cu")`) resolved against the
+    /// enclosing `.star` manifest directory during `<kernels_dir>/` overlay.
     fn file(#[starlark(require = pos)] rel_path: &str) -> anyhow::Result<String> {
         Ok(rel_path.to_owned())
-    }
-
-    /// Declares static 4-lifetime scratch and per-step plan budgets.
-    fn scratch(
-        #[starlark(default = 0)] ephemeral: i32,
-        #[starlark(default = 0)] ephemeral_per_row: i32,
-        #[starlark(default = 0)] zeroed: i32,
-        #[starlark(default = 0)] step_plan_host: i32,
-        #[starlark(default = 0)] step_plan_device: i32,
-        #[starlark(default = NoneOr::None)] shared_plan_key: NoneOr<String>,
-    ) -> anyhow::Result<ScratchSpecValue> {
-        Ok(ScratchSpecValue(ScratchSpec {
-            ephemeral_bytes: u64::try_from(ephemeral)
-                .map_err(|_| anyhow::anyhow!("negative scratch"))?,
-            ephemeral_per_row_bytes: u64::try_from(ephemeral_per_row)
-                .map_err(|_| anyhow::anyhow!("negative ephemeral_per_row"))?,
-            zeroed_bytes: u64::try_from(zeroed).map_err(|_| anyhow::anyhow!("negative zeroed"))?,
-            step_plan_host_bytes: u64::try_from(step_plan_host)
-                .map_err(|_| anyhow::anyhow!("negative step_plan_host"))?,
-            step_plan_device_bytes: u64::try_from(step_plan_device)
-                .map_err(|_| anyhow::anyhow!("negative step_plan_device"))?,
-            shared_plan_key: shared_plan_key.into_option(),
-        }))
     }
 
     const WINDOW: &str = "__WINDOW__";
@@ -1368,6 +1249,12 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         }))
     }
     #[allow(non_snake_case)]
+    fn FIRST(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::FirstElement {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
     fn SCRATCH_AT<'v>(
         #[starlark(require = pos)] offset: Star<'v>,
     ) -> anyhow::Result<LaunchArgValue> {
@@ -1489,8 +1376,11 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             "subgroup" => 1u8,
             "fp16" => 2u8,
             "coopmat" => 3u8,
+            "bf16matrix" => 4u8,
             other => {
-                anyhow::bail!("launch: unknown tier `{other}` (baseline, subgroup, fp16, coopmat)")
+                anyhow::bail!(
+                    "launch: unknown tier `{other}` (baseline, subgroup, fp16, coopmat, bf16matrix)"
+                )
             }
         };
         let tg_mem = match threadgroup_mem {
@@ -1675,7 +1565,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
         #[starlark(default = NoneOr::None)] variants: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
     ) -> anyhow::Result<NoneType> {
         let _ = pattern;
         let stage = parse_stage(stage)?;
@@ -1745,12 +1634,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             }
         });
 
-        let impl_ = if let NoneOr::Other(v) = r#impl {
-            v.downcast_ref::<KernelImplValue>()
-                .ok_or_else(|| anyhow::anyhow!("`impl` must be a kernel impl constructor"))?
-                .0
-                .clone()
-        } else if let NoneOr::Other(vlist) = variants {
+        let impl_ = if let NoneOr::Other(vlist) = variants {
             let parsed = vlist
                 .items
                 .into_iter()
@@ -1762,7 +1646,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             KernelImpl::PoemConfigure(PoemConfigureSpec {
                 manifest_path: ctx_path,
-                manifest_source: ctx_src.clone(),
+                manifest_source: Arc::clone(&ctx_src),
                 libraries: ctx_libraries,
                 base_dir: ctx_base,
                 variants: parsed,
@@ -1772,9 +1656,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             KernelImpl::Builtin
         };
 
-        let may_decline = may_decline
-            .into_option()
-            .unwrap_or(!(unconditional || impl_.is_exhaustive_bucket_table()));
+        let may_decline = may_decline.into_option().unwrap_or(!unconditional);
         let mut hasher = blake3::Hasher::new();
         hasher.update(target_str.as_bytes());
         hasher.update(b":");
@@ -1805,167 +1687,11 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 inplace,
                 layout_reqs,
                 require,
-                scratch: impl_.scratch(),
                 impl_,
                 impl_hash,
             });
         });
         Ok(NoneType)
-    }
-
-    fn cuda_launch<'v>(
-        binary: &str,
-        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
-        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
-        #[starlark(default = 0)] max_dynamic_smem: i32,
-        #[starlark(default = 0)] shared_mem_bytes: i32,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::CudaLaunch(
-            build_generic_launch(
-                binary,
-                entry,
-                grid,
-                block,
-                max_dynamic_smem,
-                shared_mem_bytes,
-                args,
-                passes,
-                scratch,
-            )?,
-        )))
-    }
-
-    fn rocm_launch<'v>(
-        binary: &str,
-        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
-        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
-        #[starlark(default = 0)] max_dynamic_smem: i32,
-        #[starlark(default = 0)] shared_mem_bytes: i32,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::RocmLaunch(
-            build_generic_launch(
-                binary,
-                entry,
-                grid,
-                block,
-                max_dynamic_smem,
-                shared_mem_bytes,
-                args,
-                passes,
-                scratch,
-            )?,
-        )))
-    }
-
-    fn metal_launch<'v>(
-        binary: &str,
-        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
-        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
-        #[starlark(default = 0)] max_dynamic_smem: i32,
-        #[starlark(default = 0)] shared_mem_bytes: i32,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::MetalLaunch(
-            build_generic_launch(
-                binary,
-                entry,
-                grid,
-                block,
-                max_dynamic_smem,
-                shared_mem_bytes,
-                args,
-                passes,
-                scratch,
-            )?,
-        )))
-    }
-
-    fn wgsl_launch<'v>(
-        binary: &str,
-        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
-        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::GpuLaunch(
-            build_generic_launch(binary, entry, grid, block, 0, 0, args, passes, scratch)?,
-        )))
-    }
-
-    fn spv_launch<'v>(
-        binary: &str,
-        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
-        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::GpuLaunch(
-            build_generic_launch(binary, entry, grid, block, 0, 0, args, passes, scratch)?,
-        )))
-    }
-
-    fn mosaic_call(
-        mlir: &str,
-        #[starlark(default = "tpu_custom_call")] call_target: &str,
-        #[starlark(default = false)] has_side_effect: bool,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::MosaicCall(MosaicSpec {
-            mlir_path: mlir.to_owned(),
-            mlir_body: String::new(),
-            call_target: call_target.to_owned(),
-            has_side_effect,
-        })))
-    }
-
-    fn so_plugin<'v>(
-        library: &str,
-        entry: &str,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-    ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::SoPlugin {
-            library: library.to_owned(),
-            entry: entry.to_owned(),
-            scratch: unpack_scratch(scratch)?,
-        }))
-    }
-
-    fn by_bucket_rows<'v>(
-        #[starlark(require = pos)] arms: UnpackList<(NoneOr<i32>, Star<'v>)>,
-    ) -> anyhow::Result<KernelImplValue> {
-        let mut parsed = Vec::with_capacity(arms.items.len());
-        for (max_r, impl_val) in arms.items {
-            let max_rows = match max_r {
-                NoneOr::None => None,
-                NoneOr::Other(n) => {
-                    Some(u32::try_from(n).map_err(|_| anyhow::anyhow!("negative max_rows"))?)
-                }
-            };
-            let kimpl = impl_val
-                .downcast_ref::<KernelImplValue>()
-                .ok_or_else(|| anyhow::anyhow!("by_bucket_rows arm impl must be a KernelImpl"))?
-                .0
-                .clone();
-            parsed.push(BucketArm {
-                max_rows,
-                impl_: Box::new(kimpl),
-            });
-        }
-        Ok(KernelImplValue(KernelImpl::ByBucketRows(parsed)))
     }
 
     fn pattern_def<'v>(
@@ -2083,8 +1809,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] inplace: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
-        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
-        #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
     ) -> anyhow::Result<NoneType> {
         let stage = parse_stage(stage)?;
         let abi = match abi {
@@ -2122,18 +1846,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
-        let scratch = unpack_scratch(scratch)?;
-        let impl_ = match r#impl {
-            NoneOr::None => KernelImpl::Builtin,
-            NoneOr::Other(v) => v
-                .downcast_ref::<KernelImplValue>()
-                .ok_or_else(|| anyhow::anyhow!("`impl` must be a kernel impl constructor"))?
-                .0
-                .clone(),
-        };
-        let may_decline = may_decline
-            .into_option()
-            .unwrap_or(!(unconditional || impl_.is_exhaustive_bucket_table()));
+        let may_decline = may_decline.into_option().unwrap_or(!unconditional);
         let impl_hash = *blake3::hash(format!("{target}:{symbol}:{form}").as_bytes()).as_bytes();
         COLLECTED_SPECS.with(|list| {
             list.borrow_mut().push(KernelSpec {
@@ -2155,8 +1868,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 inplace,
                 layout_reqs,
                 require,
-                scratch,
-                impl_,
+                impl_: KernelImpl::Builtin,
                 impl_hash,
             });
         });
@@ -2318,7 +2030,7 @@ pub fn eval_backend_source(
             &mut *c.borrow_mut(),
             ManifestCtx {
                 path: filename.to_owned(),
-                source: source.to_owned(),
+                source: source.into(),
                 base_dir,
                 default_target,
                 libraries,
@@ -2477,7 +2189,7 @@ fn evaluate_configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenM
     }
     let ast = AstModule::parse(
         &spec.manifest_path,
-        spec.manifest_source.clone(),
+        spec.manifest_source.to_string(),
         &star_dialect(),
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;

@@ -6,8 +6,6 @@
 //! guest intrinsics over velocity and pixels are the guest runtime's to
 //! lower, so the gates read the engine's own readouts.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +62,7 @@ pub fn device() -> Option<backend_xla::bench::DeviceLock> {
             panic!("the device is held outside the device lock: {why}")
         }
         Err(why) => {
-            eprintln!("no PJRT plugin, skipping: {why}");
+            backend_xla::bench::skipped(&why.to_string());
             None
         }
     }
@@ -498,7 +496,6 @@ impl Rig {
                     max_lanes: 8,
                     max_tokens,
                     buckets,
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),
@@ -544,17 +541,6 @@ impl Rig {
             lora: caps.has_lora,
             attn_page_mask: caps.has_attn_page_mask,
         }
-    }
-
-    /// The word of a one-row lane running `reading`, or the plan's token
-    /// reading when `None`.
-    #[must_use]
-    pub fn word(&self, reading: Option<&str>) -> u64 {
-        let request = Request::new(1, false);
-        self.facts.word(&match reading {
-            Some(reading) => request.switched("reading", reading),
-            None => request,
-        })
     }
 
     pub fn register(&mut self, container: TraceContainer) -> ProgramId {
@@ -665,20 +651,6 @@ impl Rig {
         assert!(accepted, "the ring had room");
     }
 
-    pub fn take(&mut self, instance: InstanceId, dense: u32) -> Vec<f32> {
-        let bytes = self
-            .engine
-            .take(instance, dense)
-            .expect("the channel reads")
-            .expect("the channel holds a cell");
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
-    }
-
     /// Submits one step and settles it: each lane's readout.
     pub fn fire(
         &mut self,
@@ -688,13 +660,16 @@ impl Rig {
     ) -> Vec<engine::fire::LaneReadout> {
         let mut ticket = self
             .engine
-            .submit(&FrameSubmission::of(Step {
-                lanes,
-                attachments,
-                media: Vec::new(),
-                voxels,
-                shape: None,
-            }))
+            .submit(&FrameSubmission::of(
+                engine::fire::TOP_RUNG,
+                Step {
+                    lanes,
+                    attachments,
+                    media: Vec::new(),
+                    voxels,
+                    shape: None,
+                },
+            ))
             .expect("the frame fires");
         self.engine
             .settle_frame(&mut ticket)

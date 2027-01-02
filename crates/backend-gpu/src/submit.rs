@@ -54,7 +54,13 @@
 //! idle where its queue is empty when the frame's first step goes out
 //! (every submission made on it landed, read without waiting:
 //! `backend::Context::idle`, `Shell::retime`); a frame queued behind work
-//! still running follows no idle and keeps the scale. The probe is
+//! still running follows no idle and keeps the scale. A slow reading may be
+//! the device's waking alone (an RTX PRO 4500's first probe after some seconds
+//! of idle took 8 times its second), and would hold every step until the next
+//! idle: the probe is fired once more, and read at that ([`Clock::slow`]). A
+//! clock that truly climbs is slow at both: a step that would not go whole at
+//! it, on a device still idle, is not split, cut or refused by it before two
+//! readings in a row agree ([`standing`], `Shell::restand`). The probe is
 //! recorded at load where the backend keeps recordings, and counted apart
 //! from the model's fires (`engine::live::Tally::Probed`).
 //!
@@ -210,31 +216,37 @@ pub fn pack_layers(whole: f64, per_layer: f64, layers: u32, bound_ns: f64) -> (u
     (each, f64::from(each) * own + readout)
 }
 
-/// The submissions a frame of `steps` (each `(whole, per_layer, prompt)`,
-/// ns at the worst ratio) is cut into: each step its own submission, or its
-/// layers' where [`admit_ns`] splits it; each entry the step's index and its
-/// estimate. `Err` names the first step no submission of which fits.
-pub fn frame_submissions(
-    steps: &[(f64, f64, bool)],
-    layers: u32,
-    bound_ns: f64,
-) -> Result<Vec<(usize, f64)>, (usize, Admitted)> {
-    let mut out = Vec::new();
-    for (at, &(whole, per_layer, prompt)) in steps.iter().enumerate() {
-        match admit_ns(whole, per_layer, layers, bound_ns, prompt) {
-            Admitted::Whole { ns } => out.push((at, ns)),
-            Admitted::Layers {
-                per_submission,
-                submissions,
-                ..
-            } => out.extend(std::iter::repeat_n(
-                (at, per_submission),
-                submissions as usize,
-            )),
-            refused @ Admitted::Refused { .. } => return Err((at, refused)),
+/// Two probes in a row agree where the longer took no more than this many
+/// times the shorter.
+const AGREE: f64 = 1.2;
+
+/// The most time a probe is fired on for ([`standing`]).
+pub const STANDS_WITHIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The probe's time once the clock stands, ns: `probe` fired on past `first`
+/// until two in a row agree, the longer of them; the last where they do not
+/// before `spent` reaches [`STANDS_WITHIN`]. A clock that holds still half
+/// awake is read at that: the scale errs high, so a step may be split that
+/// would have gone whole, and none is sent past the bound for it.
+///
+/// # Errors
+///
+/// A probe the device failed.
+pub fn standing<E>(
+    first: f64,
+    mut probe: impl FnMut() -> Result<f64, E>,
+    spent: impl Fn() -> std::time::Duration,
+) -> Result<f64, E> {
+    let mut last = first;
+    while spent() < STANDS_WITHIN {
+        let next = probe()?;
+        let (short, long) = (next.min(last), next.max(last));
+        if long <= short * AGREE {
+            return Ok(long);
         }
+        last = next;
     }
-    Ok(out)
+    Ok(last)
 }
 
 /// The probe a device is re-timed by ([`Probe`]): the smallest shape on the
@@ -271,6 +283,13 @@ impl Clock {
         if self.curve_ns > 0.0 && took_ns > 0.0 {
             self.ratio = took_ns / self.curve_ns;
         }
+    }
+
+    /// Whether a probe of `took_ns` is slower than the curve's by more than
+    /// two readings of one clock lie apart.
+    #[must_use]
+    pub fn slow(&self, took_ns: f64) -> bool {
+        took_ns > self.curve_ns * AGREE
     }
 
     /// The scale a serving estimate is read at: the ratio, never below 1
@@ -836,6 +855,13 @@ impl SubmitBound {
         }
     }
 
+    /// Whether `step` turns on the clock read last: slower than the curves
+    /// were timed at, and the step not whole at it.
+    #[must_use]
+    pub fn turns_on_clock(&self, step: StepRows) -> bool {
+        self.scale > 1.0 && !matches!(self.admit(step), Admitted::Whole { .. })
+    }
+
     /// How `step` is submitted.
     #[must_use]
     pub fn admit(&self, step: StepRows) -> Admitted {
@@ -987,8 +1013,9 @@ impl SubmitBound {
 /// all but its last row at most (so each prompt lane runs as its own
 /// sequence of pieces, and the rest keeps every lane, the decode lanes and
 /// each prompt lane's last rows); called again on the rest at the ratio
-/// read then. `Err` names why it is refused: no prompt lane to cut, one
-/// row of one layer past the bound, or a lane a piece cannot carry.
+/// read then. With them, the lane the piece is of. `Err` names why it is
+/// refused: no prompt lane to cut, one row of one layer past the bound, or a
+/// lane a piece cannot carry.
 pub fn next_cut(
     held: &SubmitBound,
     step: &engine::fire::Step,
@@ -1017,9 +1044,50 @@ pub fn next_cut(
             alone.keys
         ));
     };
-    let piece_rows = fit.min(rows - 1);
-    let (piece, rest) = split_lane(step, at, facts, piece_rows)?;
-    Ok(Some((piece, rest, piece_rows)))
+    let (piece, rest) = split_lane(step, at, facts, fit.min(rows - 1))?;
+    Ok(Some((piece, rest, at as u32)))
+}
+
+/// `error`, a refusal of a piece cut from lane `lane` of a step, as one of the
+/// step's: a piece carries that lane alone, as its lane 0.
+#[must_use]
+pub fn of_piece(error: engine::Error, lane: u32) -> engine::Error {
+    match error {
+        engine::Error::Lanes(mut refused) => {
+            refused.iter_mut().for_each(|fault| fault.lane = lane);
+            engine::Error::Lanes(refused)
+        }
+        error => error,
+    }
+}
+
+/// `error`, a refusal of lanes of `step` past pieces of its lanes `cut` that
+/// went ahead. The lanes it does not name are submitted again whole
+/// ([`engine::Error::Lanes`]), those pieces' rows with them. Rows written
+/// twice stand as once, but a recurrent record would take them in twice and
+/// its request go on to a wrong answer: a lane of `cut` that states one is
+/// refused too, told that it may be sent again.
+#[must_use]
+pub fn past_pieces(error: engine::Error, step: &engine::fire::Step, cut: &[u32]) -> engine::Error {
+    let engine::Error::Lanes(mut refused) = error else {
+        return error;
+    };
+    for &lane in cut {
+        let keeps = (step.lanes.get(lane as usize))
+            .is_some_and(|lane| matches!(lane.record, engine::fire::LaneRecord::Pieces(_)));
+        if keeps && refused.iter().all(|fault| fault.lane != lane) {
+            refused.push(engine::LaneFault {
+                lane,
+                instance: None,
+                reason: format!(
+                    "[{}] the prompt was cut short as another request run with it was \
+                     refused; it may be sent again",
+                    engine::DEVICE_LOST
+                ),
+            });
+        }
+    }
+    engine::Error::Lanes(refused)
 }
 
 /// Why `lane` cannot be cut into pieces of fewer rows: what it states that
@@ -1040,11 +1108,10 @@ fn uncuttable(lane: &engine::fire::Lane, facts: &poem_ir::Facts) -> Option<&'sta
             ..
         }
     );
-    let checks: [(bool, &'static str); 9] = [
+    let checks: [(bool, &'static str); 8] = [
         (lane.kv_less, "it holds no kv slots"),
         (lane.mask.is_some(), "it states a mask"),
         (!lane.inputs.is_empty(), "it feeds guest inputs"),
-        (lane.tap.is_some(), "it taps its rows"),
         (lane.reports != 0, "it asks its fold reported"),
         (
             device_fold,
@@ -1131,8 +1198,9 @@ pub fn split_rows(
 }
 
 /// [`split_rows`] of lane `at` of `step`, whatever other prompt lanes it
-/// carries: that lane alone over its first `rows` rows, and `step` with the
-/// lane's rows past them in its place, the other lanes as stated.
+/// carries: that lane alone over its first `rows` rows (one fewer where its
+/// state is to land as of that row), and `step` with the lane's rows past
+/// them in its place, the other lanes as stated.
 pub fn split_lane(
     step: &engine::fire::Step,
     at: usize,
@@ -1151,7 +1219,15 @@ pub fn split_lane(
         return Err(format!("its prompt lane cannot be cut by rows: {why}"));
     }
     let total = lane.rows();
-    let rows = rows.clamp(1, total - 1);
+    let mut rows = rows.clamp(1, total - 1);
+    // A fire lands a state inside a lane, not at its last row: a cut on such
+    // a row falls a row before it, and the next piece lands it.
+    if lane.rs_snapshots.iter().any(|snap| snap.row == rows) {
+        rows -= 1;
+        if rows == 0 {
+            return Err("a piece of one row ends where its lane's state is to land".into());
+        }
+    }
     let readout = match &lane.readout {
         Readout::Last => Readout::Last,
         Readout::None => Readout::None,
@@ -1252,6 +1328,7 @@ pub fn is_slice_anchor(op: &poem_ir::Operation) -> bool {
                 | poem_ir::Attn::Dense { .. }
                 | poem_ir::Attn::Ragged { .. }
                 | poem_ir::Attn::Voxel { .. }
+                | poem_ir::Attn::VoxelWindow { .. }
                 | poem_ir::Attn::MlaPaged { .. }
         ) | poem_ir::Operation::Ssm(
             poem_ir::Ssm::GatedDelta { .. }
@@ -1276,6 +1353,53 @@ pub fn layers(trace: &poem_ir::Trace) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prompts cut into pieces that ran, and then a lane beside them refused:
+    /// what goes again takes no row into a record twice, for the prompt that
+    /// keeps one is refused too, to be sent again. One that keeps none, and
+    /// a lane that was not cut, go again.
+    #[test]
+    fn a_refusal_past_a_prompt_s_pieces_never_folds_its_rows_twice() {
+        use engine::fire::{Lane, LaneRecord, Step};
+        let record = || LaneRecord::Pieces(vec![(engine::chunk::ShapeId(1), vec![[3, 3]])]);
+        let lane = |record: LaneRecord, rows: usize| Lane {
+            record,
+            tokens: vec![1; rows],
+            ..Lane::default()
+        };
+        let step = Step {
+            lanes: vec![
+                lane(record(), 1),
+                lane(LaneRecord::Null, 1),
+                lane(record(), 64),
+                lane(LaneRecord::Null, 64),
+            ],
+            ..Step::default()
+        };
+        let refusal = || engine::Error::lane(0, "no room for its mask");
+        let named = |error: engine::Error| -> Vec<(u32, String)> {
+            let engine::Error::Lanes(refused) = error else {
+                panic!("a refusal of lanes: {error}");
+            };
+            (refused.into_iter())
+                .map(|fault| (fault.lane, fault.reason))
+                .collect()
+        };
+        // Lanes 2 and 3 ran in pieces: only 2 keeps a record.
+        let refused = named(past_pieces(refusal(), &step, &[2, 3]));
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert_eq!(refused[0], (0, "no room for its mask".into()));
+        assert_eq!(refused[1].0, 2);
+        assert!(refused[1].1.contains("may be sent again"), "{refused:?}");
+        // Nothing cut: the refused lane alone, as ever.
+        assert_eq!(named(past_pieces(refusal(), &step, &[])).len(), 1);
+        // A piece's own refusal is its prompt's, never the step's lane 0's.
+        let refused = named(past_pieces(of_piece(refusal(), 2), &step, &[2]));
+        assert_eq!(refused, [(2, "no room for its mask".into())]);
+        // What fails the whole frame sends nothing again.
+        let lost = past_pieces(engine::Error::Device("lost".into()), &step, &[2]);
+        assert!(matches!(lost, engine::Error::Device(_)), "{lost}");
+    }
 
     const MS: f64 = 1e6;
     const BOUND: f64 = 2000.0 * MS;
@@ -1341,6 +1465,33 @@ mod tests {
         }
     }
 
+    /// The submissions a frame of `steps` (each `(whole, per_layer, prompt)`,
+    /// ns at the worst ratio) is cut into: each step its own submission, or its
+    /// layers' where [`admit_ns`] splits it; each entry the step's index and its
+    /// estimate. `Err` names the first step no submission of which fits.
+    fn frame_submissions(
+        steps: &[(f64, f64, bool)],
+        layers: u32,
+        bound_ns: f64,
+    ) -> Result<Vec<(usize, f64)>, (usize, Admitted)> {
+        let mut out = Vec::new();
+        for (at, &(whole, per_layer, prompt)) in steps.iter().enumerate() {
+            match admit_ns(whole, per_layer, layers, bound_ns, prompt) {
+                Admitted::Whole { ns } => out.push((at, ns)),
+                Admitted::Layers {
+                    per_submission,
+                    submissions,
+                    ..
+                } => out.extend(std::iter::repeat_n(
+                    (at, per_submission),
+                    submissions as usize,
+                )),
+                refused @ Admitted::Refused { .. } => return Err((at, refused)),
+            }
+        }
+        Ok(out)
+    }
+
     /// `b`'s estimate of `step` as [`frame_submissions`] takes it.
     fn shaped(b: &SubmitBound, step: StepRows) -> (f64, f64, bool) {
         let (whole, per_layer) = b.step_ns(step);
@@ -1367,6 +1518,53 @@ mod tests {
             ..scaled
         };
         assert!(measured.admit(step).split());
+    }
+
+    /// A waking reading is told from a clock's own spread. A step whole at the
+    /// clock read last asks for no other reading, nor
+    /// does one past the bound at the curves' own clock; one split or refused
+    /// by a slow reading fires the probe on until two agree, and reads the
+    /// slower of those, or the last at the cap.
+    #[test]
+    fn a_step_the_clock_would_split_is_read_at_a_clock_that_stands() {
+        use std::time::Duration;
+        let clock = Clock::new(100.0);
+        assert!(clock.slow(840.0) && !clock.slow(104.0));
+        let step = prompt(256, 1024);
+        let at = |scale: f64| {
+            let whole = bound(1.0).step_ns(step).0;
+            SubmitBound {
+                bound_ns: whole * 2.0,
+                scale,
+                ..bound(1.0)
+            }
+        };
+        assert!(!at(1.0).turns_on_clock(step) && !at(1.5).turns_on_clock(step));
+        assert!(at(8.0).turns_on_clock(step));
+        let past = SubmitBound {
+            bound_ns: 1.0,
+            ..at(1.0)
+        };
+        assert!(!past.turns_on_clock(step));
+
+        let read = |first: f64, then: &[f64], each: Duration| {
+            let fired = std::cell::Cell::new(0u32);
+            let probe = || -> Result<f64, ()> {
+                let next = then[(fired.get() as usize).min(then.len() - 1)];
+                fired.set(fired.get() + 1);
+                Ok(next)
+            };
+            let took = standing(first, probe, || each * fired.get()).unwrap();
+            (took, fired.get())
+        };
+        let ms = Duration::from_millis(1);
+        // A waking read first; a clock that rises by steps; one that stands low.
+        assert_eq!(read(8.4, &[0.8, 0.87], ms), (0.87, 2));
+        assert_eq!(read(8.0, &[4.0, 2.0, 1.0, 1.0], ms), (1.0, 4));
+        assert_eq!(read(8.0, &[7.9], ms), (8.0, 1));
+        // No two agree: the last by the cap.
+        assert_eq!(read(1.0, &[2.0, 4.0, 8.0, 1.0], 125 * ms), (1.0, 4));
+        assert!(standing(1.0, || Err::<f64, _>("lost"), || Duration::ZERO).is_err());
     }
 
     /// A prompt step past the bound even a layer at a time takes a
@@ -1543,5 +1741,36 @@ mod tests {
         b.landed(t0 + ms(10_000), 256, fire, (fire * 2.3) as u64, None);
         let probed = SubmitBound { scale: 1.2, ..b };
         assert!((probed.ratio_now() - worst * 1.2).abs() < 1e-6);
+    }
+
+    /// A prompt cut where its state is to land as of a row lands it inside
+    /// a piece: a fire lands the rows inside a lane, not its last.
+    #[test]
+    fn a_cut_falls_on_no_row_a_state_lands_at() {
+        let snap = |row| engine::fire::RsSnapshot {
+            row,
+            fixed: Vec::new(),
+        };
+        let step = engine::fire::Step {
+            lanes: vec![engine::fire::Lane {
+                tokens: vec![1; 40],
+                rs_snapshots: vec![snap(16), snap(32)],
+                ..engine::fire::Lane::default()
+            }],
+            ..engine::fire::Step::default()
+        };
+        let (mut pieces, last) =
+            row_pieces(&step, &poem_ir::Facts::default(), 16).expect("it is cut by rows");
+        pieces.push(last);
+        let (mut from, mut landed) = (0, Vec::new());
+        for lane in pieces.iter().map(|piece| &piece.lanes[0]) {
+            assert!(lane.rows() <= 16);
+            for snap in &lane.rs_snapshots {
+                assert!(0 < snap.row && snap.row < lane.rows(), "row {}", snap.row);
+                landed.push(from + snap.row);
+            }
+            from += lane.rows();
+        }
+        assert_eq!((from, landed), (40, vec![16, 32]));
     }
 }

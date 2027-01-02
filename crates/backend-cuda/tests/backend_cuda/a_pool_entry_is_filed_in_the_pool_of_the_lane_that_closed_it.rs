@@ -12,9 +12,9 @@
 //! count lanes alike, and guards the readers, which must read the whole
 //! fire's tables.
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
 use poem::{
@@ -87,6 +87,7 @@ impl ForwardHybrid for Micro {
             text.kv(POOL_ROW),
             &text.write_page(POOL_ROW),
             &text.write_offset(POOL_ROW),
+            ratio,
         );
         let q = ops::linear::matmul(&x, &w("q", u64::from(HEAD_DIM), WIDTH));
         let (pooled, _) = ops::attn::pool_lse(

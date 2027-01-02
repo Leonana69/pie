@@ -51,9 +51,6 @@ struct Instance {
     beam: Option<crate::beam::Seat>,
 
     channels: Vec<ChannelId>,
-    /// The `Channel` slots of the rings the instance holds itself, as its
-    /// binding (or the last rebind) names them.
-    own_rings: Vec<engine::program::RingSlots>,
 
     poisoned: Arc<AtomicBool>,
 
@@ -187,6 +184,20 @@ impl Latch {
         faults.fault_lanes(lane..lane + 1, Some(instance), why);
     }
 
+    /// Faults lane `lane` (attached to `instance`) where one of its `ids` is
+    /// past its token table of `vocab` rows.
+    pub(crate) fn check_tokens(&self, lane: u32, instance: InstanceId, ids: &[u32], vocab: u32) {
+        if let Some(id) = ids.iter().find(|&&id| id >= vocab) {
+            self.fault_lane(
+                lane,
+                instance,
+                &format!(
+                    "instance {instance}: token {id} is out of range for a vocabulary of {vocab}"
+                ),
+            );
+        }
+    }
+
     /// Beam group `instance`'s common slot as the step's head step left it:
     /// told with its landing.
     pub(crate) fn beam_common(&self, instance: InstanceId, slot: u32) {
@@ -238,7 +249,7 @@ impl Latch {
                         drop(held);
                         outcome
                     }
-                    Some(why) => engine::StepOutcome::lost(self.lanes, why),
+                    Some(why) => engine::StepOutcome::lost(self.lanes, engine::LostBy::Device, why),
                 },
             );
         }
@@ -254,6 +265,46 @@ struct Flight {
     out_words: usize,
     puts: Vec<crate::guest::run::DeferredPut>,
     poison: Vec<Arc<AtomicBool>>,
+    /// The lanes later fires feed these cells to, off the device.
+    fed: Vec<FedLane>,
+}
+
+/// The cell a lane's tokens come from: its ring, its place there, and which
+/// of its ids are the lane's.
+pub struct FedCell {
+    ring: Arc<ChannelState>,
+    seq: u64,
+    span: std::ops::Range<usize>,
+}
+
+/// A lane whose tokens a cell holds, checked against its table of `vocab`
+/// rows where the cell is on the host: the device reads row 0 for an id
+/// past it.
+pub(crate) struct FedLane {
+    pub(crate) cell: FedCell,
+    pub(crate) vocab: u32,
+    pub(crate) lane: u32,
+    pub(crate) instance: InstanceId,
+    pub(crate) latch: Arc<Latch>,
+}
+
+impl FedLane {
+    /// Faults the lane where `cell` holds an id past its table for it.
+    fn check(&self, cell: &Value) {
+        let ids = ids_of(cell).unwrap_or_default();
+        let mine = ids.get(self.cell.span.clone()).unwrap_or_default();
+        self.latch
+            .check_tokens(self.lane, self.instance, mine, self.vocab);
+    }
+}
+
+/// A cell's token ids; `None` where it holds no index.
+fn ids_of(cell: &Value) -> Option<Vec<u32>> {
+    match cell {
+        Value::U32(ids) => Some(ids.clone()),
+        Value::I32(ids) => Some(ids.iter().map(|&id| id as u32).collect()),
+        _ => None,
+    }
 }
 
 /// A landed flight's outcome on its step: a fault lands on the lanes of
@@ -330,6 +381,7 @@ impl Flights {
                     out_words,
                     puts,
                     poison,
+                    fed: Vec::new(),
                 },
             );
             (id, std::mem::take(&mut book.dead))
@@ -401,6 +453,9 @@ impl Flights {
             for put in &flight.puts {
                 let value = crate::guest::run::cell_of(&all, flight.out_words, put.row, &put.slot)?;
                 put.ring.encode_sequence(put.seq, &value);
+                (flight.fed.iter())
+                    .filter(|fed| Arc::ptr_eq(&fed.cell.ring, &put.ring) && fed.cell.seq == put.seq)
+                    .for_each(|fed| fed.check(&value));
             }
             Ok(())
         });
@@ -420,10 +475,18 @@ impl Flights {
             }
         }
         book.dead.push(Arc::clone(&flight.out));
-        let Flight { puts, poison, .. } = flight;
+        let Flight {
+            puts, poison, fed, ..
+        } = flight;
         drop((puts, poison));
         drop(book);
         self.landed.notify_all();
+        for fed in fed {
+            if let Err(why) = &outcome {
+                fed.latch.fault_lane(fed.lane, fed.instance, why);
+            }
+            fed.latch.release(Ok(()));
+        }
         outcome.map_err(|why| format!("a guest pass faulted on the device: {why}"))
     }
 
@@ -452,6 +515,27 @@ impl Flights {
     /// Whether any flight is open.
     pub(crate) fn airborne(&self) -> bool {
         !self.lock().open.is_empty()
+    }
+
+    /// Checks `fed`'s ids as their cell lands, its step held until then: the
+    /// cell is on its way since before the step's fire, which reads the same
+    /// pass's output. One that landed is checked at once.
+    pub(crate) fn check_fed(&self, fed: FedLane) {
+        let mut book = self.lock();
+        let flight = book.open.values_mut().find(|flight| {
+            (flight.puts.iter())
+                .any(|put| Arc::ptr_eq(&put.ring, &fed.cell.ring) && put.seq == fed.cell.seq)
+        });
+        match flight {
+            Some(flight) => {
+                fed.latch.hold();
+                flight.fed.push(fed);
+            }
+            // (one that failed to land left no cell, and its instance's
+            // poison faults the lane)
+            None if fed.cell.ring.is_empty() => {}
+            None => fed.check(&fed.cell.ring.front()),
+        }
     }
 
     /// The in-flight cell `ring` will hold at `seq`, if one is coming.
@@ -492,6 +576,8 @@ pub enum Tokens {
     /// those reaches 8 GiB).
     Device {
         at: Vec<(u32, u32)>,
+        /// The same ids on their way to the host.
+        cell: FedCell,
     },
 }
 
@@ -500,7 +586,7 @@ impl Tokens {
     pub fn len(&self) -> usize {
         match self {
             Tokens::Host(ids) => ids.len(),
-            Tokens::Device { at } => at.len(),
+            Tokens::Device { at, .. } => at.len(),
         }
     }
 
@@ -571,16 +657,9 @@ impl Plane {
         self.stages.planes = planes;
     }
 
-    /// Guest stages a fire compiled: a shape its program's registration
-    /// did not, which is a defect (a registration is its program's ready).
-    #[must_use]
-    pub fn fire_compiles(&self) -> u64 {
-        self.stages.fire_compiles
-    }
-
     /// Registers a program; where every stage lowers (its device form),
     /// compiles every stage for every shape a pass can take on `device`
-    /// (`Stages::compile_all`), so no pass compiles: a stage that does not
+    /// (`Stages::wanted`), so no pass compiles: a stage that does not
     /// compile refuses the registration.
     pub fn register(
         &mut self,
@@ -739,77 +818,12 @@ impl Plane {
         Some(at)
     }
 
-    /// Instance `id`'s beam state moved to the `Instance` run at `row`
-    /// (`Engine::rebind_slots`: the runtime copied it there).
-    pub fn rebind_beam(&mut self, id: InstanceId, row: u32) {
-        if let Some(seat) = self
-            .instances
-            .get_mut(&id)
-            .and_then(|seat| seat.beam.as_mut())
-        {
-            seat.row = row;
-        }
-    }
-
     #[must_use]
     pub fn package(
         &self,
         program: ProgramId,
     ) -> Option<&eta_compiler::codegen::launch::LaunchPackage> {
         self.programs.get(&program).map(|plan| &plan.package)
-    }
-
-    /// An instance's carried rings moved (`Engine::rebind_slots`): the
-    /// runtime copied their cells into the fresh `Channel` slots `rings`
-    /// names, so the instance reads and writes them there from now on.
-    pub fn rebind(
-        &mut self,
-        id: InstanceId,
-        rings: &[engine::program::RingSlots],
-        cell_row: &dyn Fn(u32) -> Option<u32>,
-    ) -> Result<(), Refusal> {
-        let held = self.instances.get(&id).ok_or(Refusal::Closed {
-            what: "instance",
-            id: id.0,
-        })?;
-        let (cells, fed) = self.rows_of(held.program, &held.channels, rings, cell_row)?;
-        if let Some(held) = self.instances.get_mut(&id) {
-            held.cells = cells;
-            held.fed = fed;
-            held.own_rings = rings.to_vec();
-        }
-        Ok(())
-    }
-
-    /// A registered channel's ring moved to fresh `Channel` slots (a park
-    /// and its return): every instance bound to it reads and writes its
-    /// cells there from now on.
-    pub fn rebind_channel(
-        &mut self,
-        id: ChannelId,
-        slots: &[u32],
-        cell_row: &dyn Fn(u32) -> Option<u32>,
-    ) -> Result<(), Refusal> {
-        let Some(held) = self.channel_slots.get_mut(&id) else {
-            return Err(Refusal::Closed {
-                what: "channel",
-                id: id.0,
-            });
-        };
-        *held = slots.to_vec();
-        let bound: Vec<InstanceId> = (self.instances.iter())
-            .filter(|(_, seat)| seat.channels.contains(&id))
-            .map(|(&at, _)| at)
-            .collect();
-        for at in bound {
-            let seat = &self.instances[&at];
-            let (cells, fed) =
-                self.rows_of(seat.program, &seat.channels, &seat.own_rings, cell_row)?;
-            let seat = self.instances.get_mut(&at).expect("listed above");
-            seat.cells = cells;
-            seat.fed = fed;
-        }
-        Ok(())
     }
 
     /// The `Channel` slots a registered channel's ring takes in the pool:
@@ -979,17 +993,6 @@ impl Plane {
         Ok(())
     }
 
-    /// What a pass of `program` takes on the device beyond the load's own,
-    /// from its stages as registration compiled them; none for a program
-    /// the host interprets.
-    #[must_use]
-    pub fn fire_facts(&self, program: ProgramId, load_temp: u64) -> engine::program::FireFacts {
-        self.forms
-            .get(program)
-            .map(|form| self.stages.fire_facts(form.key, &form.pooled(), load_temp))
-            .unwrap_or_default()
-    }
-
     /// Program `program`'s device form, where its every stage lowers.
     #[must_use]
     pub fn compiled_form(&self, program: ProgramId) -> Option<&Arc<crate::guest::Compiled>> {
@@ -1117,7 +1120,6 @@ impl Plane {
                 geometry: binding.geometry,
                 beam,
                 channels: binding.channels.clone(),
-                own_rings: binding.ring_slots.clone(),
                 poisoned,
                 cells,
                 on_device: false,
@@ -1128,16 +1130,7 @@ impl Plane {
             id,
             program: binding.program,
             geometry: binding.geometry,
-            standing_guest_bytes: 0,
         })
-    }
-
-    #[must_use]
-    pub fn device_form(&self, program: ProgramId) -> (bool, Option<String>) {
-        (
-            self.forms.get(program).is_some(),
-            self.forms.refusal(program).map(ToString::to_string),
-        )
     }
 
     pub fn close_instance(&mut self, id: InstanceId) -> Result<(), Refusal> {
@@ -1228,6 +1221,11 @@ impl Plane {
             let at = u32::try_from(ring.head() % u64::from(capacity.max(1))).unwrap_or(0);
             let row = first + at * cell_rows;
             return Ok(Some(Tokens::Device {
+                cell: FedCell {
+                    ring: Arc::clone(ring),
+                    seq: ring.head(),
+                    span: span.clone(),
+                },
                 at: span
                     .map(|i| (row + i as u32 / 128, i as u32 % 128))
                     .collect(),
@@ -1239,16 +1237,13 @@ impl Plane {
                 "instance {instance}: the `embed_tokens` ring is empty at the fire"
             )));
         }
-        let ids: Vec<u32> = match ring.front() {
-            Value::U32(ids) => ids,
-            Value::I32(ids) => ids.into_iter().map(|id| id as u32).collect(),
-            other => {
-                return Err(Refusal::Program(format!(
-                    "instance {instance}: `embed_tokens` holds {:?}, not an index",
-                    other.dtype()
-                )));
-            }
-        };
+        let cell = ring.front();
+        let ids = ids_of(&cell).ok_or_else(|| {
+            Refusal::Program(format!(
+                "instance {instance}: `embed_tokens` holds {:?}, not an index",
+                cell.dtype()
+            ))
+        })?;
         let span = self.lane_span(seat, instance, "embed_tokens", ids.len(), rows, lane_at)?;
         Ok(Some(Tokens::Host(ids[span].to_vec())))
     }
@@ -1461,37 +1456,18 @@ impl Plane {
     }
 
     /// Runs the guest passes of a fire's `attachments` (instance, first
-    /// lane, lanes): on the device, reading `kept` where it lies, for every
-    /// instance whose program lowered and whose outputs bind there —
-    /// instances of one program as one batched executable per stage — and
-    /// in the interpreter, over the rows downloaded from `kept`, for the
-    /// rest. Returns, per attachment, whether it ran on the device.
-    pub fn fire_guests(
-        &mut self,
-        device: &crate::device::Device,
-        attachments: &[(InstanceId, u32, u32)],
-        kept: Option<&crate::readout::Kept>,
-        pool: &mut Option<crate::pjrt::Buffer>,
-        at: Stage,
-    ) -> Result<Vec<bool>, Refusal> {
-        let (ran, faults) = self.fire_guests_with(device, attachments, kept, pool, None, at)?;
-        match faults.into_iter().next() {
-            Some((_, why)) => Err(Refusal::Program(why)),
-            None => Ok(ran),
-        }
-    }
-
-    /// `fire_guests`, with each device group's last stage left in flight
-    /// when `latch` is given: its puts land when their download does (and
-    /// release a hold on `latch` then), and the next fire's `embed_tokens`
-    /// can read them where they are. Every pass still in flight lands
-    /// before this one binds its roots. Answers which attachments ran on
-    /// the device and each instance whose pass faulted, with why: its
-    /// lanes fault, the others' passes stand. A pass that lands later
+    /// lane, lanes) on the device, reading `kept` where it lies, instances
+    /// of one program as one batched executable a stage. Each device group's
+    /// last stage is left in flight when `latch` is given: its puts land
+    /// when their download does (and release a hold on `latch` then), and
+    /// the next fire's `embed_tokens` can read them where they are. Every
+    /// pass still in flight lands before this one binds its roots. Answers
+    /// which attachments ran and each instance whose pass faulted, with why:
+    /// its lanes fault, the others' passes stand. A pass that lands later
     /// places its fault on `latch`.
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn fire_guests_with(
+    pub(crate) fn fire_guests(
         &mut self,
         device: &crate::device::Device,
         attachments: &[(InstanceId, u32, u32)],
@@ -1705,7 +1681,7 @@ impl Plane {
             tracing::info!(passes = on_device, "a guest pass ran on the device");
         }
         // Registration refused every program whose outputs a fire does not
-        // return on the device (`Stages::compile_all`), and every program
+        // return on the device (`Stages::wanted`), and every program
         // with a stage that does not lower: an attachment that did not run
         // is a fault, not a pass for another path.
         for (at, &(instance, lane, _)) in attachments.iter().enumerate() {
@@ -1742,6 +1718,11 @@ impl Plane {
     /// Blocks until every guest pass in flight has landed its cells.
     pub fn settle(&self) {
         self.flights.wait_all();
+    }
+
+    /// Checks a lane's device-fed ids ([`Flights::check_fed`]).
+    pub(crate) fn check_fed(&self, fed: FedLane) {
+        self.flights.check_fed(fed);
     }
 
     /// Whether a guest pass is still in flight.
@@ -2122,6 +2103,46 @@ mod tests {
             .bind(&binding, &|_| Some(8), None)
             .expect("it binds")
             .id
+    }
+
+    /// A cell feeds two lanes, the second an id past the table: the device
+    /// embeds row 0 for it, so that lane faults, and the first commits.
+    #[test]
+    fn a_fed_id_past_the_table_faults_its_lane_alone() {
+        let mut plane = Plane::default();
+        let program = registered(&mut plane, true);
+        let instance = bound(&mut plane, program, CELL);
+        let ring = Arc::clone(&plane.instances[&instance].inst.channels[0]);
+        let told = Arc::new(std::sync::Mutex::new(None));
+        let heard = Arc::clone(&told);
+        let at = engine::StepDone {
+            frame: engine::FrameId(1),
+            step: 0,
+        };
+        let sink: engine::CompletionSink =
+            Arc::new(move |_, outcome| *heard.lock().expect("told") = Some(outcome));
+        let latch = Latch::new(at, 2, Some(sink));
+        // (the binding's seed: 7, then 100)
+        for lane in 0..2 {
+            plane.check_fed(FedLane {
+                cell: FedCell {
+                    ring: Arc::clone(&ring),
+                    seq: ring.head(),
+                    span: lane as usize..lane as usize + 1,
+                },
+                vocab: 100,
+                lane,
+                instance,
+                latch: Arc::clone(&latch),
+            });
+        }
+        latch.release(Ok(()));
+        let outcome = told.lock().expect("told").take().expect("the step landed");
+        let faulted: Vec<_> = (outcome.faulted.iter())
+            .map(|fault| (fault.lane, fault.reason.as_str()))
+            .collect();
+        let why = format!("instance {instance}: token 100 is out of range for a vocabulary of 100");
+        assert_eq!(faulted, [(1, why.as_str())]);
     }
 
     /// A sampler's latent fed to a lane's input: the program that carries the

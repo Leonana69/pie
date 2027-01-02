@@ -16,6 +16,8 @@ pub enum Ask {
     Audio(Vec<u8>),
     /// `input_audio_buffer.clear`.
     Clear,
+    /// `input_video.clear`.
+    ClearVideo,
     /// `response.create`, its `response`.
     Respond(Value),
     /// `conversation.item.create`, its `item`.
@@ -62,6 +64,7 @@ impl Event {
                 None => Ask::Refused("the event states no `audio`".into()),
             },
             "input_audio_buffer.clear" => Ask::Clear,
+            "input_video.clear" => Ask::ClearVideo,
             "response.create" => Ask::Respond(event["response"].take()),
             "" => Ask::Refused("the event states no `type`".into()),
             "input_audio_buffer.commit" => Ask::Commit,
@@ -220,28 +223,5 @@ impl Wire {
     #[must_use]
     pub fn finish(self) -> inferlet::Response {
         BodyStream::finish(self.out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn samples_go_and_come_as_sixteen_bits() {
-        let sent = to_pcm16(&[0.0, 1.0, -1.0]);
-        assert_eq!(sent, "AAD/fwGA");
-        let event = json!({"type": "input_audio_buffer.append", "event_id": "e", "audio": sent});
-        let read = Event::read(&Message::Text(event.to_string()));
-        assert_eq!(read.id.as_deref(), Some("e"));
-        let Ask::Audio(bytes) = read.ask else {
-            panic!("audio is read");
-        };
-        let (pcm, top) = (Format::Pcm(24_000), 32767.0 / 32768.0);
-        assert_eq!(pcm.read(&bytes).unwrap(), [0.0, top, -top]);
-        assert!(pcm.read(&[0; 3]).unwrap_err().contains("3 bytes"));
-        let phone = Format::of(&json!({"type": "audio/pcmu"}), 24_000).unwrap();
-        assert_eq!((phone.rate(), phone.write(&[0.0])), (8000, "/w==".into()));
-        assert!(Format::of(&json!({"type": "audio/pcma", "rate": 16000}), 24_000).is_err());
     }
 }

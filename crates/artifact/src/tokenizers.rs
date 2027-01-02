@@ -18,20 +18,53 @@ use tokenizer::canonical::CanonicalTokenizer;
 use tokenizer::{Candidate, Source, Specials, Tokenizer, TokenizerSpec};
 
 /// Every tokenizer `program` states, by its field's name, read against the
-/// checkpoint at `weights` (a directory or one checkpoint file).
-pub fn read_all(
+/// checkpoint at `weights` (a directory or one checkpoint file), or, for a
+/// field `outside` names, against the file it gives.
+fn read_all(
     program: &poem::star::Program,
     weights: &Path,
+    outside: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeMap<String, Arc<Tokenizer>>> {
     program
         .tokenizers()
         .iter()
         .map(|(field, (spec, candidates))| {
-            let tokenizer = read(spec, candidates, weights)
-                .with_context(|| format!("the tokenizer `s.{field}`"))?;
+            let of = || format!("the tokenizer `s.{field}`");
+            let tokenizer = match outside.get(field) {
+                Some(file) => Some(Place::File(file.clone()).read(spec)),
+                None => held(spec, candidates, weights).transpose(),
+            };
+            let tokenizer = tokenizer.transpose().with_context(of)?;
+            let tokenizer = tokenizer.ok_or_else(|| {
+                anyhow!("{}: {}", of(), lacking(program, field, candidates, weights))
+            })?;
             Ok((field.clone(), Arc::new(tokenizer)))
         })
         .collect()
+}
+
+/// That the checkpoint at `weights` holds none of the `candidates` the
+/// tokenizer `field` of `program` is read from, and the release that does,
+/// where the importer says which.
+fn lacking(
+    program: &poem::star::Program,
+    field: &str,
+    candidates: &[String],
+    weights: &Path,
+) -> String {
+    let files = candidates.join(" or ");
+    let of = (candidates.first()).and_then(|path| program.elsewhere(field, path));
+    let of = of.map_or(String::new(), |of| {
+        format!(", which is `{}` of {} at {}", of.file, of.repo, of.commit)
+    });
+    let tokenizer = match field {
+        "tokenizer" => "its tokenizer".to_string(),
+        _ => format!("the tokenizer `{field}`"),
+    };
+    format!(
+        "{} does not hold {tokenizer}: it is read from {files}{of}",
+        directory(weights).display()
+    )
 }
 
 /// A tokenizer the model names, as a guest asks it.
@@ -39,6 +72,9 @@ pub struct Named {
     tokenizer: Arc<Tokenizer>,
     /// Each role the model gives a token of it, as its id.
     roles: BTreeMap<String, u32>,
+    /// The padding and the token of what no piece spells, where they are
+    /// special: a model may draw one, and a text says nothing by it.
+    mute: Vec<u32>,
     vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
 }
 
@@ -47,10 +83,18 @@ impl Named {
         tokenizer: Arc<Tokenizer>,
         roles: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Result<Self, tokenizer::contract::Fault> {
-        let roles = tokenizer::contract::roles(roles, &tokenizer)?;
+        let mut roles = tokenizer::contract::roles(roles, &tokenizer)?;
+        if let Some(unk) = tokenizer.unk_id() {
+            roles.entry("unk".to_string()).or_insert(unk);
+        }
+        let mute = (["pad", "unk"].iter())
+            .filter_map(|role| roles.get(*role).copied())
+            .filter(|id| tokenizer.special_token_ids().contains(id))
+            .collect();
         Ok(Named {
             tokenizer,
             roles,
+            mute,
             vocab: OnceLock::new(),
         })
     }
@@ -60,9 +104,13 @@ impl Named {
         &self.tokenizer
     }
 
+    /// The text of `tokens`, its markers written out and its mute ones not.
     #[must_use]
     pub fn decode(&self, tokens: &[u32]) -> String {
-        self.tokenizer.decode(tokens, Specials::Keep)
+        let said: Vec<u32> = (tokens.iter().copied())
+            .filter(|id| !self.mute.contains(id))
+            .collect();
+        self.tokenizer.decode(&said, Specials::Keep)
     }
 
     /// Every token the vocabulary spells, each with its bytes.
@@ -81,7 +129,8 @@ impl Named {
         tokens.iter().map(|id| text(id).into_owned()).collect()
     }
 
-    /// The id of the token the model gives `role`, if it gives one.
+    /// The id of the token the model gives `role`, if it gives one; `unk`,
+    /// where it states none, the one its tokenizer holds for it.
     #[must_use]
     pub fn role(&self, role: &str) -> Option<u32> {
         self.roles.get(role).copied()
@@ -150,6 +199,20 @@ fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<O
     (find(candidates, weights)?)
         .map(|place| place.read(spec))
         .transpose()
+}
+
+/// The tokenizers of `program` the checkpoint at `weights` holds none of the
+/// candidates of, by their fields, each with the first of those.
+pub fn lacked(program: &poem::star::Program, weights: &Path) -> Result<Vec<(String, String)>> {
+    let mut lacked = Vec::new();
+    for (field, (_, candidates)) in program.tokenizers() {
+        if let Some(first) = candidates.first()
+            && find(candidates, weights)?.is_none()
+        {
+            lacked.push((field.clone(), first.clone()));
+        }
+    }
+    Ok(lacked)
 }
 
 /// Where a checkpoint holds a tokenizer: the first candidate it has.
@@ -390,10 +453,7 @@ pub fn stated(
             (tokenizer, Vec::new())
         } else {
             let Some(place) = find(candidates, weights).with_context(of)? else {
-                let why = format!(
-                    "{} does not hold the tokenizer `{field}`: it is read from {files}",
-                    directory(weights).display()
-                );
+                let why = lacking(program, field, candidates, weights);
                 stated.missing.insert(field.clone(), why);
                 continue;
             };
@@ -420,9 +480,10 @@ pub fn stated(
 pub fn compiled(
     program: &poem::star::Program,
     weights: &Path,
+    outside: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<(String, CanonicalTokenizer)>> {
     let several = program.tokenizers().len() > 1;
-    read_all(program, weights)?
+    read_all(program, weights, outside)?
         .into_iter()
         .map(|(field, tokenizer)| {
             let canonical = tokenizer
@@ -444,22 +505,15 @@ fn carried(
     field: &str,
     objects: &[(String, Vec<u8>)],
 ) -> Option<CanonicalTokenizer> {
-    let under = |prefix| {
-        CanonicalTokenizer::from_objects_under(prefix, |name| {
-            let (_, bytes) = objects.iter().find(|(have, _)| have == name)?;
-            Some(bytes.clone())
-        })
-        .ok()
+    let prefix = match program.tokenizers().len() {
+        1 => ONLY,
+        _ => field,
     };
-    let stated = program.tokenizers();
-    // An artifact written when only one was carried has the first there.
-    let first = stated.keys().next().is_some_and(|first| first == field);
-    let named = (stated.len() > 1).then(|| under(field)).flatten();
-    named.or_else(|| {
-        (stated.len() == 1 || (first && !stated.contains_key(ONLY)))
-            .then(|| under(ONLY))
-            .flatten()
+    CanonicalTokenizer::from_objects_under(prefix, |name| {
+        let (_, bytes) = objects.iter().find(|(have, _)| have == name)?;
+        Some(bytes.clone())
     })
+    .ok()
 }
 
 /// The tokenizer of a model that states none, as [`unstated`] finds it.
@@ -607,11 +661,15 @@ pub fn wanted(weights: &Path) -> String {
 }
 
 /// The GGUF file whose metadata `weights` carries: `weights` itself when it
-/// is one, else the first (by name) `.gguf` of the directory, where a split
+/// is one (the first part of it, where it is split), else the first (by name) `.gguf` of the directory, where a split
 /// GGUF's first shard keeps the metadata.
 fn gguf_of(weights: &Path) -> Result<Option<PathBuf>> {
     if weights.is_file() {
-        return Ok(is_gguf(weights)?.then(|| weights.to_path_buf()));
+        if !is_gguf(weights)? {
+            return Ok(None);
+        }
+        let parts = checkpoint::file::read::gguf_shard_set(weights)?;
+        return Ok(parts.into_iter().next());
     }
     if !weights.is_dir() {
         return Ok(None);
@@ -768,6 +826,42 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_older_split_is_read_with_the_model_s_split() {
+        const OLDER: &str = r"\p{L}|\p{N}|\s+|[^\s\p{L}\p{N}]+";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&tokenizer_json()).unwrap();
+        json["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = OLDER.into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let read_with = |candidate: &str| read(&spec(), &candidates(&[candidate]), dir.path());
+
+        assert!(read_with("tokenizer.json").is_err());
+        let candidate = format!("resplit:tokenizer.json:{OLDER}");
+        let tokenizer = read_with(&candidate).unwrap();
+        assert!(tokenizer.encode("abc ab<|end|>") == [257, 32, 256, 258]);
+        assert!(read_with(r"resplit:tokenizer.json:\p{N}").is_err());
+        std::fs::write(&path, tokenizer_json()).unwrap();
+        let ordinary = read_with("tokenizer.json").unwrap();
+        let opted_in = read_with(&candidate).unwrap();
+        assert!(ordinary.encode("abc ab<|end|>") == opted_in.encode("abc ab<|end|>"));
+    }
+
+    #[test]
+    fn the_qwen35_importer_names_the_older_qwen_split() {
+        let source = poem::star::Source::dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models"));
+        let older = poem::star::Program::open(&source, "qwen3.poem").unwrap();
+        let program = poem::star::Program::open(&source, "qwen35.poem").unwrap();
+        let Kind::ByteBpe {
+            split: Some(split), ..
+        } = &older.tokenizers()["tokenizer"].0.kind
+        else {
+            panic!("Qwen 3 has a byte BPE split");
+        };
+        let candidate = format!("resplit:tokenizer.json:{}", split.one().unwrap());
+        assert_eq!(program.tokenizers()["tokenizer"].1[0], candidate);
+    }
+
+    #[test]
     fn a_gguf_checkpoint_reads_its_tokenizer_from_its_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("model-q4.gguf");
@@ -917,7 +1011,7 @@ mod tests {
 
         // An artifact carries both, and needs no folder of the release's.
         let artifact = tempfile::tempdir().unwrap();
-        let objects: Vec<(String, Vec<u8>)> = compiled(&program, dir.path())
+        let objects: Vec<(String, Vec<u8>)> = compiled(&program, dir.path(), &BTreeMap::new())
             .unwrap_or_else(|e| panic!("{e:#}"))
             .iter()
             .flat_map(|(prefix, canonical)| canonical.objects_under(prefix))
@@ -943,6 +1037,27 @@ mod tests {
         assert!(why.contains("tokenizer_2/tokenizer.json"), "{why}");
         assert!(why.contains("import"), "{why}");
 
+        // One written when only the first was carried has it under
+        // `tokenizer`: no field takes it, and each says to import again.
+        let entry = (entry
+            .replace("s.tokenizer", "s.text")
+            .replace("s.text_2", "s.audio"))
+        .replace("struct(tokenizer = ", "struct(text = ")
+        .replace("tokenizer_2 = tok", "audio = tok");
+        let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
+        let renamed = poem_compiler::catalog::open_spelled(&source, "entry.poem")
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let old = stated(&renamed, Some(&partial), &artifact.path().join("model.zt"))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(old.named.is_empty());
+        for field in ["text", "audio"] {
+            let why = &old.missing[field];
+            assert!(
+                why.contains(&format!("no tokenizer `{field}`: import it again")),
+                "{why}"
+            );
+        }
+
         // A release without its file starts too, and what reads text is
         // refused with the file's name; an import is refused at once.
         let bare = tempfile::tempdir().unwrap();
@@ -951,11 +1066,14 @@ mod tests {
         let why = only("m", &started.named, &started.missing).err();
         let why = why.expect("a missing one").to_string();
         assert!(why.contains("it is read from tokenizer.json"), "{why}");
-        assert!(compiled(&one, bare.path()).is_err());
-        // Its only tokenizer goes under the names every artifact had, and
+        assert!(compiled(&one, bare.path(), &BTreeMap::new()).is_err());
+        // Its only tokenizer goes under one name, whatever its field's, and
         // its release is told apart by the file's bytes.
         std::fs::write(bare.path().join("tokenizer.json"), tokenizer_json()).unwrap();
-        assert_eq!(compiled(&one, bare.path()).unwrap()[0].0, "tokenizer");
+        assert_eq!(
+            compiled(&one, bare.path(), &BTreeMap::new()).unwrap()[0].0,
+            "tokenizer"
+        );
         let read = stated(&one, None, bare.path()).unwrap();
         assert_eq!(read.identity, tokenizer_json());
 

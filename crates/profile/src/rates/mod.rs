@@ -3,7 +3,7 @@
 //! short curves a fire's time is estimated from (`engine::load::
 //! FireEstimate`, over `engine::roofline`). They live in the backend's
 //! device file (or the user's layer above it); a higher layer replaces a
-//! lower one's key by key. `pie tune --rates` (or a load on a device whose
+//! lower one's key by key. `pie-tune --rates` (or a load on a device whose
 //! profile lacks them) measures them through the backend's own paths, at the
 //! shapes `engine::rates` states; a vendor's peak, where one is cited, is a
 //! bound in a comment, not a rate.
@@ -141,6 +141,10 @@ pub struct Rates {
     /// none) what sizes a fire's work to it. Not one of [`KEYS`], which the
     /// estimate weighs a fire by.
     pub resident_workgroups: Option<f64>,
+    /// The TFLOP/s of the one wide matmul [`Rates::resident_workgroups`] was
+    /// read against, where a load that skips measuring timed it: what sizes
+    /// a prompt's fires there, no curve ([`Rates::gemm_tflops_by_rows`]).
+    pub resident_tflops: Option<f64>,
     /// Prefill attention TFLOP/s (the rectangle's flops, four a query
     /// element a key, as [`Rates::attn_tflops_by_keys`] counts them) of a
     /// step's rows against a longer prefix: `(rows, [(keys, TFLOP/s)])`, the
@@ -255,7 +259,7 @@ pub const MEASURED_BY: &str = "measured_by";
 /// The rates a stored key covers ([`Rates::measured_by`]): every `[rates]`
 /// key of one value a load measures. The curves and the settle carry their
 /// own keys.
-pub const KEYED: [&str; 15] = [
+pub const KEYED: [&str; 16] = [
     "launch_ns",
     "gemm_tflops_by_rows",
     "attn_tflops_by_keys",
@@ -267,6 +271,7 @@ pub const KEYED: [&str; 15] = [
     "workgroups_per_core",
     SUBMIT_WORST_RATIO,
     RESIDENT_WORKGROUPS,
+    RESIDENT_TFLOPS,
     ATTN_BY_ROWS_KEYS,
     "product_ns",
     LANDING,
@@ -348,6 +353,9 @@ pub const ATTN_BY_ROWS_KEYS: &str = "attn_tflops_by_rows_keys";
 /// The `[rates]` key of [`Rates::resident_workgroups`]: measured beside the
 /// estimate's [`KEYS`] on the slang backends.
 pub const RESIDENT_WORKGROUPS: &str = "resident_workgroups";
+
+/// The `[rates]` key of [`Rates::resident_tflops`].
+pub const RESIDENT_TFLOPS: &str = "resident_tflops";
 
 /// The keys a measurement is stated under, each beside the field that holds
 /// it, in the order a profile writes them: the one place a key is named for
@@ -474,6 +482,7 @@ rate_keys! {
     workgroups_per_core: "workgroups_per_core",
     submit_worst_ratio: SUBMIT_WORST_RATIO,
     resident_workgroups: RESIDENT_WORKGROUPS,
+    resident_tflops: RESIDENT_TFLOPS,
     product_ns: "product_ns",
     landing: LANDING,
     attn_tflops_by_rows_keys: ATTN_BY_ROWS_KEYS,
@@ -737,5 +746,52 @@ mod tests {
             rates.missing(&["gemm_tflops_by_rows", "launch_ns"]),
             ["gemm_tflops_by_rows"]
         );
+    }
+
+    /// Rates timed on a busy device come back from the file as estimates
+    /// alone, told apart from a changed kernel's.
+    #[test]
+    fn a_busy_device_s_rates_are_read_back_as_estimates() {
+        let now = build();
+        let before = stored(&now);
+        let keys = ["gemm_tflops_by_rows", "launch_ns"];
+        let read = |rates: Rates| {
+            let file = format!("api = 1\n{}", rates.only(&keys).toml());
+            let file = crate::Registry::new("rates", &[], &[])
+                .parse(&file, "the user's", crate::Strict::User)
+                .expect("the file reads");
+            let mut rates = file.tuned.rates;
+            rates.sift(&now);
+            rates
+        };
+        let calm = read(before.clone());
+        assert_eq!((calm.launch_ns, calm.stale), (before.launch_ns, None));
+        let busy = read(before.clone().as_slowed(None, &Rates::default()));
+        assert_eq!(busy.missing(&keys), keys);
+        let estimates = busy.stale.expect("they serve as estimates");
+        assert!(estimates.busy());
+        assert_eq!(estimates.launch_ns, before.launch_ns);
+        assert_eq!(estimates.gemm_tflops_by_rows, before.gemm_tflops_by_rows);
+        // Timed on a slowed device: once more, and the cleaner time stays.
+        let slowed = |rates: Rates, ratio, before: &Rates| {
+            *read(rates.as_slowed(ratio, before))
+                .stale
+                .expect("they serve")
+        };
+        let first = slowed(before.clone(), Some(1.4), &Rates::default());
+        assert!(first.slowed_once("launch_ns") && !first.busy());
+        let other = Rates {
+            launch_ns: Some(7),
+            ..before.clone()
+        };
+        for (ratio, launch) in [
+            (Some(1.5), before.launch_ns),
+            (None, before.launch_ns),
+            (Some(1.3), Some(7)),
+        ] {
+            let second = slowed(other.clone(), ratio, &first);
+            assert_eq!(second.launch_ns, launch, "{ratio:?}");
+            assert!(!second.slowed_once("launch_ns") && !second.busy());
+        }
     }
 }

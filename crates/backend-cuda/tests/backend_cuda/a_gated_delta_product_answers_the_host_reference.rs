@@ -8,6 +8,8 @@
 //! lane carries, an extended run replaying them ahead of its own, and a
 //! beam group's fold of its buffered rows.
 
+use crate::common::card::{read_f32, tensor, upload};
+use crate::common::{Lcg, bf16_bits, bf16_value, f32_bytes, f32s, i32_bytes};
 use backend_cuda::device::Buffer;
 use backend_cuda::kernels_cuda::ssm::Carry;
 use backend_cuda::kernels_cuda::{RecurrentPool, Segments, Snapshots, Tensor};
@@ -28,39 +30,17 @@ const DIMS: (u32, u32, u32, u32, u32) = (
     V_DIM as u32,
     N as u32,
 );
-/// A buffered row's planes: its gates (f32), keys (bf16, `n` a key head)
-/// and corrected values (f32, `n` a value head).
+/// A buffered row's planes: its gates (f32), keys (the rows' element, `n` a
+/// key head) and corrected values (f32, `n` a value head).
 const KEYS: usize = K_HEADS * N * K_DIM;
 const US: usize = V_HEADS * N * V_DIM;
-const PLANE_BYTES: [usize; 3] = [4 * GATES, 2 * KEYS, 4 * US];
+fn plane_bytes(rows: Dtype) -> [usize; 3] {
+    [4 * GATES, rows.bits() as usize / 8 * KEYS, 4 * US]
+}
 /// The rows an rs page holds.
 const PAGE_TOKENS: usize = 16;
 
-/// A deterministic stream in `[-1, 1)`.
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        #[allow(clippy::cast_precision_loss)]
-        let unit = (self.0 >> 40) as f32 / (1u64 << 24) as f32;
-        2.0 * unit - 1.0
-    }
-}
-
-fn bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
-fn bf16_value(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
-
-fn l2normed(x: &[f32], scale: f32) -> Vec<f32> {
+pub(super) fn l2normed(x: &[f32], scale: f32) -> Vec<f32> {
     let inv = (x.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt().recip() * scale;
     x.iter().map(|v| v * inv).collect()
 }
@@ -106,29 +86,15 @@ fn host_step(state: &mut [f32], qkv: &[f32], gates: &[f32]) -> (Vec<f32>, Vec<f3
     (out, u)
 }
 
-fn upload(bytes: &[u8]) -> Buffer {
-    let mut buffer = Buffer::zeroed(bytes.len().max(16)).expect("a device buffer");
-    buffer.write(0, bytes).expect("the bytes land");
-    buffer
-}
-
-fn f32_bytes(xs: &[f32]) -> Vec<u8> {
-    xs.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn i32_bytes(xs: &[i32]) -> Vec<u8> {
-    xs.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn read_f32(buffer: &Buffer, n: usize) -> Vec<f32> {
-    let mut bytes = vec![0u8; 4 * n];
-    buffer.read(0, &mut bytes).expect("the buffer reads");
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect()
+/// bf16 values as rows of `rows` hold them.
+fn held(bits: &[u16], rows: Dtype) -> Vec<u8> {
+    match rows {
+        Dtype::F32 => bits
+            .iter()
+            .flat_map(|&b| bf16_value(b).to_le_bytes())
+            .collect(),
+        _ => bits.iter().flat_map(|b| b.to_le_bytes()).collect(),
+    }
 }
 
 fn close(what: &str, got: &[f32], want: &[f32]) {
@@ -142,16 +108,16 @@ fn close(what: &str, got: &[f32], want: &[f32]) {
 
 /// Runs lanes of `lens` rows (none: a decode step, a lane a row) over the
 /// slots `slots` of a three-slot pool and checks outputs and states.
-fn check(lens: Option<&[usize]>, slots: &[i32], seed: u64) {
+fn check(lens: Option<&[usize]>, slots: &[i32], seed: u64, held_in: Dtype) {
     let device = backend_cuda::device::ctx::Context::bind(0, None).expect("the device binds");
     let mut rng = Lcg(seed);
     let lane_rows: Vec<usize> = lens.map_or_else(|| vec![1; slots.len()], <[usize]>::to_vec);
     let rows: usize = lane_rows.iter().sum();
-    let qkv_bits: Vec<u16> = (0..rows * QKV).map(|_| bf16_bits(rng.next())).collect();
+    let qkv_bits: Vec<u16> = (0..rows * QKV).map(|_| bf16_bits(rng.wide())).collect();
     let qkv: Vec<f32> = qkv_bits.iter().map(|&b| bf16_value(b)).collect();
     let gates: Vec<f32> = (0..rows * GATES)
         .map(|at| {
-            let x = rng.next();
+            let x = rng.wide();
             if at % GATES < V_HEADS {
                 -0.05 - 0.2 * x.abs()
             } else {
@@ -159,14 +125,9 @@ fn check(lens: Option<&[usize]>, slots: &[i32], seed: u64) {
             }
         })
         .collect();
-    let mut states: Vec<f32> = (0..3 * STATE).map(|_| 0.1 * rng.next()).collect();
+    let mut states: Vec<f32> = (0..3 * STATE).map(|_| 0.1 * rng.wide()).collect();
 
-    let qkv_buf = upload(
-        &qkv_bits
-            .iter()
-            .flat_map(|b| b.to_le_bytes())
-            .collect::<Vec<_>>(),
-    );
+    let qkv_buf = upload(&held(&qkv_bits, held_in));
     let gates_buf = upload(&f32_bytes(&gates));
     let state_buf = upload(&f32_bytes(&states));
     let ids_buf = upload(&i32_bytes(slots));
@@ -195,14 +156,13 @@ fn check(lens: Option<&[usize]>, slots: &[i32], seed: u64) {
         write_state_mask: Tensor::ABSENT,
         commit_len: Tensor::ABSENT,
         begin_at: Tensor::ABSENT,
-        fused_decay: false,
         snapshots: Snapshots::NONE,
         segments: Segments::ONE,
     };
     let mut y = t(&y_buf, rows, V_HEADS * V_DIM, Dtype::F32);
     backend_cuda::kernels_cuda::ssm::gated_delta_product(
         device.ctx(),
-        t(&qkv_buf, rows, QKV, Dtype::Bf16),
+        t(&qkv_buf, rows, QKV, held_in),
         t(&gates_buf, rows, GATES, Dtype::F32),
         &pool,
         lens.map(|_| t(&indptr_buf, slots.len() + 1, 1, Dtype::I32)),
@@ -237,8 +197,10 @@ fn a_gated_delta_product_answers_the_host_reference() {
     if !crate::common::require_device() {
         return;
     }
-    check(None, &[2, 0, 1], 0x9e37_79b9_7f4a_7c15);
-    check(Some(&[3, 2]), &[1, 0], 0x0bad_cafe_1234_5678);
+    for rows in [Dtype::Bf16, Dtype::F32] {
+        check(None, &[2, 0, 1], 0x9e37_79b9_7f4a_7c15, rows);
+        check(Some(&[3, 2]), &[1, 0], 0x0bad_cafe_1234_5678, rows);
+    }
 }
 
 /// A row's operands: its `q k v` (bf16 bits and their values) and gates.
@@ -250,11 +212,11 @@ struct Row {
 
 impl Row {
     fn draw(rng: &mut Lcg) -> Row {
-        let bits: Vec<u16> = (0..QKV).map(|_| bf16_bits(rng.next())).collect();
+        let bits: Vec<u16> = (0..QKV).map(|_| bf16_bits(rng.wide())).collect();
         let qkv = bits.iter().map(|&b| bf16_value(b)).collect();
         let gates = (0..GATES)
             .map(|at| {
-                let x = rng.next();
+                let x = rng.wide();
                 if at < V_HEADS {
                     -0.05 - 0.2 * x.abs()
                 } else {
@@ -274,10 +236,10 @@ struct Laid {
     rows: usize,
 }
 
-fn lay(rows: &[&Row]) -> Laid {
+fn lay(rows: &[&Row], held_in: Dtype) -> Laid {
     let bits: Vec<u8> = rows
         .iter()
-        .flat_map(|row| row.bits.iter().flat_map(|b| b.to_le_bytes()))
+        .flat_map(|row| held(&row.bits, held_in))
         .collect();
     let gates: Vec<f32> = rows.iter().flat_map(|row| row.gates.clone()).collect();
     Laid {
@@ -288,62 +250,54 @@ fn lay(rows: &[&Row]) -> Laid {
     }
 }
 
-fn tensor(buf: &Buffer, rows: usize, width: usize, dtype: Dtype) -> Tensor {
-    Tensor::new(
-        buf.ptr(),
-        u32::try_from(rows).unwrap(),
-        u32::try_from(width).unwrap(),
-        dtype,
-    )
-}
-
-/// The rs buffer: a page a lane, each plane `PAGE_TOKENS` rows.
-struct Pages {
+/// The rs buffer: a page a lane, each plane `PAGE_TOKENS` rows of `planes`
+/// bytes.
+pub(super) struct Pages {
     buf: Buffer,
     pages: Buffer,
+    planes: [usize; 3],
 }
 
 impl Pages {
-    fn page_bytes() -> usize {
-        PLANE_BYTES.iter().map(|b| b * PAGE_TOKENS).sum()
+    fn page_bytes(planes: [usize; 3]) -> usize {
+        planes.iter().map(|b| b * PAGE_TOKENS).sum()
     }
 
-    fn of(lanes: usize) -> Pages {
-        let buf = Buffer::zeroed(lanes * Self::page_bytes()).expect("the rs pages");
+    pub(super) fn of(lanes: usize, planes: [usize; 3]) -> Pages {
+        let buf = Buffer::zeroed(lanes * Self::page_bytes(planes)).expect("the rs pages");
         let slots: Vec<u8> = (0..lanes)
-            .flat_map(|l| (buf.ptr() + (l * Self::page_bytes()) as u64).to_le_bytes())
+            .flat_map(|l| (buf.ptr() + (l * Self::page_bytes(planes)) as u64).to_le_bytes())
             .collect();
         let pages = upload(&slots);
-        Pages { buf, pages }
+        Pages { buf, pages, planes }
     }
 
     /// Where plane `p`'s row `tok` of lane `lane` lies in the buffer.
-    fn at(lane: usize, p: usize, tok: usize) -> usize {
-        lane * Self::page_bytes()
-            + PLANE_BYTES[..p]
+    fn at(&self, lane: usize, p: usize, tok: usize) -> usize {
+        lane * Self::page_bytes(self.planes)
+            + self.planes[..p]
                 .iter()
                 .map(|b| b * PAGE_TOKENS)
                 .sum::<usize>()
-            + tok * PLANE_BYTES[p]
+            + tok * self.planes[p]
     }
 
-    fn read(&self, lane: usize, p: usize, tok: usize) -> Vec<u8> {
-        let mut bytes = vec![0u8; PLANE_BYTES[p]];
+    pub(super) fn read(&self, lane: usize, p: usize, tok: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; self.planes[p]];
         self.buf
-            .read(Self::at(lane, p, tok) as u64, &mut bytes)
+            .read(self.at(lane, p, tok) as u64, &mut bytes)
             .expect("the page reads");
         bytes
     }
 
-    fn write(&mut self, lane: usize, p: usize, tok: usize, bytes: &[u8]) {
-        self.buf
-            .write(Self::at(lane, p, tok) as u64, bytes)
-            .expect("the page lands");
+    pub(super) fn write(&mut self, lane: usize, p: usize, tok: usize, bytes: &[u8]) {
+        let at = self.at(lane, p, tok) as u64;
+        self.buf.write(at, bytes).expect("the page lands");
     }
 
     /// A carry over the lanes `(at, replay span)` name, each lane's page
     /// its own. The tables are kept alive by `held`.
-    fn carry(&self, lanes: &[(u32, (u32, u32))], held: &mut Vec<Buffer>) -> Carry {
+    pub(super) fn carry(&self, lanes: &[(u32, (u32, u32))], held: &mut Vec<Buffer>) -> Carry {
         let mut table = Vec::new();
         let mut spans = Vec::new();
         for (l, &(at, (start, count))) in lanes.iter().enumerate() {
@@ -368,7 +322,7 @@ impl Pages {
             ..Carry::NONE
         };
         let mut off = 0u64;
-        for (p, &bytes) in PLANE_BYTES.iter().enumerate() {
+        for (p, &bytes) in self.planes.iter().enumerate() {
             carry.plane_off[p] = off;
             carry.plane_stride[p] = bytes as u64;
             off += (bytes * PAGE_TOKENS) as u64;
@@ -394,13 +348,12 @@ fn pool_of(state: &Buffer, slots: usize, ids: &Buffer, lanes: usize) -> Recurren
         write_state_mask: Tensor::ABSENT,
         commit_len: Tensor::ABSENT,
         begin_at: Tensor::ABSENT,
-        fused_decay: false,
         snapshots: Snapshots::NONE,
         segments: Segments::ONE,
     }
 }
 
-fn i32_tensor(xs: &[i32], held: &mut Vec<Buffer>) -> Tensor {
+pub(super) fn i32_tensor(xs: &[i32], held: &mut Vec<Buffer>) -> Tensor {
     let buf = upload(&i32_bytes(xs));
     let t = tensor(&buf, xs.len(), 1, Dtype::I32);
     held.push(buf);
@@ -411,21 +364,9 @@ fn slot_of(states: &mut [f32], slot: usize) -> &mut [f32] {
     &mut states[slot * STATE..(slot + 1) * STATE]
 }
 
-fn raw_keys(row: &Row) -> Vec<u8> {
+fn raw_keys(row: &Row, held_in: Dtype) -> Vec<u8> {
     let at = K_HEADS * K_DIM;
-    row.bits[at..at + KEYS]
-        .iter()
-        .flat_map(|b| b.to_le_bytes())
-        .collect()
-}
-
-fn f32s(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect()
+    held(&row.bits[at..at + KEYS], held_in)
 }
 
 /// A speculative walk of one lane beside another, then a beam group's
@@ -435,13 +376,19 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
     if !crate::common::require_device() {
         return;
     }
+    for rows in [Dtype::Bf16, Dtype::F32] {
+        buffered(rows);
+    }
+}
+
+fn buffered(rows: Dtype) {
     let device = backend_cuda::device::ctx::Context::bind(0, None).expect("the device binds");
     let ctx = device.ctx();
     let mut rng = Lcg(0x5eed_f00d_d00d_b17e);
     // Slots 0 and 1 the lanes' states, 2 and 3 their snapshots.
-    let mut states: Vec<f32> = (0..4 * STATE).map(|_| 0.1 * rng.next()).collect();
+    let mut states: Vec<f32> = (0..4 * STATE).map(|_| 0.1 * rng.wide()).collect();
     let state_buf = upload(&f32_bytes(&states));
-    let mut pages = Pages::of(2);
+    let mut pages = Pages::of(2, plane_bytes(rows));
     let mut held = Vec::new();
     let ids = upload(&i32_bytes(&[1, 0]));
 
@@ -452,7 +399,7 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
         .iter()
         .map(|&len| (0..len).map(|_| Row::draw(&mut rng)).collect())
         .collect();
-    let laid = lay(&prompt.iter().flatten().collect::<Vec<_>>());
+    let laid = lay(&prompt.iter().flatten().collect::<Vec<_>>(), rows);
     let mut pool = pool_of(&state_buf, 4, &ids, 2);
     pool.commit_len = i32_tensor(&[2, 3], &mut held);
     pool.snapshots = Snapshots {
@@ -465,7 +412,7 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
     let indptr = i32_tensor(&[0, 4, 7], &mut held);
     backend_cuda::kernels_cuda::ssm::gated_delta_product(
         ctx,
-        tensor(&laid.qkv, laid.rows, QKV, Dtype::Bf16),
+        tensor(&laid.qkv, laid.rows, QKV, rows),
         tensor(&laid.gates, laid.rows, GATES, Dtype::F32),
         &pool,
         Some(indptr),
@@ -507,7 +454,7 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
         close("landed u", &f32s(&pages.read(0, 2, tok)), u);
         assert_eq!(
             pages.read(0, 1, tok),
-            raw_keys(&prompt[0][tok]),
+            raw_keys(&prompt[0][tok], rows),
             "row {tok}'s keys land raw"
         );
         // The fire's gather lands the gates.
@@ -517,13 +464,13 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
     // A decode step of lane 0 carrying its two buffered rows: it folds the
     // first (commit 1 of its run of 3), and its own row lands at token 4.
     let step = Row::draw(&mut rng);
-    let laid = lay(&[&step]);
+    let laid = lay(&[&step], rows);
     let mut pool = pool_of(&state_buf, 4, &ids, 1);
     pool.commit_len = i32_tensor(&[1], &mut held);
     let carry = pages.carry(&[(4, (2, 2))], &mut held);
     backend_cuda::kernels_cuda::ssm::gated_delta_product(
         ctx,
-        tensor(&laid.qkv, 1, QKV, Dtype::Bf16),
+        tensor(&laid.qkv, 1, QKV, rows),
         tensor(&laid.gates, 1, GATES, Dtype::F32),
         &pool,
         None,
@@ -553,7 +500,7 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
     );
     assert_eq!(
         pages.read(0, 1, 4),
-        raw_keys(&step),
+        raw_keys(&step, rows),
         "the decode's keys land raw"
     );
 
@@ -562,14 +509,14 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
     // token 6.
     let own: Vec<Row> = (0..2).map(|_| Row::draw(&mut rng)).collect();
     let run = [&prompt[0][3], &step, &own[0], &own[1]];
-    let laid = lay(&run);
+    let laid = lay(&run, rows);
     let mut pool = pool_of(&state_buf, 4, &ids, 1);
     pool.commit_len = i32_tensor(&[3], &mut held);
     let carry = pages.carry(&[(5, (3, 2))], &mut held);
     let csr = i32_tensor(&[0, 4], &mut held);
     backend_cuda::kernels_cuda::ssm::gated_delta_product(
         ctx,
-        tensor(&laid.qkv, 4, QKV, Dtype::Bf16),
+        tensor(&laid.qkv, 4, QKV, rows),
         tensor(&laid.gates, 4, GATES, Dtype::F32),
         &pool,
         Some(csr),
@@ -604,7 +551,7 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
     );
     assert_eq!(
         pages.read(0, 1, 6),
-        raw_keys(&own[1]),
+        raw_keys(&own[1], rows),
         "the run's keys land raw"
     );
     pages.land_gates(0, 6, &own[1]);
@@ -622,6 +569,7 @@ fn a_buffered_gated_delta_product_answers_the_host_reference() {
         ctx,
         &pool,
         DIMS,
+        rows,
         &carry,
         tensor(&folds, 2, 3, Dtype::U32),
         2,

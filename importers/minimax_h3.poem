@@ -4,12 +4,13 @@
 # field in the model's state.
 
 load("./lib/bigvgan.poem", "read_aa_filters", "read_snake")
-load("./lib/codec.poem", "told")
+load("./lib/codec.poem", read_picture_conv = "read_conv")
 load("./lib/configured.poem", "configured_numbers", "read_configured")
 load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "reads")
 load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
 load("./qwen3_vl.poem", "read_tower")
+load("./lib/stored.poem", "at_least_8_bits")
 
 # How a MiniMax H3 release is laid out: a diffusers pipeline's components
 # under `dit.` and `te.`. Its q, k and v are apart where the program holds
@@ -69,9 +70,7 @@ def checkpoints_of(c, m):
 
     def read_vae(reads, v, prefix):
         at = lambda tail: prefix + tail
-        name = at("post_quant_conv.weight")
-        reads.read_over(v.post_quant.w, name, lambda e: e.transmute(v.post_quant.w.shape, stored(name)))
-        reads.read(v.post_quant.bias, at("post_quant_conv.bias"))
+        read_picture_conv(reads, v.post_quant, at("post_quant_conv"))
         read_biased(reads, v.proj_in, at("decoder.proj_in"))
         # The learned registers, then the zero row the reference appends.
         name = at("decoder.register_tokens")
@@ -100,29 +99,24 @@ def checkpoints_of(c, m):
     def read_encoder(reads, v, prefix):
         at = lambda tail: prefix + tail
 
-        def whole(cv, stem):
-            name = stem + ".weight"
-            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, stored(name)))
-            reads.read(cv.bias, stem + ".bias")
-
         def normed(n, stem):
             reads.read(n.w, stem + ".weight")
             reads.read(n.bias, stem + ".bias")
 
-        whole(v.conv_in, at("encoder.conv_in"))
+        read_picture_conv(reads, v.conv_in, at("encoder.conv_in"))
         for i, (stage, halves) in enumerate(zip(v.down, v.strided)):
             for j, r in enumerate(stage):
                 stem = at("encoder.down_blocks.{}.resnets.{}".format(i, j))
                 normed(r.norm1, stem + ".norm1")
-                whole(r.conv1, stem + ".conv1")
+                read_picture_conv(reads, r.conv1, stem + ".conv1")
                 normed(r.norm2, stem + ".norm2")
-                whole(r.conv2, stem + ".conv2")
+                read_picture_conv(reads, r.conv2, stem + ".conv2")
                 if r.shortcut != None:
-                    whole(r.shortcut, stem + ".conv_shortcut")
+                    read_picture_conv(reads, r.shortcut, stem + ".conv_shortcut")
             if halves != None:
-                whole(halves, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
+                read_picture_conv(reads, halves, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
         normed(v.norm_out, at("encoder.norm_out"))
-        whole(v.conv_out, at("encoder.conv_out"))
+        read_picture_conv(reads, v.conv_out, at("encoder.conv_out"))
         # Its moments' means, the first half of what it makes.
         n = c.latent_channels
         name = at("quant_conv.weight")
@@ -210,7 +204,7 @@ def checkpoints_of(c, m):
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
-        read_tower(builder, m.te.tower, "te.model.visual.", False)
+        read_tower(builder, m.te.tower, "te.model.visual.")
         read_vae(reads, m.vae, "vae.")
         read_encoder(reads, m.enc, "vae.")
         if m.snd != None:
@@ -220,13 +214,37 @@ def checkpoints_of(c, m):
     matches_audio = lambda p: has(p + "audio_proj_in.weight") if has_audio else (has(p + "proj_in.weight") and not has(p + "audio_proj_in.weight"))
     return [checkpoint(
         "hf",
-        told = told,
         recognizes = lambda checkpoint: has_prefix("dit.") and matches_audio("dit."),
         extra = lambda builder, m: read(builder, reads(builder), m, "dit."),
     )]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["te/tokenizer.json", "tokenizer/tokenizer.json"])
-    return checkpoints_of(config(**m.args), s)
+    return checkpoints_of(c, s)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.blocks.*.adaln.**": at_least_8_bits(target),
+        "dit.refine.**": compute(target),
+        "dit.step_out.**": compute(target),
+        "vae.**": compute(target),
+    }
+
+def serves(c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its release decodes and encodes every picture, and every frame, in tiles
+    # of 256 pixels, as few as overlap by at least 64, each blended over its
+    # overlap (diffusers 0.43.0 models/autoencoders/
+    # autoencoder_kl_minimax_h3.py:619-626, :656-771;
+    # autoencoder_kl_minimax_h3_image.py:598-606, :729-757).
+    tiles = {"tile": 256, "least_overlap": 64, "always": True}
+    args = {"decode": tiles, "encode": tiles}
+    if c.temporal_compression > 1:
+        # And a clip in chunks, as its encoder read it: 17 pixel frames each,
+        # the last 3 latent frames of each dropped, so runs of 7 latent frames
+        # every 5, each cross-faded into the next (:566-567, :604-610, :804-853).
+        args["chunks"] = {"frames": 17, "dropped": 3}
+    return ("latent.wasm", args)

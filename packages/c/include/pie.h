@@ -20,9 +20,9 @@ extern "C" {
 #endif
 
 #define PIE_VERSION_MAJOR 0
-#define PIE_VERSION_MINOR 6
+#define PIE_VERSION_MINOR 7
 #define PIE_VERSION_PATCH 0
-#define PIE_VERSION_STRING "0.6.0"
+#define PIE_VERSION_STRING "0.7.0"
 
 typedef enum pie_status {
     PIE_OK = 0,
@@ -51,11 +51,18 @@ const char *pie_version(void);
    `*out`. `config` is JSON or TOML with any of these keys, or NULL for the
    defaults:
 
-     {"budget_device": "2GiB", "max_context": 4096, "yield": null,
+     {"budget_device": "2GiB", "max_context": null, "max_lanes": null,
+      "yield": null,
       "sandbox_memory_mb": 512, "max_concurrent_processes": null, "engine": true,
       "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false,
       "measure": true, "cache_dir": null, "share_dir": null, "arch": null,
       "args": null, "routes": null}
+
+   `max_context` null serves sequences of 4096 tokens at most, or the model's
+   own context where that is shorter.
+
+   `max_lanes` is the most sequences that step together: an app that serves one
+   user is ready sooner, and keeps less, at a few.
 
    `arch` names the architecture that serves the artifact ("qwen35.poem", one
    of `<share_dir>/models`, or a path to one) and `args`, an object, its
@@ -68,7 +75,7 @@ const char *pie_version(void);
    library without that directory, states it.
 
    `routes` mounts the drivers that serve the HTTP API, each at a path
-   prefix, as `pie serve`'s `[routes]`:
+   prefix, as `pie-server`'s `[routes]`:
    {"/": {"driver": "chatml.wasm", "args": {"thinks": false}}}. A driver
    is a file of `<share_dir>/drivers` or a path; `args`, an object, is
    handed to it with each request. With no route, only the `/_pie/` routes answer.

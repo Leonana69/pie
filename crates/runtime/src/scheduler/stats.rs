@@ -54,36 +54,34 @@ pub(crate) fn record_fire_stats(
     batch_size: u64,
     total_tokens: usize,
 ) {
-    crate::probe_fire!(stats.fire.post_dispatch.stats_update_us, {
-        stats.total_batches.fetch_add(1, Relaxed);
-        stats
-            .total_tokens_processed
-            .fetch_add(total_tokens as u64, Relaxed);
-        stats
-            .total_requests_processed
-            .fetch_add(batch_size, Relaxed);
-        stats
-            .max_forward_requests_observed
-            .fetch_max(batch_size, Relaxed);
-        let bucket = match batch_size {
-            0 | 1 => 0,
-            2..=3 => 1,
-            4..=7 => 2,
-            8..=15 => 3,
-            16..=31 => 4,
-            32..=63 => 5,
-            64..=127 => 6,
-            _ => 7,
-        };
-        stats.batch_size_hist[bucket].fetch_add(1, Relaxed);
-        stats
-            .last_batch_latency_us
-            .store(latency.as_micros() as u64, Relaxed);
-        stats.last_batch_size.store(batch_size, Relaxed);
-        stats
-            .cumulative_latency_us
-            .fetch_add(latency.as_micros() as u64, Relaxed);
-    });
+    stats.total_batches.fetch_add(1, Relaxed);
+    stats
+        .total_tokens_processed
+        .fetch_add(total_tokens as u64, Relaxed);
+    stats
+        .total_requests_processed
+        .fetch_add(batch_size, Relaxed);
+    stats
+        .max_forward_requests_observed
+        .fetch_max(batch_size, Relaxed);
+    let bucket = match batch_size {
+        0 | 1 => 0,
+        2..=3 => 1,
+        4..=7 => 2,
+        8..=15 => 3,
+        16..=31 => 4,
+        32..=63 => 5,
+        64..=127 => 6,
+        _ => 7,
+    };
+    stats.batch_size_hist[bucket].fetch_add(1, Relaxed);
+    stats
+        .last_batch_latency_us
+        .store(latency.as_micros() as u64, Relaxed);
+    stats.last_batch_size.store(batch_size, Relaxed);
+    stats
+        .cumulative_latency_us
+        .fetch_add(latency.as_micros() as u64, Relaxed);
 }
 
 use std::sync::Arc;
@@ -101,8 +99,6 @@ pub struct AggregateStats {
 
     pub fire: FireStats,
 
-    pub host_submit: HostSubmitStats,
-
     pub bubble_us_hist: [u64; BUBBLE_HIST_UPPER_US.len()],
 }
 
@@ -110,8 +106,6 @@ impl AggregateStats {}
 
 #[derive(Debug, Default, serde::Serialize)]
 pub struct FireStats {
-    pub execute: ExecuteStats,
-    pub post_dispatch: PostDispatchStats,
     pub quorum: QuorumStats,
 }
 
@@ -138,9 +132,7 @@ pub struct QuorumStats {
     pub frames_past_waiting_lane: u64,
     pub device_idle_us: u64,
     pub device_idle_gaps: u64,
-    pub idle_break_control: u64,
     pub idle_break_depth: u64,
-    pub idle_park_control_us: u64,
     pub idle_park_other_us: u64,
     pub accept_us: u64,
     pub accept_calls: u64,
@@ -156,33 +148,6 @@ pub struct QuorumStats {
     pub lane_control_max_us: u64,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
-pub struct ExecuteStats {
-    pub avg_batch_build_us: u64,
-    pub avg_engine_fire_us: u64,
-    pub batch_build_us_sum: u64,
-    pub engine_fire_us_sum: u64,
-}
-
-#[derive(Debug, Default, serde::Serialize)]
-pub struct PostDispatchStats {
-    pub avg_stats_update_us: u64,
-    pub stats_update_us_sum: u64,
-}
-
-#[derive(Debug, Default, serde::Serialize)]
-pub struct HostSubmitStats {
-    pub submits: u64,
-    pub total_us: u64,
-    pub drain_settled_us: u64,
-    pub geometry_us: u64,
-    pub kv_prepare_us: u64,
-    pub scheduler_submit_us: u64,
-    pub shadow_advance_us: u64,
-    pub validate_frame_us: u64,
-    pub validate_frame_calls: u64,
-}
-
 pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateStats {
     let mut total_batches = 0u64;
     let mut total_tokens = 0u64;
@@ -192,9 +157,6 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
     let mut bubble_hist = [0u64; BUBBLE_HIST_UPPER_US.len()];
     let mut last_latency = 0u64;
     let mut cumulative_latency = 0u64;
-    let mut fire_execute_batch_build = 0u64;
-    let mut fire_execute_engine_fire = 0u64;
-    let mut fire_post_dispatch_stats_update = 0u64;
     let mut q_inter_batch_bubble = 0u64;
     let mut q_quorum_latency = 0u64;
     let mut q_escape_fires = 0u64;
@@ -212,9 +174,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
     let mut q_frames_past_waiting_lane = 0u64;
     let mut q_device_idle_us = 0u64;
     let mut q_device_idle_gaps = 0u64;
-    let mut q_idle_break_control = 0u64;
     let mut q_idle_break_depth = 0u64;
-    let mut q_idle_park_control_us = 0u64;
     let mut q_idle_park_other_us = 0u64;
     let mut q_accept_us = 0u64;
     let mut q_accept_calls = 0u64;
@@ -240,9 +200,6 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
         last_latency = last_latency.max(s.last_batch_latency_us.load(Relaxed));
         cumulative_latency += s.cumulative_latency_us.load(Relaxed);
         let f = &s.fire;
-        fire_execute_batch_build += f.execute.batch_build_us.load(Relaxed);
-        fire_execute_engine_fire += f.execute.engine_fire_us.load(Relaxed);
-        fire_post_dispatch_stats_update += f.post_dispatch.stats_update_us.load(Relaxed);
         q_inter_batch_bubble += f.quorum.inter_batch_bubble_us.load(Relaxed);
         q_quorum_latency += f.quorum.quorum_latency_us.load(Relaxed);
         q_escape_fires += f.quorum.escape_fires.load(Relaxed);
@@ -260,9 +217,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
         q_frames_past_waiting_lane += f.quorum.frames_past_waiting_lane.load(Relaxed);
         q_device_idle_us += f.quorum.device_idle_us.load(Relaxed);
         q_device_idle_gaps += f.quorum.device_idle_gaps.load(Relaxed);
-        q_idle_break_control += f.quorum.idle_break_control.load(Relaxed);
         q_idle_break_depth += f.quorum.idle_break_depth.load(Relaxed);
-        q_idle_park_control_us += f.quorum.idle_park_control_us.load(Relaxed);
         q_idle_park_other_us += f.quorum.idle_park_other_us.load(Relaxed);
         q_accept_us += f.quorum.accept_us.load(Relaxed);
         q_accept_calls += f.quorum.accept_calls.load(Relaxed);
@@ -291,31 +246,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
         last_batch_latency_us: last_latency,
         cumulative_batch_latency_us: cumulative_latency,
         avg_batch_latency_us: avg(cumulative_latency),
-        host_submit: {
-            let h = crate::scheduler::probe::host_submit();
-            HostSubmitStats {
-                submits: h.submits.load(Relaxed),
-                total_us: h.total_us.load(Relaxed),
-                drain_settled_us: h.drain_settled_us.load(Relaxed),
-                geometry_us: h.geometry_us.load(Relaxed),
-                kv_prepare_us: h.kv_prepare_us.load(Relaxed),
-                scheduler_submit_us: h.scheduler_submit_us.load(Relaxed),
-                shadow_advance_us: h.shadow_advance_us.load(Relaxed),
-                validate_frame_us: h.validate_frame_us.load(Relaxed),
-                validate_frame_calls: h.validate_frame_calls.load(Relaxed),
-            }
-        },
         fire: FireStats {
-            execute: ExecuteStats {
-                avg_batch_build_us: avg(fire_execute_batch_build),
-                avg_engine_fire_us: avg(fire_execute_engine_fire),
-                batch_build_us_sum: fire_execute_batch_build,
-                engine_fire_us_sum: fire_execute_engine_fire,
-            },
-            post_dispatch: PostDispatchStats {
-                avg_stats_update_us: avg(fire_post_dispatch_stats_update),
-                stats_update_us_sum: fire_post_dispatch_stats_update,
-            },
             quorum: QuorumStats {
                 avg_inter_batch_bubble_us: avg(q_inter_batch_bubble),
                 inter_batch_bubble_us_sum: q_inter_batch_bubble,
@@ -340,9 +271,7 @@ pub(crate) fn aggregate(scheduler_stats: &[Arc<SchedulerStats>]) -> AggregateSta
                 frames_past_waiting_lane: q_frames_past_waiting_lane,
                 device_idle_us: q_device_idle_us,
                 device_idle_gaps: q_device_idle_gaps,
-                idle_break_control: q_idle_break_control,
                 idle_break_depth: q_idle_break_depth,
-                idle_park_control_us: q_idle_park_control_us,
                 idle_park_other_us: q_idle_park_other_us,
                 accept_us: q_accept_us,
                 accept_calls: q_accept_calls,

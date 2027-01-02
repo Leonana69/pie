@@ -14,7 +14,7 @@ pub struct Shelf {
     /// `(path, text)` of each checked-in profile: `apple9.toml` is a family
     /// file, `apple9/apple-m4-pro.toml` a device file of that family, and
     /// `<device>.measured.toml` a committed measured profile of a device
-    /// ([`MEASURED_SUFFIX`]): its stored measurements, as `pie tune export`
+    /// ([`MEASURED_SUFFIX`]): its stored measurements, as `pie-tune export`
     /// writes them.
     pub seeded: &'static [(&'static str, &'static str)],
     /// The profile a device no family file applies to runs, from its name
@@ -212,7 +212,7 @@ impl Shelf {
     fn user(&self, device: &str, profiles: Option<&Path>) -> Option<Candidate> {
         let profiles = profiles?;
         let path = self.user_path(profiles, device);
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = crate::files::read(&path)?;
         Some(Candidate {
             source: Source::User(path.display().to_string()),
             text,
@@ -323,6 +323,13 @@ impl Shelf {
                     "{name} is a measured profile, and states no measurement"
                 ));
             }
+            // A load would skip such an entry and measure it again.
+            if !file.skipped_rates.is_empty() {
+                return Err(format!(
+                    "{name} carries entries this build skips (re-export it): {:?}",
+                    file.skipped_rates
+                ));
+            }
         }
         for (name, _) in self
             .seeded
@@ -376,7 +383,7 @@ impl Shelf {
     }
 
     /// Every checked-in decision profile (not a committed measured one,
-    /// which holds measurements alone) loads, dumps as `pie tune` writes a
+    /// which holds measurements alone) loads, dumps as `pie-tune` writes a
     /// profile, and reads back strictly to the same rungs and assumed facts.
     pub fn check_dumps(&self, registry: &Registry) -> Result<(), String> {
         for (name, text) in self
@@ -404,44 +411,19 @@ impl Shelf {
     }
 }
 
-/// What `pie tune export` writes of a device's stored measurements: the
-/// `[rates]` of `user` (the device's user file, read from `origin`) in
-/// committed form ([`crate::Strict::Measured`], filed as
-/// [`measured_name`]): each entry with its key, in a fixed order
-/// ([`crate::rates::Rates::ordered`]), no date, path or decision. An entry
-/// stored without a key, or a file naming no device it was measured on, is
-/// refused by name; so is a file that does not read, or states no
-/// measurement. The text reads back to the same entries.
-pub fn export(
-    registry: &Registry,
-    device: &str,
-    user: &str,
-    origin: &str,
-) -> Result<String, String> {
-    export_reporting(registry, device, user, origin).map(|(text, _)| text)
-}
-
-/// [`export`], with what a boot of each model the export carries a settle
-/// of reads, model by model ([`settles_carried`]): each line says one
-/// model's settle, the curves its planes take and whether each is carried;
-/// a settle whose planes lack a curve is left out, by name (a boot of that
-/// model would time its curves, so a settle over curves the export does not
-/// carry would key nothing it serves).
-pub fn export_reporting(
-    registry: &Registry,
-    device: &str,
-    user: &str,
-    origin: &str,
-) -> Result<(String, Vec<String>), String> {
-    let file = registry
-        .parse(user, origin, Strict::User)
-        .map_err(|e| e.to_string())?;
-    export_rates(registry, device, file.tuned.rates, origin)
-}
-
-/// [`export_reporting`] of `rates` (a home's measured entries, merged over
-/// what of a committed profile still holds: [`merge_committed`]), each curve
-/// without its points timed once.
+/// What `pie-tune export` writes of a device's stored measurements: `rates`
+/// (a home's measured entries, merged over what of a committed profile still
+/// holds: [`merge_committed`]) in committed form ([`crate::Strict::Measured`],
+/// filed as [`measured_name`]): each entry with its key, in a fixed order
+/// ([`crate::rates::Rates::ordered`]), no date, path or decision, each curve
+/// without its points timed once. An entry stored without a key, or rates
+/// naming no device they were measured on, are refused by name; so are rates
+/// that state no measurement. The text reads back to the same entries.
+///
+/// With it, what a boot of each model the export carries a settle of reads,
+/// a line a model ([`settles_carried`]): a settle whose planes lack a curve
+/// is left out, by name (a boot of that model would time its curves, so a
+/// settle over curves the export does not carry would key nothing it serves).
 pub fn export_rates(
     registry: &Registry,
     device: &str,
@@ -554,9 +536,9 @@ pub fn merge_committed(
         return Err(format!(
             "the committed profile states {}, whose keys do not match this build (a kernel's \
              code or the measuring method changed), and the home holds no current measurement of \
-             them: an export never writes a stale entry. Measure them in this home first (boot \
-             each model with `[engine] measure = true` and let it idle until its `behind serving \
-             ... done` lines, or `pie-tune --rates` for the rates), then export",
+             them: an export never writes a stale entry. Measure them in this home first (boot a \
+             model of those planes with `[engine] measure = true`, which times its curves as it \
+             loads, or `pie-tune --rates` for the rates), then export",
             refused.join(", ")
         ));
     }

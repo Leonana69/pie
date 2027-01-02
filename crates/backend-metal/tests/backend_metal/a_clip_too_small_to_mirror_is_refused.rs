@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A clip a convolution reflecting its pads has too few voxels to mirror is
 //! refused before its fire is laid, naming the axis; one it can mirror fires.
 
@@ -36,10 +34,9 @@ impl ForwardHybrid for Reflect {
 
 #[test]
 fn a_clip_too_small_to_mirror_is_refused() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-reflect-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = dir.join("w.zt");
@@ -66,7 +63,6 @@ fn a_clip_too_small_to_mirror_is_refused() {
                 max_lanes: 1,
                 max_tokens: 16,
                 buckets: vec![16],
-                max_adapters: 0,
                 page_size: 16,
                 max_context: 64,
                 context_from: Default::default(),
@@ -107,7 +103,7 @@ fn a_clip_too_small_to_mirror_is_refused() {
             }],
             shape: None,
         };
-        let mut ticket = engine.submit(&FrameSubmission::of(step))?;
+        let mut ticket = engine.submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))?;
         engine.settle_frame(&mut ticket)
     };
     fire([1, 4, 3]).expect("a clip it mirrors fires");

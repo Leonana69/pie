@@ -4,6 +4,7 @@
 //! the probed facts and applied whole or not at all.
 
 pub mod curves;
+pub mod files;
 pub mod ladder;
 pub mod profile;
 pub mod rates;
@@ -23,14 +24,11 @@ pub use profile::{Candidate, Facts, Pair, Profile, Report, Source, coord};
 pub use profile_macros::Decision;
 pub use region::{Region, Set};
 pub use registry::{API, Diagnostic, File, Refusal, Registry, Strict, Target};
-pub use shelf::{
-    MEASURED_SUFFIX, Shelf, export, export_rates, export_reporting, id_of, measured_name,
-    merge_committed, settles_carried,
-};
+pub use shelf::{MEASURED_SUFFIX, Shelf, export_rates, id_of, measured_name, merge_committed};
 pub use spec::{Alternative, Constant, Domain, Kind, Shape, Sort, Spec, Tune, Value, Var};
 pub use when::When;
 
-/// The backends `pie tune` can measure.
+/// The backends `pie-tune` can measure.
 const TUNABLE: &[&str] = &["metal", "cuda", "vulkan"];
 
 /// What `pie` prints when a device runs without a profile measured on it.

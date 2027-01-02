@@ -8,15 +8,17 @@
 
 use compat::image::Picture;
 use compat::{ApiError, Incoming, images};
-use inferlet::drawing::Modality;
 use inferlet::latent::prelude::*;
 use inferlet::media::Frames;
 use serde_json::Value;
+
+use inferlet::drawing::Modality;
 
 pub use crate::Failed;
 pub use crate::reference::encode;
 pub use crate::restore::{Band, tile_positions};
 pub use crate::sampler::Stream;
+pub use crate::slots::{Fill, lay};
 
 /// The key of a request that holds what is the inferlet's own.
 pub const PLUGIN: &str = "plugin";
@@ -67,25 +69,27 @@ pub(crate) struct Plain;
 impl Stage for Plain {}
 
 /// Answers the image request `http` with a picture drawn beside what `open`
-/// makes of its `plugin` (null where it names none).
+/// makes of its `plugin` (null where it names none). `args` are the driver's own,
+/// as a route that mounts it states them.
 ///
 /// # Errors
 /// The response that says why no picture was drawn.
 pub async fn serve<S: Stage>(
     http: inferlet::Request,
+    args: Value,
     open: impl AsyncFnOnce(Value) -> std::result::Result<S, ApiError>,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let mut incoming = Incoming::of(&http).await?;
     let own = (incoming.body.as_object_mut()).and_then(|body| body.remove(PLUGIN));
     crate::streamed(model::switch("stream").is_some())?;
-    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
-    if !matches!(crate::modality(), Ok(Modality::Image)) {
-        return Err(crate::unservable("this model draws no pictures").into());
+    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_unservable)?;
+    if !matches!(crate::modality_of_model(), Ok(Modality::Image)) {
+        return Err(ApiError::openai_unservable("this model draws no pictures").into());
     }
-    let template = compat::formats::latent::stated(&meta, &Value::Object(Default::default()))
-        .map_err(ApiError::openai_server)?;
+    let args = crate::tile::held(args);
+    let template = crate::template::stated(&meta, &args).map_err(ApiError::openai_unservable)?;
     let stage = open(own.unwrap_or_default()).await?;
-    crate::serve_image(&incoming, &http, &template, &stage).await
+    crate::serve_image(&incoming, &http, &args, &template, &stage).await
 }
 
 /// The pictures of `images`, a list of `{"image_url": "data:…"}`, decoded. One

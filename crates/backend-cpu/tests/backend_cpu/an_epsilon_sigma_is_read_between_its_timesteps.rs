@@ -14,7 +14,7 @@ load("./lib/schedules.poem", "epsilon_sigma", "scaled_linear_betas")
 
 def model():
     def forward(s, inputs):
-        t = inputs.input("t", dtype.f32, "row", 1)
+        t = inputs.input("t", "row", 1, dtype.f32)
         output("sigma", epsilon_sigma(t, 1, scaled_linear_betas(0.00085, 0.012)))
 
     return program(struct(), forward)

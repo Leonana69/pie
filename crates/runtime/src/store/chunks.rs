@@ -18,9 +18,14 @@ use crate::store::registry;
 use ::engine::chunk::{ChunkFacts, SlotKind};
 
 use super::kv::page_table::WorkingSetId;
-use super::pool::PoolId;
 use super::shared::{Shared, SharedPool, TokenShape};
 use super::slots::{Demand, Holder, ShapeId, ShapeKind, Slot, SlotPool, SlotPoolFacts, SlotShape};
+
+/// An id a store numbers its slots by.
+pub trait PoolId: Copy {
+    fn from_index(index: u32) -> Self;
+    fn index(self) -> u32;
+}
 
 /// The holder a store's own allocations are taken under: the store's
 /// table, which refcounts them, holds each id it hands out.
@@ -78,7 +83,6 @@ impl VmIdMap {
 #[derive(Clone, Debug)]
 pub struct ShapePool<I> {
     slots: Backing,
-    kind: ShapeKind,
     slot_bytes: u64,
     base: u32,
     /// The most ids that may be out: a shared pool's under its smallest
@@ -95,28 +99,6 @@ pub struct ShapePool<I> {
 }
 
 impl<I: PoolId> ShapePool<I> {
-    /// Calls `signal` each time this pool's ids come free, where they come
-    /// from: its own slot pool, or the shared one it takes a shape of.
-    pub fn set_room_signal(&self, signal: super::slots::RoomSignal, tier: super::slots::RoomTier) {
-        match &self.slots {
-            Backing::Own(pool) => pool.set_room_signal(signal, tier, Some(0)),
-            Backing::Shape(shared, shape) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .pool()
-                    .set_room_signal(signal, tier, Some(*shape));
-            }
-            Backing::Records(shared) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .pool()
-                    .set_room_signal(signal, tier, None);
-            }
-        }
-    }
-
     /// `capacity` ids from `base`, every one committed.
     pub fn new(kind: ShapeKind, slot_bytes: u64, base: u32, capacity: u32) -> Self {
         base.checked_add(capacity)
@@ -124,22 +106,15 @@ impl<I: PoolId> ShapePool<I> {
         let slots = SlotPool::new(SlotPoolFacts {
             chunk_bytes: slot_bytes,
             total_chunks: capacity,
-            segment_chunks: 1,
-            run_chunks: 0,
-            committed_segments: capacity,
             reserved_chunks: 0,
             shapes: vec![SlotShape {
                 kind,
                 slot_bytes,
                 slots_per_chunk: 1,
             }],
-            act_chunks: Vec::new(),
-            span_on_demand: false,
-            act_span: None,
         });
         Self {
             slots: Backing::Own(Box::new(slots)),
-            kind,
             slot_bytes,
             base,
             capacity,
@@ -161,25 +136,20 @@ impl<I: PoolId> ShapePool<I> {
     /// [`Self::shared`] with id `base + r` naming slot ref `r`, for a store
     /// that numbers another pool's ids below them.
     pub fn shared_from(shared: &Shared, shape: TokenShape, base: u32) -> Self {
-        let (kind, capacity, ids_end) = {
+        let (capacity, ids_end) = {
             let pool = shared.lock().unwrap();
             let slots = pool.pool();
-            let kind = slots.shape(shape.pool).map_or(ShapeKind::List, |s| s.kind);
             let refs = |chunks: u32| {
                 u32::try_from(u64::from(chunks) * u64::from(shape.slots_per_chunk))
                     .unwrap_or(u32::MAX)
             };
-            let state = slots
-                .total_chunks()
-                .saturating_sub(slots.reserved_chunks())
-                .saturating_sub(slots.act_chunks(0));
-            (kind, refs(state), refs(slots.total_chunks()))
+            let state = slots.total_chunks().saturating_sub(slots.reserved_chunks());
+            (refs(state), refs(slots.total_chunks()))
         };
         base.checked_add(ids_end)
             .expect("pool id range overflows u32");
         Self {
             slots: Backing::Shape(Arc::clone(shared), shape.pool),
-            kind,
             slot_bytes: shape.slot_bytes,
             base,
             capacity,
@@ -206,7 +176,6 @@ impl<I: PoolId> ShapePool<I> {
             .expect("pool id range overflows u32");
         Self {
             slots: Backing::Records(Arc::clone(shared)),
-            kind: ShapeKind::Fixed,
             slot_bytes,
             base,
             capacity,
@@ -422,7 +391,7 @@ impl<I: PoolId> ShapePool<I> {
                     .iter()
                     .map(|&chunk| Slot { chunk, index: 0 })
                     .collect();
-                pool.release(STORE, &slots, 0);
+                pool.release(STORE, &slots);
             }
             Backing::Shape(shared, shape) => {
                 shared.lock().unwrap().give_refs(*shape, credits);
@@ -447,17 +416,47 @@ impl<I: PoolId> ShapePool<I> {
 
     /// The VM-relative logical id of this pool's slot `id`, as the shards'
     /// `VmPool` names it ([`Self::slot_for_vm_id`]'s inverse); `None` where
-    /// no VM tracker is attached.
+    /// no VM tracker is attached, or the shards never placed it.
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn vm_lid(&self, id: I) -> Option<u32> {
-        self.vm.as_ref()?;
-        id.index().checked_sub(self.base)
+        let (tracker, kind) = self.vm.as_ref()?;
+        let lid = id.index().checked_sub(self.base)?;
+        (!tracker.is_unplaced(*kind, lid)).then_some(lid)
     }
 
     /// Converts a VM-relative logical ID back into this pool's slot ID.
     #[must_use]
     pub fn slot_for_vm_id(&self, lid: u32) -> I {
         I::from_index(self.base.saturating_add(lid))
+    }
+
+    /// Counts the room of the ids out as a shard that packs them lays them:
+    /// in as few chunks as hold them. Only what each is charged to moves; its
+    /// name and its bytes are the shard's. How many chunks that frees.
+    pub fn pack(&mut self) -> u32 {
+        let (Backing::Shape(shared, shape), Some(vm_ids)) = (&self.slots, &mut self.vm_ids) else {
+            return 0;
+        };
+        let mut shared = shared.lock().unwrap();
+        let before = shared.pool().free_chunks();
+        let Some((emptied, fresh)) = shared.pack_plan(*shape) else {
+            return 0;
+        };
+        let mut held: Vec<(u32, &mut u32)> = (vm_ids.live.iter_mut())
+            .filter_map(|(&lid, credit)| Some((lid, credit.as_mut()?)))
+            .filter(|(_, credit)| emptied.contains(&shared.slot(*shape, **credit).chunk))
+            .collect();
+        held.sort_unstable_by_key(|&(lid, _)| lid);
+        let mut fresh = fresh.into_iter();
+        let moves: Vec<(Slot, Slot)> = (held.into_iter().zip(&mut fresh))
+            .map(|((_, credit), to)| {
+                let from = std::mem::replace(credit, shared.pool().slot_ref(to));
+                (shared.slot(*shape, from), to)
+            })
+            .collect();
+        shared.packed(&moves, &fresh.collect::<Vec<_>>());
+        shared.pool().free_chunks().saturating_sub(before)
     }
 
     /// Marks `ids` as `UnpinMode::Droppable` on the attached VM tracker (idle cache).
@@ -502,35 +501,6 @@ impl<I: PoolId> ShapePool<I> {
             .map(|id| id.index().saturating_sub(self.base))
             .collect();
         tracker.try_repin_local_or_build_ops(*kind, &lids)
-    }
-
-    /// `n` ids from the partly filled chunks outside logical chunks
-    /// `outside`, opening none ([`super::shared::SharedPool::take_refs_outside`]);
-    /// `None` for a pool of no shared shape, or short of them.
-    /// VM callers use [`super::vm::take_pages`] before locking the store.
-    pub fn try_alloc_outside(
-        &mut self,
-        n: usize,
-        outside: &std::collections::BTreeSet<u32>,
-    ) -> Option<Vec<I>> {
-        let (shared, shape) = self.shared_shape()?;
-        let credits = shared
-            .lock()
-            .unwrap()
-            .take_refs_outside(shape, n as u64, outside)?;
-        let refs: Vec<u32> = if let Some(vm_ids) = &mut self.vm_ids {
-            credits.into_iter().map(|c| vm_ids.mint(c)).collect()
-        } else {
-            credits
-        };
-        if let Some((tracker, kind)) = &self.vm {
-            tracker.note_alloc(*kind, &refs);
-        }
-        Some(
-            refs.into_iter()
-                .map(|r| I::from_index(self.base + r))
-                .collect(),
-        )
     }
 
     /// Whether the ids are an engine's shared pool's.
@@ -641,6 +611,33 @@ impl<I: PoolId> ShapePool<I> {
         ids.retain(|id| pending.contains(id));
     }
 
+    /// Takes out of what waits behind epoch `from` or a later one the ids
+    /// `takes` names, each with its epoch.
+    pub fn take_pending(&mut self, from: u64, takes: impl Fn(I) -> bool) -> Vec<(u64, I)> {
+        let mut taken = Vec::new();
+        for (epoch, ids) in self.pending.iter_mut().filter(|(epoch, _)| *epoch >= from) {
+            ids.retain(|&id| {
+                let take = takes(id);
+                if take {
+                    taken.push((*epoch, id));
+                }
+                !take
+            });
+        }
+        self.pending.retain(|(_, ids)| !ids.is_empty());
+        taken
+    }
+
+    /// What waits behind any epoch whose every id `free` names goes back now.
+    pub fn retire_where(&mut self, free: impl Fn(I) -> bool) {
+        let (go, wait) = (std::mem::take(&mut self.pending).into_iter())
+            .partition(|(_, ids)| ids.iter().all(|&id| free(id)));
+        self.pending = wait;
+        for (_, ids) in go {
+            self.give_back(&ids);
+        }
+    }
+
     /// `ids`, which no fire has touched, go back now.
     pub fn release_reserved(&mut self, ids: Vec<I>) {
         self.give_back(&ids);
@@ -707,12 +704,12 @@ impl<I: PoolId> ShapePool<I> {
         };
         (0..self.capacity)
             .rev()
-            .find(|&segment| pool.segments().used(segment) > 0)
-            .map_or(0, |segment| segment + 1)
+            .find(|&chunk| pool.chunk_used(chunk) > 0)
+            .map_or(0, |chunk| chunk + 1)
     }
 
     /// Free ids. A shared pool's are bound by the device budget the shard
-    /// states in the pool itself ([`super::slots::SlotPool::headroom`]), the
+    /// states in the pool itself ([`super::slots::SlotPool::available`]), the
     /// one figure kv, records and buffers share, so they cannot overcommit
     /// together; a pool of its own is bound here by the kv target.
     pub fn available(&self) -> usize {
@@ -821,20 +818,6 @@ impl<I: PoolId> ShapePool<I> {
         (self.base..self.ids_end).contains(&id.index())
     }
 
-    pub fn contains(&self, id: I) -> bool {
-        if let Some(vm_ids) = &self.vm_ids {
-            return id
-                .index()
-                .checked_sub(self.base)
-                .is_some_and(|rel| vm_ids.live.contains_key(&rel));
-        }
-        (self.base..self.base.saturating_add(self.capacity)).contains(&id.index())
-    }
-
-    pub fn kind(&self) -> ShapeKind {
-        self.kind
-    }
-
     pub fn slot_bytes(&self) -> u64 {
         self.slot_bytes
     }
@@ -860,7 +843,7 @@ impl<I: PoolId> ShapePool<I> {
                 })
                 .collect();
             if pool.held_by(&holder) >= slots.len() as u64 {
-                pool.release(holder, &slots, 0);
+                pool.release(holder, &slots);
             }
         });
     }
@@ -880,42 +863,6 @@ impl<I: PoolId> ShapePool<I> {
         }
     }
 
-    /// Ids `holder` holds a reference on (slots, in a shared pool's records).
-    pub fn held_by(&self, holder: &Holder) -> u64 {
-        match &self.slots {
-            Backing::Own(pool) => pool.held_by(holder),
-            Backing::Shape(shared, _) | Backing::Records(shared) => {
-                shared.lock().unwrap().pool().held_by(holder)
-            }
-        }
-    }
-
-    /// Records that waiters are short `ids` of this pool, replacing what
-    /// they were short before.
-    pub fn wait(&mut self, ids: u64) {
-        match &mut self.slots {
-            Backing::Own(pool) => {
-                if ids == 0 {
-                    pool.unwait(0);
-                } else {
-                    pool.wait(0, 0, ids);
-                }
-            }
-            Backing::Shape(shared, shape) => {
-                let mut shared = shared.lock().unwrap();
-                let waiter = u64::from(*shape);
-                if ids == 0 {
-                    shared.pool_mut().unwait(waiter);
-                } else {
-                    shared.pool_mut().wait(waiter, *shape, ids);
-                }
-            }
-            Backing::Records(shared) => {
-                shared.lock().unwrap().wait_records(ids);
-            }
-        }
-    }
-
     /// What is held and wanted of this pool, in bytes.
     pub fn demand(&self) -> Demand {
         let shape_demand = |pool: &SlotPool, shape: ShapeId| {
@@ -923,7 +870,7 @@ impl<I: PoolId> ShapePool<I> {
             let bytes = pool.shape(shape).map_or(0, |s| s.slot_bytes);
             Demand {
                 live: demand.live * bytes,
-                wanted: (demand.live + demand.cached + demand.waiting) * bytes,
+                wanted: (demand.live + demand.cached) * bytes,
             }
         };
         match &self.slots {
@@ -947,7 +894,10 @@ impl<I: PoolId> ShapePool<I> {
 /// Where a lane's state rides when the runtime binds none of its own: a
 /// fixed slot of the seat shape, which takes no memory, held by the lane's
 /// working set. A working set holds one for each lane it fires at once;
-/// lane `i` of its group rides its `i`th.
+/// lane `i` of its group rides its `i`th. A seat keeps nothing between
+/// fires: a set with none on its way lets its seats go to a fire short of
+/// them, so a program that opens more sets than there are seats waits only
+/// for fires on their way, which settle whatever it does.
 #[derive(Debug)]
 pub struct Seats {
     slots: SlotPool,
@@ -956,9 +906,41 @@ pub struct Seats {
     /// The seats are the model's state slots, not the fixed count a model
     /// without any gets.
     of_state_slots: bool,
-    held: HashMap<WorkingSetId, Vec<Slot>>,
-    /// A working set let its seats go: a fire short of seats looks again.
+    held: HashMap<WorkingSetId, HeldSeats>,
+    /// Counts the fires seated: which set's seats were used last.
+    clock: u64,
+    /// A working set let its seats go, or a fire that rode some is done: a
+    /// fire short of seats looks again.
     freed: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Default)]
+struct HeldSeats {
+    slots: Vec<Slot>,
+    /// Shared with each fire on its way that rides them ([`SeatUse`]).
+    used: Arc<()>,
+    last: u64,
+}
+
+impl HeldSeats {
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.used) == 1
+    }
+}
+
+/// The seats of one fire's sets, theirs from its staging until it settles:
+/// until the last handle drops.
+#[derive(Debug)]
+pub struct SeatUse {
+    used: Vec<Arc<()>>,
+    freed: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SeatUse {
+    fn drop(&mut self) {
+        self.used.clear();
+        self.freed.notify_waiters();
+    }
 }
 
 /// The seats a model without state slots holds at once at most.
@@ -968,6 +950,8 @@ const SEATS_UNBOUNDED: u32 = 1 << 16;
 pub struct SeatsShort {
     pub need: u32,
     pub have: u32,
+    /// The seats the fire rides in all.
+    pub asked: u32,
     /// The seats there are in all.
     pub capacity: u32,
     /// The seats are the model's state slots; `false` for a model with
@@ -1009,73 +993,114 @@ impl Seats {
             slots: SlotPool::new(SlotPoolFacts {
                 chunk_bytes: 0,
                 total_chunks: capacity,
-                segment_chunks: capacity.max(1),
-                run_chunks: 0,
-                committed_segments: u32::from(capacity > 0),
                 reserved_chunks: 0,
                 shapes: vec![SlotShape {
                     kind: ShapeKind::Fixed,
                     slot_bytes: 0,
                     slots_per_chunk: 1,
                 }],
-                act_chunks: Vec::new(),
-                span_on_demand: false,
-                act_span: None,
             }),
             capacity,
             of_state_slots: state_slots != 0,
             held: HashMap::new(),
+            clock: 0,
             freed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
-    /// The seats of `ws`'s first `lanes` lanes, taking what it lacks.
-    pub fn seats(&mut self, ws: WorkingSetId, lanes: usize) -> Result<Vec<u32>, SeatsShort> {
-        let lanes = u32::try_from(lanes).unwrap_or(u32::MAX);
-        let have = self.held.get(&ws).map_or(0, |held| held.len() as u32);
-        if have < lanes {
-            let need = lanes - have;
-            let fresh = self
-                .slots
-                .acquire(Holder::WorkingSet(ws.to_bits()), 0, u64::from(need))
-                .map_err(|_| SeatsShort {
+    /// The seats of a fire of `lanes` lanes on each of `sets`, a list a
+    /// set, and the hold on them the fire keeps until it settles. What its
+    /// sets lack is taken for all of them at once or not at all (fires each
+    /// holding a part of what they need would wait on one another), from
+    /// what is free and then from the sets with no fire on its way, the
+    /// longest unused first.
+    pub fn seats(
+        &mut self,
+        sets: &[(WorkingSetId, usize)],
+    ) -> Result<(Vec<Vec<u32>>, SeatUse), SeatsShort> {
+        let lacks: Vec<u32> = sets
+            .iter()
+            .map(|(ws, lanes)| {
+                let have = self.held.get(ws).map_or(0, |held| held.slots.len());
+                u32::try_from(lanes.saturating_sub(have)).unwrap_or(u32::MAX)
+            })
+            .collect();
+        let need = lacks
+            .iter()
+            .fold(0, |sum: u32, &lack| sum.saturating_add(lack));
+        let mut have = u32::try_from(self.slots.available(0)).unwrap_or(u32::MAX);
+        if have < need {
+            let mut idle: Vec<_> = (self.held.iter())
+                .filter(|(ws, held)| held.idle() && sets.iter().all(|(own, _)| own != *ws))
+                .map(|(&ws, held)| (held.last, ws, held.slots.len() as u32))
+                .collect();
+            idle.sort_unstable_by_key(|&(last, ..)| last);
+            let mut yields = Vec::new();
+            for (_, ws, seats) in idle {
+                if have >= need {
+                    break;
+                }
+                have = have.saturating_add(seats);
+                yields.push(ws);
+            }
+            if have < need {
+                return Err(SeatsShort {
                     need,
-                    have: self.slots.available(0) as u32,
+                    have,
+                    asked: sets.iter().fold(0, |sum: u32, &(_, lanes)| {
+                        sum.saturating_add(u32::try_from(lanes).unwrap_or(u32::MAX))
+                    }),
                     capacity: self.capacity,
                     of_state_slots: self.of_state_slots,
-                })?;
-            self.held.entry(ws).or_default().extend(fresh);
+                });
+            }
+            for ws in yields {
+                self.let_go(ws);
+            }
         }
-        Ok(self.held.get(&ws).map_or_else(Vec::new, |held| {
-            held[..lanes as usize]
-                .iter()
-                .map(|slot| slot.chunk)
-                .collect()
-        }))
+        self.clock += 1;
+        let mut used = Vec::with_capacity(sets.len());
+        let mut seats = Vec::with_capacity(sets.len());
+        for (&(ws, lanes), lack) in sets.iter().zip(lacks) {
+            let fresh = self
+                .slots
+                .acquire(Holder::WorkingSet(ws.to_bits()), 0, u64::from(lack))
+                .expect("counted free above");
+            let held = self.held.entry(ws).or_default();
+            held.slots.extend(fresh);
+            held.last = self.clock;
+            used.push(Arc::clone(&held.used));
+            seats.push(held.slots[..lanes].iter().map(|slot| slot.chunk).collect());
+        }
+        let freed = Arc::clone(&self.freed);
+        Ok((seats, SeatUse { used, freed }))
     }
 
     /// `ws` lets its seats go.
     pub fn release(&mut self, ws: WorkingSetId) {
-        if let Some(held) = self.held.remove(&ws) {
-            self.slots
-                .release(Holder::WorkingSet(ws.to_bits()), &held, 0);
+        if self.let_go(ws) {
             self.freed.notify_waiters();
         }
     }
 
-    /// Fires once a working set lets its seats go.
+    fn let_go(&mut self, ws: WorkingSetId) -> bool {
+        let Some(held) = self.held.remove(&ws) else {
+            return false;
+        };
+        self.slots
+            .release(Holder::WorkingSet(ws.to_bits()), &held.slots);
+        true
+    }
+
+    /// Fires once a working set lets its seats go, or a fire that rode
+    /// some is done.
     pub fn freed(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.freed)
     }
 
-    /// Whether `need` seats could ever stand free at once.
-    pub fn could_seat(&self, need: u32) -> bool {
-        need <= self.slots.total_chunks()
-    }
-
-    #[cfg(test)]
-    pub fn available(&self) -> u32 {
-        self.slots.available(0) as u32
+    /// Whether a fire of `asked` lanes could ever be seated.
+    pub fn could_seat(&self, asked: u32) -> bool {
+        asked <= self.slots.total_chunks()
     }
 }
 
@@ -1089,8 +1114,6 @@ pub struct ShapeRun {
     /// The slot ref of the device run's first slot: id `i` is ref
     /// `i - ids_from + ref_from`.
     pub ref_from: u32,
-    pub host: u32,
-    pub disk: u32,
 }
 
 /// What a store needs of an engine's [`ChunkFacts`]: the shared pool's
@@ -1164,7 +1187,7 @@ impl StorePools {
                     pools.kv = run;
                 }
                 // An instance's tables and a ring are taken on demand, no
-                // part of a record (`super::roles`).
+                // part of a record.
                 SlotKind::Fixed { .. } if !shape.role.replayable() => {}
                 SlotKind::Fixed { pieces } => {
                     pools.state.slot_bytes += shape.slot_bytes * u64::from(pieces);
@@ -1182,29 +1205,10 @@ pub struct SlotMeter;
 
 impl SlotMeter {
     fn engine(stores: &registry::Stores, tier: Tier) -> Option<Bytes> {
-        // Idle cache parked on the host is cache there too, not live: what
-        // a host short of room sends on down to disk.
-        let host_cached = |kv: &super::kv::KvStore| {
-            u64::from(kv.host_cache_pages()) * kv.page_pool().slot_bytes()
-        };
-        // A shared pool's host tier is one pool of chunks every shape
-        // shares (CONTRACT-BC 22): its bytes are its chunks'.
-        if tier == Tier::Host && stores.shared.is_some() {
-            let Some(host) = &stores.host else {
-                return Some(Bytes::default());
-            };
-            let cached =
-                registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| host_cached(kv));
-            let (total, opened, live) = host.lock().unwrap().tier_bytes();
-            return Some(Bytes {
-                total,
-                state: opened,
-                live: live.saturating_sub(cached),
-                wanted: opened,
-                act: 0,
-            });
+        if tier == Tier::Host {
+            return Some(Bytes::default());
         }
-        let (kv, kv_page_bytes, capacity, cached, host_free, host_capacity, host_cache) =
+        let (kv, kv_page_bytes, capacity, cached) =
             registry::with_kv_lock(&stores.kv, "policy-pressure", |kv| {
                 let pool = kv.page_pool();
                 (
@@ -1212,9 +1216,6 @@ impl SlotMeter {
                     pool.slot_bytes(),
                     u64::from(pool.capacity()),
                     u64::from(kv.reclaimable_cache_pages()),
-                    kv.host_swap_available() as u64,
-                    u64::from(kv.host_swap_capacity()),
-                    host_cached(kv),
                 )
             });
         // A page of unknown size leaves the tier unread.
@@ -1226,39 +1227,16 @@ impl SlotMeter {
         let rows = |units: super::rs::RsUnits| {
             u64::from(units.slots) * slot_bytes + u64::from(units.pages) * page_bytes
         };
-        Some(match tier {
-            Tier::Device => {
-                let state = rs.device_demand();
-                let total = kv_page_bytes * capacity + rows(rs.capacity());
-                let kv_cached = cached * kv_page_bytes;
-                // Instance tables and rings on the device: state, none of
-                // it cache (no token rebuilds them).
-                let roles = stores
-                    .roles
-                    .as_ref()
-                    .map_or(0, |roles| roles.lock().unwrap().device_bytes());
-                Bytes {
-                    total,
-                    state: kv.live + state.live + roles,
-                    live: kv.live.saturating_sub(kv_cached)
-                        + state.live.saturating_sub(rows(rs.cache_only()))
-                        + roles,
-                    wanted: kv.wanted + state.wanted + roles,
-                    act: 0,
-                }
-            }
-            Tier::Host => {
-                let total = host_capacity * kv_page_bytes + rows(rs.host_capacity());
-                let held = (host_capacity - host_free.min(host_capacity)) * kv_page_bytes
-                    + rows(rs.host_capacity().sub(rs.host_available()));
-                Bytes {
-                    total,
-                    state: held,
-                    live: held.saturating_sub(host_cache),
-                    wanted: held,
-                    act: 0,
-                }
-            }
+        let state = rs.device_demand();
+        let total = kv_page_bytes * capacity + rows(rs.capacity());
+        let kv_cached = cached * kv_page_bytes;
+        Some(Bytes {
+            total,
+            state: kv.live + state.live,
+            live: kv.live.saturating_sub(kv_cached)
+                + state.live.saturating_sub(rows(rs.cache_only())),
+            wanted: kv.wanted + state.wanted,
+            act: 0,
         })
     }
 }
@@ -1286,6 +1264,56 @@ impl Meter for SlotMeter {
 
 #[cfg(test)]
 mod seats_tests {
+    /// A chat's record and pages, kept by its cache entry beside the store,
+    /// are packed as another chat lets go of what lies between: once the
+    /// cache lets them go no slot is held, however many chats there were.
+    #[test]
+    fn packing_moves_a_cache_entrys_hold_with_the_slot() {
+        use std::sync::{Arc, Mutex};
+
+        use super::{Holder, STORE, ShapePool};
+        use crate::store::kv::page_table::PhysicalKvPageId;
+        use crate::store::rs::RsSlotId;
+        use crate::store::shared::{SharedPool, tests::facts};
+        use crate::store::vm::VmTracker;
+        use ::engine::wire::PageKind;
+
+        let shared = Arc::new(Mutex::new(SharedPool::new(&facts()).unwrap()));
+        shared.lock().unwrap().shard_packs_records();
+        let room = shared.lock().unwrap().pool().free_chunks();
+        let list = shared.lock().unwrap().list().unwrap();
+        let tracker = Arc::new(VmTracker::new(64));
+        let mut kv = ShapePool::<PhysicalKvPageId>::shared(&shared, list);
+        kv.attach_vm(Arc::clone(&tracker), PageKind::Kv);
+        let mut records = ShapePool::<RsSlotId>::records(&shared, 0);
+        records.attach_vm(tracker, PageKind::Record);
+        let mut kept = Vec::new();
+        for chat in 0..6u8 {
+            let running = (records.try_alloc_n(1).unwrap(), kv.try_alloc_n(5).unwrap());
+            let cached = (records.try_alloc_n(1).unwrap(), kv.try_alloc_n(7).unwrap());
+            let entry = Holder::CacheEntry([chat; 32]);
+            records.share(entry, &cached.0);
+            kv.share(entry, &cached.1);
+            records.recycle_after_epoch(running.0, 0);
+            kv.recycle_after_epoch(running.1, 0);
+            records.retire_through(0);
+            kv.retire_through(0);
+            kv.pack();
+            kept.push((entry, cached));
+        }
+        for (entry, (record, pages)) in kept {
+            assert_eq!(kv.cache_refs(pages[0]), 1);
+            records.unshare(entry, &record);
+            kv.unshare(entry, &pages);
+            records.recycle_after_epoch(record, 0);
+            kv.recycle_after_epoch(pages, 0);
+            records.retire_through(0);
+            kv.retire_through(0);
+        }
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.pool().held_by(&STORE), 0);
+        assert_eq!(shared.pool().free_chunks(), room);
+    }
 
     #[test]
     fn vm_suspend_alloc_beyond_capacity_maps_credits_safely() {
@@ -1301,10 +1329,10 @@ mod seats_tests {
         let facts = ChunkFacts {
             chunk_bytes: 4096,
             total_chunks: 4,
-            segment_chunks: 1,
+            segment_chunks: 4,
             segments: SegmentFacts {
-                committed: 4,
-                max: 4,
+                committed: 1,
+                max: 1,
                 ..SegmentFacts::default()
             },
             reserved: vec![ReservedRun {
@@ -1328,9 +1356,7 @@ mod seats_tests {
             }],
             ..ChunkFacts::default()
         };
-        let shared = Arc::new(Mutex::new(
-            SharedPool::new(&facts, 256).expect("shared pool"),
-        ));
+        let shared = Arc::new(Mutex::new(SharedPool::new(&facts).expect("shared pool")));
         let list = shared.lock().unwrap().list().expect("list shape");
         let mut pool: super::ShapePool<PhysicalKvPageId> = super::ShapePool::shared(&shared, list);
         let tracker = Arc::new(VmTracker::new(16));
@@ -1363,7 +1389,7 @@ mod seats_tests {
         for &id in &second {
             let credit = pool.credit_ref(id).expect("resident page has credit");
             let slot = sp.slot(list.pool, credit);
-            assert!(sp.pool().physical(slot.chunk).is_some());
+            assert!(sp.pool().chunk_used(slot.chunk) > 0);
         }
         drop(sp);
         for &id in &second {

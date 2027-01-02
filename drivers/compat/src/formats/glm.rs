@@ -5,8 +5,10 @@
 //! forms that do not vary apart ([`Format`], a route's `args`).
 
 use crate::args::Args;
+use crate::request::Still;
+use crate::tools::schema::{arguments, tojson, typed};
 use crate::vision::Vision;
-use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Part, Role, Splits, Thinking};
 use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
 
@@ -58,16 +60,15 @@ pub struct Variant {
 }
 
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
-pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
+pub type See<'a> = dyn FnMut(&Still) -> Result<Span, String> + 'a;
 
-/// What a model's `format` names: the release's template, and whether it
-/// takes pictures.
-const FORMATS: &[(&str, (Format, bool))] = &[
-    ("glm45", (Format::Glm45, false)),
-    ("glm47", (Format::Glm47, false)),
-    ("glm51", (Format::Glm51, false)),
-    ("glm53", (Format::Glm53, false)),
-    ("glm53_flash", (Format::Glm53, true)),
+/// What a model's `format` names.
+const FORMATS: &[(&str, Format)] = &[
+    ("glm45", Format::Glm45),
+    ("glm47", Format::Glm47),
+    ("glm51", Format::Glm51),
+    ("glm53", Format::Glm53),
+    ("glm53_flash", Format::Glm53),
 ];
 
 impl Variant {
@@ -76,28 +77,9 @@ impl Variant {
     /// is refused by name.
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("GLM", model, args)?;
-        let (format, released) = args.format(FORMATS)?;
-        let sees = args.model_flag("vision")?.unwrap_or(released);
-        if sees && !released {
-            return Err(
-                "the model's meta states `vision`, and its format's release takes no pictures"
-                    .into(),
-            );
-        }
-        let mut vision = sees;
-        args.flag("vision", &mut vision)?;
+        let (format, vision) = (args.format(FORMATS)?, args.vision()?);
         args.finish()?;
-        if vision && !sees {
-            return Err(
-                "`args.vision` may only turn off pictures the model takes, and this model \
-                 takes none"
-                    .into(),
-            );
-        }
-        Ok(Self {
-            format,
-            vision: vision.then(Vision::glm53_flash),
-        })
+        Ok(Self { format, vision })
     }
 
     /// Whether the cue leaves the generation inside a thinking block.
@@ -214,7 +196,8 @@ impl Variant {
                 Part::Image(i) if self.vision.is_some() => p.span(see(&m.images[*i])?),
                 // `write` refuses one where the release writes no words for it.
                 Part::Image(_) => p.control(NO_PICTURES),
-                Part::Audio(_) => p,
+                Part::Said(mark, text) => p.push(*mark, text),
+                Part::Audio(_) | Part::Video(_) => p,
             };
         }
         Ok(())
@@ -260,11 +243,9 @@ impl Variant {
         asked: Thinking,
     ) -> Result<(), String> {
         p.control("<|assistant|>");
-        let inline = (m.reasoning.is_empty()).then(|| inline(&m.content));
-        let (reasoning, content) = match inline.flatten() {
+        let (reasoning, content) = match m.inline(Splits::Unstated, THINK_OPEN, THINK_CLOSE) {
             Some((reasoning, content)) => (Some(reasoning), content),
-            None if m.reasoning.is_empty() => (None, m.content.as_str()),
-            None => (Some(m.reasoning.as_str()), m.content.as_str()),
+            None => (m.reasoning.as_deref(), m.content.as_str()),
         };
         // The text of the block, or none where the turn is written without.
         let block = match self.format {
@@ -389,29 +370,6 @@ tool-name ::= {names}"#
     }
 }
 
-/// Reasoning spelled inside the content, and what follows it.
-fn inline(content: &str) -> Option<(&str, &str)> {
-    let (reasoning, _) = content.split_once(THINK_CLOSE)?;
-    let (_, rest) = content.rsplit_once(THINK_CLOSE)?;
-    let reasoning = reasoning
-        .rsplit_once(THINK_OPEN)
-        .map_or(reasoning, |(_, after)| after);
-    Some((reasoning, rest))
-}
-
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
-}
-
 /// A call's name and arguments from between its `<tool_call>` tokens, each
 /// value the text the model wrote ([`typed`] reads it); none where it is no
 /// call.
@@ -431,69 +389,6 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
         rest = after;
     }
     Some((name.to_string(), Value::Object(arguments).to_string()))
-}
-
-/// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
-pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
-    let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
-        return arguments.to_string();
-    };
-    let schema = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let function = tool.get("function").unwrap_or(&tool);
-        (function["name"] == name).then(|| function["parameters"]["properties"].clone())
-    });
-    for (key, value) in &mut arguments {
-        let schema = schema.as_ref().map_or(&Value::Null, |of| &of[key]);
-        if let Some(text) = value.as_str()
-            && !is_string(text, schema)
-            && let Ok(read) = serde_json::from_str(text)
-        {
-            *value = read;
-        }
-    }
-    Value::Object(arguments).to_string()
-}
-
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
-        Value::String(one) => one == kind,
-        Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|of| schema[of].as_array())
-            .flatten()
-            .any(|one| admits(one, kind)),
-    }
-}
-
-/// Whether `text` is a string to its schema: one that allows strings, and
-/// not the `null` of one that allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    admits(schema, "string") && !(text == "null" && admits(schema, "null"))
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
-    }
 }
 
 impl crate::tagged::Family for Variant {
@@ -549,14 +444,14 @@ mod tests {
 
     #[test]
     fn a_route_may_turn_off_the_pictures_a_model_takes_but_never_on() {
-        let flash = json!({"format": "glm53_flash"});
+        let flash = json!({"format": "glm53_flash", "picture": {
+            "frame": {"ceil": {"factor": 28, "min_pixels": 12544, "max_pixels": 6_272_000}},
+            "filter": "bicubic",
+            "span": ["", "<|image|>", ""],
+        }});
         let sees = |model: &Value, args: Value| Variant::stated(model, &args).map(|v| v.vision);
         assert!(sees(&flash, json!({})).unwrap().is_some());
         assert_eq!(sees(&flash, json!({"vision": false})), Ok(None));
-        let built_without = json!({"format": "glm53_flash", "vision": false});
-        assert_eq!(sees(&built_without, json!({})), Ok(None));
-        let why = sees(&built_without, json!({"vision": true})).unwrap_err();
-        assert!(why.contains("takes none"), "{why}");
         let glm53 = json!({"format": "glm53"});
         assert_eq!(sees(&glm53, json!({})), Ok(None));
         let why = sees(&glm53, json!({"vision": true})).unwrap_err();

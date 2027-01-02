@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use poem::Platform;
 use poem::star::{Program, Source};
 use poem_compiler::catalog::Deployment;
-use poem_compiler::identify::identify_entry;
+use poem_compiler::identify::args_told;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
@@ -84,18 +84,9 @@ fn requantized((entry, args): (&str, &[&str]), src: &ztensor::Source) -> Option<
 
 #[test]
 fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
-    for (gate_bits, size) in [(4, "a3b"), (8, "3p6_35b_a3b")] {
+    for gate_bits in [4, 8] {
         let dir = scratch(gate_bits);
-        let mut template = "loop.index0 > ns.last_query_index".to_string();
-        if gate_bits == 8 {
-            template.push_str(" args_value | string if args_value is string");
-        }
-        let src = synthetic(&dir, &mlx_checkpoint(gate_bits))
-            .with_attribute("chat_template", template.into());
-        let metadata = checkpoint::file::zt::describe(&src).unwrap();
-        let family = crate::programs::program("qwen35");
-        let found = identify_entry([("qwen35", family)], &src, &metadata, |_| false).unwrap();
-        assert_eq!(found.served.name, format!("qwen35(size={size})"));
+        let src = synthetic(&dir, &mlx_checkpoint(gate_bits));
         for (entry, args) in [
             ("qwen35.poem", &["size=a3b"][..]),
             ("qwen35.poem", &["size=3p6_35b_a3b"][..]),
@@ -108,6 +99,39 @@ fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Ornith 1.5's sizes are Qwen 3.5's in all but what they learned: a release is
+/// one by the turn its own template writes, and a copy of Qwen 3.5 whose
+/// template was changed is none.
+#[test]
+fn a_release_is_ornith_s_by_the_turn_its_template_writes() {
+    const TURN: &str = "reasoning_content|trim %}\n        {{- '<|im_start|>'";
+    let dir = scratch(99);
+    let tensors = mlx_checkpoint(4);
+    let family = crate::programs::program("qwen35");
+    for (template, ornith) in [
+        (TURN, true),
+        ("loop.index0 > ns.last_query_index", false),
+        ("another's words", false),
+    ] {
+        let src = synthetic(&dir, &tensors).with_attribute("chat_template", template.into());
+        let metadata = checkpoint::file::zt::describe(&src).unwrap();
+        let told = args_told(
+            "qwen35",
+            &family,
+            &src,
+            &metadata,
+            false,
+            |_| false,
+            |_| false,
+        );
+        let told = told.ok().flatten();
+        let size = told.as_ref().and_then(|args| args.get("size"));
+        let ornith_s = poem::Arg::Str("ornith1p5_35b_a3b".into());
+        assert_eq!(size == Some(&ornith_s), ornith, "{template}: {size:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn bytes_of(leaf: Leaf) -> u64 {

@@ -34,8 +34,6 @@ pub const DS_ROW: u32 = 584;
 pub const DS_DATA: u32 = 576;
 /// The scale bytes of a position: seven ue8m0 exponents and a pad.
 pub const DS_SCALES: u32 = 8;
-/// The dims stored as e4m3 codes (the rest, the rotated ones, as bf16).
-pub const DS_NOPE: u32 = 448;
 
 const HEADS: u32 = 64;
 const GROUP: u32 = 16;
@@ -146,12 +144,6 @@ fn entry_row(pool: &KvPool) -> i64 {
 #[must_use]
 pub fn quantized_rows(pool: &KvPool) -> bool {
     rows_packed(pool).is_some()
-}
-
-/// Whether `pool` holds V4's fp8 rows: a u8 plane [`DS_ROW`] wide.
-#[must_use]
-pub fn fp8_ds(pool: &KvPool) -> bool {
-    rows_of(pool) == Some(Rows::Ds)
 }
 
 fn plain_bf16(pool: &KvPool) -> bool {
@@ -293,13 +285,7 @@ impl TurnArgs {
         let dim = i32::try_from(t.dim).unwrap_or(0);
         let (factor, low, high) = match t.yarn {
             Some(y) => {
-                let (low, high) = crate::kernels_cuda::elemwise::rope::ramp_bounds(
-                    dim,
-                    t.theta,
-                    y.beta_fast,
-                    y.beta_slow,
-                    i32::try_from(y.original_max_position).unwrap_or(i32::MAX),
-                );
+                let (low, high) = y.ramp(t.dim, t.theta);
                 (y.factor, low, high)
             }
             None => (1.0, 0.0, 0.0),

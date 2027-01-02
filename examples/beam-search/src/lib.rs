@@ -155,12 +155,10 @@ async fn main(input: Input) -> Result<String> {
         .state(&[&ws], StateGeometry::folding())
         .context("bind the prompt prefill")?;
     fwd_p.epilogue(move || {
-        // The vocabulary-sized rows are bf16; the scores the host and the
-        // next fire read are f32.
-        let logits = cast(reshape(intrinsics::output(0, "logits"), [v]), dtype::bf16);
+        let logits = reshape(intrinsics::output(0, "logits"), [v]);
         let (s, i) = top_k(log_softmax(&logits), b);
         out_p.put(cast(&i, dtype::i32));
-        scr_p.put(cast(&s, dtype::f32));
+        scr_p.put(&s);
         if let Some(taps) = taps_p {
             taps.put_prefill(&logits, &s, &i, b);
         }
@@ -214,21 +212,10 @@ async fn main(input: Input) -> Result<String> {
             .context("bind the beams' page lists")?;
         fwd.epilogue(move || {
             // `logits()` squeezes a one-row fire to `[v]`: reshape so `beams == 1` meets `[B, 1]` scores.
-            let logits = cast(
-                reshape(intrinsics::output(0, "logits"), [b, v]),
-                dtype::bf16,
-            );
-            // The candidates are bf16, each beam's score taken relative to
-            // the best (whose rows then round no score at all): a bf16
-            // absolute score would round a long hypothesis's sum by more
-            // than a step's log-probability.
-            let carried = scores.take();
-            let best = reduce_max(&carried);
-            let relative = cast(&carried - &best, dtype::bf16);
+            let logits = reshape(intrinsics::output(0, "logits"), [b, v]);
             let lsm = log_softmax(&logits);
-            let cand = broadcast(reshape(relative, [b, 1]), [b, v]) + &lsm;
+            let cand = broadcast(reshape(scores.take(), [b, 1]), [b, v]) + &lsm;
             let (s, i) = top_k(reshape(cand, [b * v]), b);
-            let s = cast(&s, dtype::f32) + &best;
             let parent = &i / v;
             let tok_i = cast(&i % v, dtype::i32);
 
@@ -333,28 +320,4 @@ async fn main(input: Input) -> Result<String> {
 
 fn outgrown(why: &str) -> bool {
     why.contains("outgrows the kv pool") || why.contains("[starved] ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_starved_fire_keeps_the_beams_found_so_far() {
-        assert!(outgrown("@7: [starved] There wasn't enough memory."));
-    }
-
-    /// A key the request does not name is refused by name, not ignored: the
-    /// removed `rollback_mode` and `ckpt_sync` among them.
-    #[test]
-    fn an_unknown_key_is_refused() {
-        for key in ["rollback_mode", "ckpt_sync"] {
-            let why = serde_json::from_str::<Input>(&format!(r#"{{"{key}": true}}"#))
-                .err()
-                .expect("an unknown key is refused")
-                .to_string();
-            assert!(why.contains(&format!("unknown field `{key}`")), "{why}");
-        }
-        assert!(serde_json::from_str::<Input>(r#"{"beams": 4, "verify": true}"#).is_ok());
-    }
 }

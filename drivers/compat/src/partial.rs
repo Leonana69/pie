@@ -257,7 +257,7 @@ mod tests {
             (&done["image_index"], &done["b64_json"]),
             (&json!(1), &json!("eA=="))
         );
-        let error = ApiError::openai("too large", Some("size")).stating("code", "size_too_large");
-        assert_eq!(failed(&error)["error"]["code"], "size_too_large");
+        let error = ApiError::openai("too large", Some("size"));
+        assert_eq!(failed(&error)["error"]["param"], "size");
     }
 }

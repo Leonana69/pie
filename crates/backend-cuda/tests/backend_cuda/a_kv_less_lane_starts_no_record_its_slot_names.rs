@@ -4,6 +4,7 @@
 //! leaves the seated lane's recurrent state as the step found it: the
 //! seated lane's decode answers what the same decode answers alone.
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
 use backend_cuda::serve::StepView;
@@ -13,8 +14,6 @@ use poem::star::{Program, Source};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
 use poem_compiler::testing;
-
-use crate::common_encoder::{Weights, contract_for};
 
 const VOCAB: u32 = 64;
 const PROMPT: u32 = 12;
@@ -30,10 +29,10 @@ fn trace() -> poem::Trace {
 def forward(s, inputs):
     switch("reading", ["text", "float"])
     text = inputs.on(fact.switch("reading", "text"))
-    heard = ops.ssm.causal_conv1d(s.embed(text.tokens()), s.conv, text.state(s.state), 4)
-    output("logits", ops.linear.lm_head(ops.gather.rows(heard, text.readout_rows()), s.head))
+    heard = ops.ssm.causal_conv1d(s.embed(text.tokens()), s.conv, s.state, 4)
+    output("logits", ops.linear.lm_head(heard.read(), s.head))
     float = inputs.on(fact.switch("reading", "float"))
-    rows = ops.gather.rows(s.embed(float.tokens()), float.readout_rows())
+    rows = s.embed(float.tokens()).read()
     output("float", ops.linear.lm_head(rows, s.head))
 
 def model():
@@ -80,6 +79,7 @@ fn fire(shell: &mut Shell, lanes: &[Seated<'_>]) -> Vec<Vec<f32>> {
         shell,
         StepView {
             lanes,
+            cleared: engine::fire::TOP_RUNG,
             attachments: &[],
             media: &[],
             voxels: &[],

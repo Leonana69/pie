@@ -4,6 +4,16 @@
 use super::stage::Form;
 use super::*;
 
+/// A form the walk's lanes fire: what a request asks beside its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct WalkForm {
+    drafts: bool,
+    scores: bool,
+    adapted: bool,
+    /// Its switches, by their set's index.
+    switches: usize,
+}
+
 impl Shell {
     /// What the runtime's host cover depends on here
     /// (`engine::Engine::cover_fingerprint`): the device and its OS release
@@ -69,8 +79,9 @@ impl Shell {
     /// budgets, the paging, the step set the walk fires, what routes among
     /// the kernels ([`routing`]), the compiled plan (its regions and copies
     /// are priced by the device's measured rates, which no decision states),
-    /// the weight caches, and whether the load splits work with the
-    /// Neural Engine or checks for NaN. A later boot with the same key builds
+    /// the weights streamed and whether the engine fills their slots itself,
+    /// and whether the load splits work with the Neural Engine or checks for
+    /// NaN. A later boot with the same key builds
     /// the same keys; any change and it walks again.
     #[must_use]
     pub fn pipeline_cache_key(&self, steps: &engine::StepShapes) -> String {
@@ -98,18 +109,11 @@ impl Shell {
             .unwrap_or_default();
         let trace = fnv(format!("{:?}", self.trace).as_bytes());
         let paging = self.paging();
-        let mut tables = Vec::new();
-        for cache in self.pools.weight_caches() {
-            let planes: Vec<_> = cache
-                .shape
-                .planes
-                .iter()
-                .map(|p| (p.param, p.pieces, p.piece_rows, p.counts))
-                .collect();
-            tables.push((cache.shape.id, cache.shape.kind, cache.ringed(), planes));
-        }
+        let caches: Vec<_> = (self.pools.weight_caches().iter())
+            .map(|cache| (&cache.shape, cache.ringed()))
+            .collect();
         let shape = format!(
-            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{tables:?}|ane {} nan {}",
+            "{:?}|{:?}|{}:{}:{}|{steps:?}|{}|{:016x}|{caches:?}|ane {} nan {}",
             self.arena.rung_tokens(),
             self.budgets.tokens,
             paging.page_size,
@@ -184,7 +188,7 @@ impl Shell {
         self.pipelines.save_archive(path)
     }
 
-    /// Seals the pipelines built ([`Shell::warm_pipelines`]), with every
+    /// Seals the pipelines built ([`Shell::warm_pipelines_over`]), with every
     /// fixed pipeline beside them (`crate::kernels_metal::runtime::fixed_pipelines`:
     /// a beam group's head step and copies, and on a load buffering
     /// recurrent rows its row copies, carried scans and the prompt scans
@@ -239,6 +243,13 @@ impl Shell {
         })
     }
 
+    /// The adapter the walk's lane of `word` names: one where its class is
+    /// corrected, any, for a dry fire reads no plane of it.
+    fn walked_adapter(&self, word: u64) -> Option<u32> {
+        let class = self.compiled.classes.class_of(word)?;
+        self.corrected.contains(class).then_some(0)
+    }
+
     /// Fires refused for an unbuilt pipeline since the last call.
     pub fn take_unbuilt_pipelines(&self) -> u64 {
         self.pipelines.take_unbuilt()
@@ -256,31 +267,6 @@ impl Shell {
         self.weights_read.take()
     }
 
-    /// The step set the runtime's builder forms over this load
-    /// ([`engine::StepShapes::of`] of [`engine::StepRules::runtime`] over the
-    /// load's own facts), for a walk the load request did not hand one.
-    #[must_use]
-    pub fn step_shapes(&self) -> engine::StepShapes {
-        engine::StepShapes::of(
-            &engine::StepRules::runtime(),
-            &engine::StepFacts::of(
-                &self.pool_chunk_facts(),
-                self.budgets.tokens.max_lanes,
-                self.budgets.tokens.max_tokens,
-                u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budgets.tokens))
-                    .unwrap_or(u32::MAX),
-                engine::Attachments::default(),
-            ),
-        )
-    }
-
-    /// [`Shell::warm_pipelines_over`] the runtime's set over this load
-    /// ([`Shell::step_shapes`]).
-    pub fn warm_pipelines(&mut self) -> Result<(u32, u64)> {
-        let steps = self.step_shapes();
-        self.warm_pipelines_over(&steps)
-    }
-
     /// Builds, before ready, every pipeline a step of `steps` dispatches:
     /// each shape in the set's order, smallest first, at
     /// its rung, under its treatment's verbs, at the rows its span reaches
@@ -292,6 +278,7 @@ impl Shell {
     /// refused). Metal records no bodies: every shape is walked, none eager.
     pub fn warm_pipelines_over(&mut self, steps: &engine::StepShapes) -> Result<(u32, u64)> {
         use engine::frame::Shell as FrameShell;
+        self.device.says_compiling();
         let before = self.pipelines.compiled();
         // As few lanes as hold a fire's rows, from seat 0: a fire's matmul
         // tiles follow its rows, its attention one row a lane (a one-row
@@ -306,7 +293,8 @@ impl Shell {
         // The forms the walk fires, from the plan: every word a request
         // reaches that serving arms (a plain one, a drafter's verify: plain
         // but for reading its pass's drafts, and one capturing its
-        // attention scores, alone or with drafts), at each rung's prompt
+        // attention scores, alone or with drafts; on a load an adapter
+        // corrects, each of them corrected too), at each rung's prompt
         // and at one row; and on a model serving rs verbs, each under every
         // verb a lane takes (a fold, a buffer folding nothing, a buffer
         // replaying what it held and folding it), so its verify and drain
@@ -316,7 +304,8 @@ impl Shell {
         // A form's switches (a drafted block's lanes, say) are one of the
         // sets the plan's requests state, named by their index.
         let mut switch_sets: Vec<Vec<(String, String)>> = Vec::new();
-        let mut forms: Vec<(bool, bool, usize)> = facts
+        let adapts = !self.corrected.is_empty();
+        let mut forms: Vec<WalkForm> = facts
             .requests()
             .iter()
             .filter(|request| {
@@ -324,6 +313,7 @@ impl Shell {
                     == usize::from(request.query_len() != 1)
                         + usize::from(request.drafts())
                         + usize::from(request.captures_scores())
+                        + usize::from(adapts && request.has_adapter())
                         + request.switches().len()
             })
             .map(|request| {
@@ -336,24 +326,41 @@ impl Shell {
                         switch_sets.push(set);
                         switch_sets.len() - 1
                     });
-                (request.drafts(), request.captures_scores(), at)
+                WalkForm {
+                    drafts: request.drafts(),
+                    scores: request.captures_scores(),
+                    adapted: request.has_adapter(),
+                    switches: at,
+                }
             })
             // A scored form needs the load's capture seat (its `attn.scores`
             // outputs): a pipeline stage ahead of the last holds score ops of
             // its layers but no outputs, so it arms none.
-            .filter(|&(_, scores, _)| !scores || self.capture.is_some())
+            .filter(|form| !form.scores || self.capture.is_some())
             .collect();
         forms.sort_unstable();
         forms.dedup();
-        let word = |rows: u32, (drafts, scores, switches): (bool, bool, usize)| {
-            let request = switch_sets[switches].iter().fold(
+        let word = |rows: u32, form: WalkForm| {
+            let request = switch_sets[form.switches].iter().fold(
                 poem::Request::new(rows, false)
-                    .drafting(drafts)
-                    .capturing_scores(scores),
+                    .drafting(form.drafts)
+                    .capturing_scores(form.scores)
+                    .adapted(form.adapted),
                 |request, (name, value)| request.switched(name, value),
             );
             facts.word(&request)
         };
+        // Forms whose lanes run the same ops fire the same kernels: of a
+        // program's sets of switches (its readings beside each slot and
+        // layer a request may name), most state a switch their reading
+        // never asks for, and one of each class is walked.
+        let classes = &self.compiled.classes;
+        let class = |word: u64| classes.class_of(word & classes.mask).ok_or(word);
+        let mut walked_forms = std::collections::HashSet::new();
+        forms.retain(|&form| {
+            let runs = [1, 2].map(|rows| class(word(rows, form)));
+            walked_forms.insert((form.drafts, form.scores, form.adapted, runs))
+        });
         // The walk's lanes name slot refs, as the runtime's do: each shape's
         // first slot past the engine's tables run (the null chunk and the
         // tables, chunks 0..1+tables, are no slot's), inside the pool
@@ -366,11 +373,21 @@ impl Shell {
             shape.map_or(0, |s| s.per_chunk * past_tables)
         };
         let page_size = self.paging().page_size.max(1);
-        // A lane holds one previous row at most and a fire brings at most its token budget.
+        // A lane's page list reaches the rows it holds and those a fire
+        // brings, not the context: each fire of the walk writes it anew.
         let held = 1u32;
         let reach = context.min(self.budgets.tokens.max_tokens.saturating_add(held));
         let kv_pages = vec![first(layout.list); reach.div_ceil(page_size) as usize];
         let record = vec![first(layout.fixed); layout.pieces as usize];
+        let windows: Vec<Vec<u32>> = layout
+            .window_lists()
+            .map(|window| {
+                vec![
+                    window.slots.per_chunk * past_tables;
+                    reach.div_ceil(window.tokens.max(1)) as usize
+                ]
+            })
+            .collect();
         let verbs: Vec<(engine::fire::RsVerb, u32)> = if self.serves_rs_verbs() {
             let per = layout.rs_tokens.max(1);
             let rs_ref = first(layout.rs);
@@ -453,16 +470,10 @@ impl Shell {
         // out, the fewest lanes, form, verb), a prompt of one row the decode
         // forms.
         #[allow(clippy::type_complexity)]
-        let mut fired: std::collections::HashSet<(
-            u32,
-            u32,
-            u32,
-            u32,
-            (bool, bool, usize),
-            usize,
-        )> = std::collections::HashSet::new();
+        let mut fired: std::collections::HashSet<(u32, u32, u32, u32, WalkForm, usize)> =
+            std::collections::HashSet::new();
         #[allow(clippy::type_complexity)]
-        let mut plan: Vec<(u32, u32, u32, u32, (bool, bool, usize), usize)> = Vec::new();
+        let mut plan: Vec<(u32, u32, u32, u32, WalkForm, usize)> = Vec::new();
         for shape in &steps.shapes {
             // The arena's rung the shape runs at: its own, or the
             // narrowest past it (a lattice's last rung is one fire's tokens).
@@ -510,7 +521,7 @@ impl Shell {
                 let reads = reads.min(rows);
                 for &form in forms
                     .iter()
-                    .filter(|(_, scores, _)| !scores || octaves.contains(&rung))
+                    .filter(|form| !form.scores || octaves.contains(&rung))
                 {
                     if self.fed(word(rows, form)) {
                         continue;
@@ -542,7 +553,7 @@ impl Shell {
                 continue;
             };
             for &form in &forms {
-                if form.1 && !octaves.contains(&rung) || self.fed(word(2, form)) {
+                if form.scores && !octaves.contains(&rung) || self.fed(word(2, form)) {
                     continue;
                 }
                 for &verb in &treatments {
@@ -582,6 +593,27 @@ impl Shell {
                 }
             }
         }
+        // Each beside every set of the plan's switches a picture's lane may
+        // state; a reading a guest input feeds is not walked.
+        let pictures: Vec<((u32, u32), u64)> = pictures
+            .into_iter()
+            .flat_map(|(rung, patches)| {
+                let words: std::collections::BTreeSet<u64> = switch_sets
+                    .iter()
+                    .flat_map(|set| [(set, false), (set, adapts)])
+                    .map(|(set, adapted)| {
+                        let request = poem::Request::new(patches / fold, false)
+                            .with_media(true)
+                            .adapted(adapted);
+                        facts.word(&set.iter().fold(request, |request, (name, value)| {
+                            request.switched(name, value)
+                        }))
+                    })
+                    .filter(|&word| !self.fed(word))
+                    .collect();
+                words.into_iter().map(move |word| ((rung, patches), word))
+            })
+            .collect();
         // The rows one fire reads logits for at most: a tier past it is no
         // step's.
         let readouts = u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budgets.tokens))
@@ -596,7 +628,6 @@ impl Shell {
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, lanes, form, verb) in plan {
-                let (drafts, _, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
                 let most = context.saturating_sub(held).max(1);
                 let rows = rows
@@ -609,7 +640,7 @@ impl Shell {
                 let part = |total: u32, at: u32| total / lanes + u32::from(at < total % lanes);
                 // A draft head takes a token and its trunk logits at each
                 // position. The speculative pass reads every row.
-                if drafts && reads != rows {
+                if form.drafts && reads != rows {
                     continue;
                 }
                 if self.rung != rung {
@@ -626,17 +657,20 @@ impl Shell {
                     .zip(&tails)
                     .map(|(at, tail)| {
                         let rows = part(rows, at);
+                        let word = word(rows, form);
                         Seated {
+                            adapter: self.walked_adapter(word),
                             replay_stated: None,
                             held: Some(held),
                             rs: verb,
                             refs: true,
                             pages: &kv_pages,
                             record: (!record.is_empty()).then_some(&record[..]),
+                            windows: &windows,
                             readout: (tail.len() > 1).then_some(&tail[..]),
                             ..Seated::of(Lane {
                                 slot: at,
-                                word: word(rows, form),
+                                word,
                                 tokens: &tokens[..rows as usize],
                             })
                         }
@@ -675,13 +709,12 @@ impl Shell {
             }
             // The text fires' matmul shapes.
             shapes = crate::kernels_metal::linear::gemm::record_shapes(true);
-            for (rung, patches) in &pictures {
-                let (rung, patches) = (*rung, *patches);
+            for ((rung, patches), form) in &pictures {
+                let (rung, patches, form) = (*rung, *patches, *form);
                 if self.rung != rung {
                     self.set_rung(self.rung, rung)?;
                 }
                 let rows = patches / fold;
-                let form = facts.word(&poem::Request::new(rows, false).with_media(true));
                 let tokens = vec![0u32; rows as usize];
                 let payload = vec![0u8; patches as usize * row_bytes];
                 let routes: Vec<i32> = (0..patches)
@@ -714,12 +747,14 @@ impl Shell {
                     places: &[],
                 }];
                 let lane = [Seated {
+                    adapter: self.walked_adapter(form),
                     replay_stated: None,
                     held: Some(0),
                     rs: &verbs[0].0,
                     refs: true,
                     pages: &kv_pages,
                     record: (!record.is_empty()).then_some(&record[..]),
+                    windows: &windows,
                     ..Seated::of(Lane {
                         slot: 0,
                         word: form,

@@ -1,10 +1,7 @@
-#![cfg(target_vendor = "apple")]
-
 //! A weight no walk reads, taken from where it lies in the serving file, is
 //! checked against the file's digests at load: one changed byte refuses the
 //! load by the weight's name, a dense weight mapped and a table seated.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use checkpoint::file::emit::{self, Object};
@@ -40,7 +37,7 @@ fn write(path: &Path) {
     emit::write(
         path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &[leaf("embed", &raw), leaf("proj", &other)],
         |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -50,10 +47,9 @@ fn write(path: &Path) {
 
 #[test]
 fn a_damaged_weight_read_where_it_lies_is_refused() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-damaged-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let load = |damaged: Option<&str>| {
@@ -75,7 +71,6 @@ fn a_damaged_weight_read_where_it_lies_is_refused() {
                     max_lanes: 1,
                     max_tokens: 16,
                     buckets: vec![16],
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),

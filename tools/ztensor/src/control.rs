@@ -1,26 +1,28 @@
-//! A ControlNet for a diffusion model, imported: the release its makers
-//! wrote, landed as the weights of one of the model's slots
-//! (`program(..., slots = ...)`), each by its name within the slot. The
-//! family's importer reads it (`controls(b, s, m)`), so what is laid while the
-//! model is served is what an import beside the model's own weights would be.
+//! A ControlNet for a diffusion model, told from its weights: a plain one and a
+//! union are laid in the slots `control` of a model (`models/lib/control.poem`),
+//! and what else draws by a picture is refused by what it is.
 
 use std::collections::HashSet;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 
-use checkpoint::contract::ModelContract;
-use checkpoint::file::serve::{CONTROL_KEY, CONTROL_KINDS_KEY};
 use checkpoint::file::{Metadata, RawTensor};
-use poem::star::{Knobs, Program};
-use poem::{Arg, Args};
+use poem::Arg;
+use poem::star::Program;
 
-use crate::import::{ImportOptions, Outcome, Source, SpecTarget};
-use crate::slot;
+use crate::slot::Kind;
 
-const KIND: slot::Kind = slot::Kind {
+pub const KIND: Kind = Kind {
+    name: "control",
     one: "a ControlNet",
     none: "no ControlNet",
-    key: CONTROL_KEY,
+    with: None,
+    alike: false,
+    opens: |_| Arg::Int(1),
+    is: is_control,
+    plain,
+    made_for,
+    reads: kinds,
 };
 
 /// Where the file a ControlNet's makers' code writes keeps its weights.
@@ -74,7 +76,7 @@ fn first(metadata: &Metadata) -> Option<&RawTensor> {
 
 /// Whether what `metadata` describes is a ControlNet by itself, or one of its
 /// kind: no model beside it.
-pub fn is_control(metadata: &Metadata) -> bool {
+fn is_control(metadata: &Metadata) -> bool {
     let names: HashSet<&str> = metadata.weights().map(|raw| raw.name.as_str()).collect();
     // (a ControlNet has no way up: a U-Net beside it does)
     let model = names.iter().any(|name| {
@@ -85,15 +87,8 @@ pub fn is_control(metadata: &Metadata) -> bool {
     !model && (first(metadata).is_some() || other_kind(metadata).is_some())
 }
 
-/// The program of `entry` served under one ControlNet.
-fn opened(entry: &str, args: &Args, importer: Option<&std::path::Path>) -> Result<Program> {
-    let mut args = args.clone();
-    args.set("controls", Arg::Int(1));
-    runtime::catalog::open_entry(entry, &args, importer).map_err(|why| anyhow!("{}", why.0))
-}
-
 /// The family that reads prompts `width` wide, as a person knows it.
-fn family(width: u64) -> String {
+pub fn family(width: u64) -> String {
     match width {
         768 => "Stable Diffusion 1.5".to_string(),
         1024 => "Stable Diffusion 2".to_string(),
@@ -147,129 +142,4 @@ fn kinds(program: &Program, metadata: &Metadata) -> Result<Vec<String>> {
         .collect();
     kinds.sort();
     Ok(kinds.into_iter().map(|(_, kind)| kind.clone()).collect())
-}
-
-/// A ControlNet as an import reads it.
-struct Read {
-    /// The program it is of, by its stem.
-    arch: String,
-    slot: String,
-    contract: ModelContract,
-    /// The kinds of picture a union draws by; none of a plain one.
-    kinds: Vec<String>,
-}
-
-/// What the ControlNet `opened`, described by `metadata`, is: the family it
-/// was made for, and the entry an import takes it for and the kinds of picture
-/// a union draws by, or why it takes it for none.
-pub fn told(
-    opened: &ztensor::Source,
-    metadata: &Metadata,
-) -> (Option<String>, Result<(String, Vec<String>)>) {
-    let fits = plain(metadata)
-        .and_then(|()| read(None, opened, metadata))
-        .map(|read| (format!("{}.poem", read.arch), read.kinds));
-    (made_for(metadata), fits)
-}
-
-/// The program `source` is a ControlNet of, by its stem, and how it is read:
-/// the one `spec` names, else the one installed that reads all of it.
-fn read(spec: Option<&SpecTarget>, source: &ztensor::Source, metadata: &Metadata) -> Result<Read> {
-    let made_for = made_for(metadata).unwrap_or_else(|| "another model".to_string());
-    let named = |program: &Program| {
-        let stem = std::path::Path::new(program.entry()).file_stem();
-        (stem.and_then(|stem| stem.to_str()))
-            .unwrap_or(program.entry())
-            .to_string()
-    };
-    let of = |program: &Program| -> Result<Option<Read>> {
-        let contract = program
-            .import_slot(source, "controls", &Knobs::default())
-            .map_err(|why| anyhow!("{why}"))?;
-        let Some((slot, contract)) = (program.slots().into_iter().next()).zip(contract) else {
-            return Ok(None);
-        };
-        Ok(Some(Read {
-            arch: named(program),
-            slot,
-            contract,
-            kinds: kinds(program, metadata)?,
-        }))
-    };
-    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
-    let entries = runtime::catalog::control_entries();
-    if let Some(spec) = spec {
-        let program = opened(&spec.arch.file, &spec.arch.args, spec.importer.as_deref())
-            .with_context(|| format!("it is a ControlNet, and `{}` takes none", spec.arch.file))?;
-        return of(&program)
-            .with_context(|| format!("it is made for {made_for}"))?
-            .ok_or_else(|| {
-                anyhow!(
-                    "it is a ControlNet, and pie reads none for `{}`, only for: {}",
-                    spec.arch.file,
-                    entries.join(", ")
-                )
-            });
-    }
-    let mut misread = Vec::new();
-    for entry in &entries {
-        let program = opened(entry, &Args::new(), None)?;
-        match of(&program) {
-            Ok(Some(read)) => return Ok(read),
-            Ok(None) => {}
-            Err(why) => misread.push(format!("`{entry}`: {why:#}")),
-        }
-    }
-    bail!(
-        "it is a ControlNet made for {made_for}, and no model installed reads it: {}",
-        misread.join("; ")
-    )
-}
-
-/// Imports `source`, opened as `opened` and described by `metadata`.
-pub fn import(
-    args: &ImportOptions,
-    spec: Option<&SpecTarget>,
-    source: &Source,
-    opened: &ztensor::Source,
-    metadata: &Metadata,
-) -> Result<Outcome> {
-    let at = crate::ui::short_path(&source.path);
-    slot::takes(args, &KIND).with_context(|| at.clone())?;
-    plain(metadata).with_context(|| at.clone())?;
-    let started = std::time::Instant::now();
-    let Read {
-        arch,
-        slot,
-        contract,
-        kinds,
-    } = read(spec, opened, metadata).with_context(|| at.clone())?;
-
-    let out = slot::place(args, source, &KIND)?;
-    let to = crate::ui::short_path(&out);
-    let what = match kinds.is_empty() {
-        true => format!("{} — a ControlNet of `{arch}`", source.name),
-        false => format!(
-            "{} — a union ControlNet of `{arch}` (its `kind` {})",
-            source.name,
-            kinds.join(", ")
-        ),
-    };
-    if args.dry_run {
-        return Ok(Outcome::noop(format!(
-            "dry run: would import {what} to {to}"
-        )));
-    }
-
-    let named = kinds.join(",");
-    let mut marks = vec![(KIND.key, arch.as_str())];
-    if !kinds.is_empty() {
-        marks.push((CONTROL_KINDS_KEY, &named));
-    }
-    let bytes = slot::write(source, metadata, (&slot, &contract), &out, &marks)?;
-    Ok(Outcome::did(format!(
-        "imported {what}, {} in {} → {to}",
-        crate::ui::bytes(bytes),
-        crate::ui::duration(started.elapsed()),
-    )))
 }

@@ -5,6 +5,8 @@
 # upscalers people trained since are written.
 
 load("../../models/lib/upscale.poem", "DEPTHS")
+load("./codec.poem", "read_conv")
+load("./staged.poem", "via")
 
 def _under(first):
     """What the names of a file that holds the weight `first` start with."""
@@ -32,27 +34,36 @@ def _names(depth):
         last = "model.10",
     )
 
-def read_upscaler(reads, held):
-    """The weights of the one of `held` (`upscalers`) that is as deep as the
-    file at hand."""
-    first = _names(0).dense
-    depths = [name for name in DEPTHS if has(first(DEPTHS[name] - 1, 0, 0) + ".weight") and not has(first(DEPTHS[name], 0, 0) + ".weight")]
-    if not depths:
-        fail("an upscaler is {} blocks deep".format(" or ".join([str(n) for n in DEPTHS.values()])))
-    net, names = getattr(held, depths[0]), _names(DEPTHS[depths[0]])
+def _depth():
+    """The name in `DEPTHS` of how deep the file at hand is; `None` where it is
+    none of those."""
+    first = lambda b: _names(0).dense(b, 0, 0) + ".weight"
+    for name, blocks in DEPTHS.items():
+        if has(first(blocks - 1)) and not has(first(blocks)):
+            return name
+    return None
 
-    def conv(cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, stem + ".bias")
-
-    conv(net.conv_first, names.first)
+def _read(reads, held):
+    """The weights of the one of `held` (`upscalers`) that is as deep as the file
+    at hand."""
+    depth = _depth()
+    net, names = getattr(held, depth), _names(DEPTHS[depth])
+    read_conv(reads, net.conv_first, names.first)
     for b, block in enumerate(net.body):
         for d, layers in enumerate(block):
             for c, layer in enumerate(layers):
-                conv(layer, names.dense(b, d, c))
-    conv(net.conv_body, names.body)
+                read_conv(reads, layer, names.dense(b, d, c))
+    read_conv(reads, net.conv_body, names.body)
     for i, up in enumerate(net.conv_up):
-        conv(up, names.up(i))
-    conv(net.conv_hr, names.hr)
-    conv(net.conv_last, names.last)
+        read_conv(reads, up, names.up(i))
+    read_conv(reads, net.conv_hr, names.hr)
+    read_conv(reads, net.conv_last, names.last)
+
+def upscalers(_b, _s, _c):
+    """What the slots of the kind `upscaler` are read from
+    (`slots = {"upscaler": upscalers}`): an ESRGAN, onto the slot of its depth."""
+    return [checkpoint(
+        "hf",
+        recognizes = lambda chk: _depth() != None,
+        extra = via(lambda reads, m: _read(reads, m.upscaler)),
+    )]

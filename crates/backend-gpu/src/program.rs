@@ -6,7 +6,7 @@
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::program::{
     BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, ProgramRegistration,
-    Rebind, RingFacts,
+    RingFacts,
 };
 use eta_compiler::codegen::launch::LaunchPackage;
 
@@ -255,13 +255,6 @@ pub trait Programs<B: Serve>: Default {
         0
     }
 
-    /// Takes guest step call `call`'s pipeline out, so the next bind that
-    /// dispatches it builds it while serving: the control of
-    /// [`Programs::built_serving`].
-    fn forget_step(&mut self, call: u32) {
-        let _ = call;
-    }
-
     /// What an instance of `program` holds in the pool's `Instance` and
     /// `Channel` slots (`Engine::program_facts`).
     fn facts(&self, program: ProgramId, place: &Place<'_, B>) -> Result<ProgramFacts, Refusal>;
@@ -327,11 +320,6 @@ pub trait Programs<B: Serve>: Default {
     /// refuse: an `Err` is a fault.
     fn install_rebind(&mut self, rebound: Self::Rebound) -> Result<(), Refusal>;
 
-    /// Moves an instance's or a channel's tables and cells to the slot
-    /// refs `rebind` names, whose bytes the runtime copied there
-    /// (`Engine::rebind_slots`).
-    fn rebind_slots(&mut self, pools: &Pools<B>, rebind: &Rebind) -> Result<(), Refusal>;
-
     fn close_instance(&mut self, id: InstanceId) -> Result<(), Refusal>;
 
     /// `instance`'s beam group at a fire (`crate::beam`): its resident
@@ -371,6 +359,23 @@ pub trait Programs<B: Serve>: Default {
 
     /// The rows a lane of `instance` folds, where the instance states them.
     fn envelope_fold(&self, instance: InstanceId) -> Result<Option<u32>, Refusal>;
+
+    /// The values the device alone holds of the channels the host reads at a
+    /// fire of `instance` ([`read_at_fire`], and its tokens where `tokens`),
+    /// once every cell its program reads that a pass owes the host landed,
+    /// whichever instance's pass it is.
+    ///
+    /// # Errors
+    ///
+    /// A pass waited for faulted.
+    fn unread(
+        &self,
+        instance: InstanceId,
+        tokens: bool,
+    ) -> Result<Vec<crate::guest::defer::Unread<B>>, Refusal> {
+        let _ = (instance, tokens);
+        Ok(Vec::new())
+    }
 
     /// The class `instance` is bound in; `None` for one the plane holds no
     /// longer.
@@ -701,6 +706,7 @@ pub fn descriptor_ports(
                      value is the cell the guest's own pass takes, and no pass has put one"
                 )));
             }
+            crate::guest::defer::held_here(ring, instance, port)?;
             ring.front()
         };
         read = true;

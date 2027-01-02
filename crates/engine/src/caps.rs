@@ -2,7 +2,7 @@ use eta_ir::registry::{GeometryClass, PortMask};
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::ChunkFacts;
-use crate::transfer::{KvHandle, MemoryDomain};
+use crate::transfer::MemoryDomain;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceFacts {
@@ -107,7 +107,6 @@ pub struct Capabilities {
     pub limits: FireLimits,
     pub ports: PortMask,
     pub geometry: GeometryClass,
-    pub kv_handle: Option<KvHandle>,
     pub media_encode: bool,
 
     #[serde(default)]
@@ -333,7 +332,8 @@ impl MixedLanes {
     }
 }
 
-/// What bounds a guest stage's time on a device: the bound it states on one
+/// How an engine holds a guest stage's values, and what bounds its time on a
+/// device: the bound it states on one
 /// submission, past which the driver faults the submission (and with it
 /// every tenant's fire in it), and the rates its load measured that cost a
 /// stage. The runtime refuses a registration whose stage the rates cost past
@@ -351,6 +351,11 @@ pub struct GuestCost {
     /// (`[rates] elementwise_gbps`).
     #[serde(default)]
     pub elementwise_gbps: Option<f64>,
+    /// The engine states what a stage's values take of the device at each bind
+    /// (`Programs::guest_state`), the ones alive together: the bind is held to
+    /// that. Otherwise a registration is held to all of them, whole.
+    #[serde(default)]
+    pub sizes_stages: bool,
 }
 
 impl Capabilities {

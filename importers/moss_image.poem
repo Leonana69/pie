@@ -1,123 +1,91 @@
-# How a release of MOSS-Image is read onto the program
-# `models/moss_image.poem` makes: OpenMOSS' diffusers pipeline, its DiT under
-# `dit.`, its Qwen 3.5 text encoder under `te.` (transformers'
-# `Qwen3_5Model`, its vision tower passed over) and its VAE, FLUX.2's, under
-# `vae.`. Each weight is read under its canonical name, the path of its field
-# in the model's state. Read against, by its config and every tensor's name
-# and shape:
-#   5b   OpenMOSS-Team/MOSS-Image-SFT, OpenMOSS-Team/MOSS-Image-Base
-# A DiT saved by ComfyUI is read in the release's place, under
-# `model.diffusion_model.`: its blocks' q, k and v are one tensor, and its
-# blocks' projections may be ComfyUI's rotated int8. Alone in its file, it is
-# read with a text encoder as transformers saves the whole model
-# (`te.model.language_model.`) and with the VAE in the release's names.
+# How a release of MOSS-Image is read onto the program `models/moss_image.poem`
+# makes: its pipeline's folder, the DiT, the Qwen3.5 text encoder and the
+# FLUX.2 VAE under `dit.`, `te.` and `vae.`, recognized by the modulation its
+# blocks share. Its text encoder's vision tower, which reads no prompt, is
+# passed over, and so are the rotary bands, which the program works out.
+# A DiT ComfyUI saves is read too, under `dit.model.diffusion_model.`: its
+# blocks' q, k and v are one tensor, and its blocks' projections may be
+# ComfyUI's rotated int8. Alone in its file, it comes with a text encoder as
+# transformers saves the whole model (`te.model.language_model.`).
+# Read against, by its configs and every tensor's name and shape:
+#   5b  OpenMOSS-Team/MOSS-Image-SFT@f972bd4b, OpenMOSS-Team/MOSS-Image-Base@85975793
 
-load("../models/moss_image.poem", "config")
 load("./flux2.poem", "read_vae")
-load("./lib/codec.poem", "convrot_read", "convrot_stored", "told")
-load("./lib/staged.poem", "reads")
-load("./lib/upscale.poem", "read_upscaler")
+load("./lib/codec.poem", "read_tensor", "read_wb")
+load("./lib/comfyui.poem", "read_rows")
+load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "at_least_8_bits", "text_encoder")
+load("./lib/upscale.poem", "upscalers")
 load("./qwen35.poem", "read_safetensors")
 
+# What stands before the names of a DiT ComfyUI saves.
 COMFY = "dit.model.diffusion_model."
 
-def read_dit(reads, d, p, c, rows, fused):
-    """The DiT `d`, its tensors under `p`: its blocks' projections by
-    `rows(legs, name, each)`, the projections `legs` that are `each` rows of
-    the tensor `name` in turn, their q, k and v one tensor where `fused`."""
-    def biased(proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def read_dit(b, d, p, comfy):
+    """The DiT `d`, its tensors under `p`, as ComfyUI saves them where
+    `comfy`."""
+    at = lambda leaf: p + leaf
+    for x, stem in [
+        (d.x_embed, "video_embedder"),
+        (d.context_embed, "text_embedder.proj"),
+        (d.t_embed.linear_1, "time_embedding.0"),
+        (d.t_embed.linear_2, "time_embedding.2"),
+        (d.mod, "shared_block_modulation"),
+        (d.mod_out, "video_head_modulation"),
+    ]:
+        read_wb(b, x, at(stem))
+    read_tensor(b, d.norm_out.w, at("final_norm_video.weight"))
+    read_tensor(b, d.proj_out, at("final_linear_video.weight"))
+    for l, w in enumerate(d.refiner):
+        n = lambda leaf: at("text_embedder.blocks.{}.{}".format(l, leaf))
+        for x, leaf in [(w.qkv, "qkv"), (w.o, "proj"), (w.gate, "ffn_gate"), (w.up, "ffn_up"), (w.down, "ffn_down")]:
+            read_wb(b, x, n(leaf))
+        read_norms(b, w, n)
+    for l, w in enumerate(d.blocks):
+        n = lambda leaf: at("layers.{}.{}".format(l, leaf))
+        attends = [([w.q, w.k, w.v], "qkv")] if comfy else [([w.q], "q"), ([w.k], "k"), ([w.v], "v")]
+        for legs, leaf in attends + [([w.o], "o"), ([w.up_gate], "ffn_up_gate"), ([w.down], "ffn_down")]:
+            read_rows(b, legs, n("proj.{}.weight".format(leaf)))
+        read_norms(b, w, n)
 
-    biased(d.x_embed, p + "video_embedder")
-    biased(d.context_embed, p + "text_embedder.proj")
-    for i, l in enumerate(d.refiner):
-        n = lambda leaf: "{}text_embedder.blocks.{}.{}".format(p, i, leaf)
-        reads.read(l.norm1.w, n("norm1.weight"))
-        biased(l.qkv, n("qkv"))
-        reads.read(l.q_norm.w, n("q_norm.weight"))
-        reads.read(l.k_norm.w, n("k_norm.weight"))
-        biased(l.out, n("proj"))
-        reads.read(l.norm2.w, n("norm2.weight"))
-        biased(l.ffn_gate, n("ffn_gate"))
-        biased(l.ffn_up, n("ffn_up"))
-        biased(l.ffn_down, n("ffn_down"))
-    biased(d.t_embed_1, p + "time_embedding.0")
-    biased(d.t_embed_2, p + "time_embedding.2")
-    biased(d.modulation, p + "shared_block_modulation")
-    for i, l in enumerate(d.blocks):
-        n = lambda leaf: "{}layers.{}.{}.weight".format(p, i, leaf)
-        reads.read(l.norm1.w, n("norm1"))
-        rows([l.out], n("proj.o"), c.dim)
-        if fused:
-            rows([l.q, l.k, l.v], n("proj.qkv"), c.dim)
-        else:
-            for leg, name in [(l.q, "q"), (l.k, "k"), (l.v, "v")]:
-                rows([leg], n("proj." + name), c.dim)
-        reads.read(l.q_norm.w, n("q_norm"))
-        reads.read(l.k_norm.w, n("k_norm"))
-        reads.read(l.norm2.w, n("norm2"))
-        # The up side's rows first, then the gate's.
-        rows([l.ffn_up, l.ffn_gate], n("proj.ffn_up_gate"), c.inter)
-        rows([l.ffn_down], n("proj.ffn_down"), c.dim)
-    reads.read(d.norm_out.w, p + "final_norm_video.weight")
-    biased(d.mod_out, p + "video_head_modulation")
-    reads.read(d.proj_out, p + "final_linear_video.weight")
+def read_norms(b, w, n):
+    for x in ["norm1", "norm2", "q_norm", "k_norm"]:
+        read_tensor(b, getattr(w, x).w, n(x + ".weight"))
 
-def checkpoints_of(c):
-    def rows(b, reads, legs, name, each):
-        """The projections `legs`, `each` rows of the tensor `name` in turn."""
-        if convrot_stored(name):
-            convrot_read(b, reads, legs, name)
-        elif len(legs) == 1:
-            reads.read(legs[0], name)
-        else:
-            for i, w in enumerate(legs):
-                reads.read_over(w, name, lambda e: e.slice(0, i * each, each))
+def layout(p, comfy):
+    def read(b, s):
+        read_dit(b, s.dit, p, comfy)
+        whole = "te.model.language_model."
+        read_safetensors(b, s.te, whole if has(whole + "embed_tokens.weight") else "te.language_model.", None, False)
+        via(lambda reads, s: read_vae(reads, s.vae))(b, s)
 
-    def read(b, m):
-        staged = reads(b)
-        p = COMFY if has(COMFY + "video_embedder.weight") else "dit."
-        by = lambda legs, name, each: rows(b, staged, legs, name, each)
-        read_dit(staged, m.dit, p, c, by, has(p + "layers.0.proj.qkv.weight"))
-        te = "te.model.language_model."
-        read_safetensors(b, m.te, te if has(te + "embed_tokens.weight") else "te.language_model.", None, False)
-        read_vae(staged, m.vae)
+    return checkpoint(
+        "hf",
+        recognizes = lambda checkpoint: has(p + "shared_block_modulation.weight"),
+        extra = read,
+    )
 
-    return [
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda checkpoint: has("dit.shared_block_modulation.weight") or has(COMFY + "shared_block_modulation.weight"),
-            extra = read,
-        ),
-    ]
-
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
+def checkpoints(b, s, _c):
+    """The formats a release is read in."""
+    for passed in ["te.visual.", "te.model.visual.", "dit.rope.", COMFY + "rope."]:
+        b.passes_over(passed)
+    # A DiT saved alone comes with no tokenizer; its text encoder reads Qwen
+    # 3.5's, which pie ships (`importers/tokenizers/qwen35`).
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen35/tokenizer.json"])
-    return checkpoints_of(config(**m.args))
+    return [layout("dit.", False), layout(COMFY, True)]
 
-def upscalers(b, s, m):
-    """An upscaler in a file of its own, as what the model `m` holds in the
-    slot of its depth."""
-    read_upscaler(reads(b), s.upscaler)
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # Its blocks take 8 bits, not 4: at 4 the small characters it writes come
+    # out malformed.
+    return {
+        "dit.blocks.**": at_least_8_bits(target),
+        "dit.refiner.**": compute(target),
+        "te.**": text_encoder(target),
+    }
 
-def loras(b, s, m):
-    """The names a LoRA of the family gives the weights it adds to: the
-    release's own, under what the tools that write LoRAs put before the DiT's
-    (ai-toolkit's and ComfyUI's `diffusion_model.`, diffusers'
-    `transformer.`, kohya's `lora_unet_`, and none for a PEFT adapter of it).
-    A layer that is several of the model's weights is named by the rows each
-    is. A `.` in one stands for kohya's `_` too."""
-    r = reads(b)
+# What is laid in its slots (`models/moss_image.poem`).
+slots = {"upscaler": upscalers}
 
-    def rows(legs, name, each):
-        for i, w in enumerate(legs):
-            part = "" if len(legs) == 1 else "[{}:{}]".format(i * each, (i + 1) * each)
-            r.read(w, name + part)
-
-    for p in ["diffusion_model.", "transformer.", "lora_unet_", ""]:
-        for fused in [False, True]:
-            read_dit(r, s.dit, p, config(**m.args), rows, fused)
+# The file that answers for it.
+serves = "latent.wasm"

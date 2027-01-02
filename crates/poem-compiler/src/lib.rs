@@ -1,3 +1,4 @@
+pub mod ahead;
 pub mod analysis;
 pub mod arena;
 pub mod branch;
@@ -8,9 +9,9 @@ pub mod chunk;
 pub mod compiled;
 pub mod copy;
 pub mod costs;
-pub mod cse;
 pub mod error;
 pub mod expert;
+pub mod frames;
 pub mod fuse;
 #[cfg(feature = "star")]
 pub mod identify;
@@ -23,6 +24,7 @@ pub mod pack;
 mod pq;
 pub mod prefetch;
 pub mod project;
+pub mod reach;
 pub mod regime;
 mod region;
 pub mod rs;
@@ -62,15 +64,13 @@ pub use budget::{
     voxels_within,
 };
 pub use compiled::{
-    AxisPlan, ClassOrder, CompileReport, CompiledModel, EventId, Fallback, FallbackRow,
-    FallbackTable, Lowering, MaterializedView, Phase, Region,
+    AxisPlan, ClassOrder, CompiledModel, EventId, Fallback, FallbackRow, FallbackTable, Lowering,
+    Phase, Region,
 };
 pub use error::{Error, Share, Unrectangled};
 pub use poem_ir::RowAxis;
 pub use pq::PqTree;
 pub use stream::StreamPlan;
-
-pub(crate) const MAX_FACTS: usize = 20;
 
 pub const MAX_CLASSES: usize = u8::MAX as usize + 1;
 
@@ -95,9 +95,8 @@ pub fn compile_axes(
     compile_axes_with_order(trace, budgets, profile, None)
 }
 
-/// [`compile_axes`] under an externally frozen Layer 1 [`ClassOrder`]
-/// ([`layout::freeze_order`]) so heterogeneous pipeline stages keep identical
-/// token row order while computing stage-local [`FallbackTable`]s.
+/// [`compile_axes`] under a [`ClassOrder`] stated from without, its
+/// [`FallbackTable`] computed for it.
 pub fn compile_axes_with_order(
     trace: &Trace,
     budgets: &Budgets,
@@ -133,12 +132,28 @@ fn planned(
     temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order, carves)
 }
 
-fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(), Error> {
-    let budget = &budgets.tokens;
-    let facts = poem_ir::fact_width(trace);
-    if facts > MAX_FACTS {
-        return Err(Error::TooManyFacts { facts });
+/// Whether the class sweep takes the fact words a lane of `trace` may hold: past
+/// them no budget and no device plans it.
+pub fn swept(trace: &Trace) -> Result<(), Error> {
+    let words = poem_ir::fact_word_count(trace);
+    match words > poem_ir::MAX_FACT_WORDS {
+        true => Err(Error::TooManyFactWords { words }),
+        false => Ok(()),
     }
+}
+
+/// [`swept`] of a trace recorded for `platform`, as its load shapes it: CUDA's
+/// parts a recurrent op's one-token rows from the others first
+/// ([`regime::desugar_with_defaults`]), which is a bit more.
+pub fn swept_on(platform: poem::Platform, mut trace: Trace) -> Result<(), Error> {
+    if platform == poem::Platform::Cuda {
+        regime::desugar_with_defaults(&mut trace)?;
+    }
+    swept(&trace)
+}
+
+fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(), Error> {
+    swept(trace)?;
 
     for axis in RowAxis::ALL {
         if let Some(ladder) = budgets.ladder(axis) {
@@ -156,19 +171,6 @@ fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(
         return Err(Error::Profile {
             what: "describes a device with no streaming multiprocessors",
         });
-    }
-
-    if budget.max_adapters > 0 {
-        let has_dynamic_banks = trace
-            .banks
-            .iter()
-            .any(|bank| bank.kind == poem_ir::BankKind::Adapter);
-        if !has_dynamic_banks {
-            return Err(Error::AdapterCapacity {
-                asked: budget.max_adapters,
-                seated: 0,
-            });
-        }
     }
 
     Ok(())
@@ -302,45 +304,6 @@ pub fn fit_voxels_by(
     budgets
 }
 
-/// The widths a narrower carve is worth having at. Tokens and lanes price
-/// apart: a lane reads out whole vocabularies, so few long lanes cost far
-/// less than many short ones, however long.
-const ARENA_RUNG_TOKENS: [u32; 4] = [256, 1024, 4096, u32::MAX];
-const ARENA_RUNG_LANES: [u32; 3] = [16, 64, 256];
-
-/// Carves of `compiled`'s arena for narrower fires, smallest first, each
-/// with the fire it covers. Every carve starts at offset 0, so a smaller one
-/// is a prefix of the store and memory can stop where it ends.
-pub fn arena_ladder(
-    trace: &Trace,
-    budgets: &Budgets,
-    compiled: &CompiledModel,
-) -> Result<Vec<(FireRows, ArenaMap)>, Error> {
-    // As the arena for every fire was carved: `compile_axes`.
-    let serial = arena::Concurrency::sequential(&compiled.regions, trace.nodes.len());
-    let concurrency = if compiled.arena_forked.is_some() {
-        &serial
-    } else {
-        &compiled.concurrency
-    };
-    let rungs = ARENA_RUNG_TOKENS
-        .iter()
-        .flat_map(|&tokens| ARENA_RUNG_LANES.map(|lanes| (tokens, lanes)));
-    let mut ladder = Vec::new();
-    for (tokens, lanes) in rungs {
-        let mut narrow = budgets.clone();
-        narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(tokens);
-        narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(lanes);
-        narrow.tokens.buckets.retain(|&rows| rows <= tokens);
-        let map = arena::carve(trace, &narrow, &compiled.classes, concurrency)?;
-        if map.bytes < compiled.arena.bytes {
-            ladder.push((FireRows::ceilings(&narrow), map));
-        }
-    }
-    ladder.sort_by_key(|(_, map)| map.bytes);
-    Ok(ladder)
-}
-
 /// The carve of `compiled`'s arena for fires of at most `tokens` tokens
 /// (and as many lanes), every other ceiling as `budgets` states it: what
 /// one activation rung lays out. As the arena for every fire was carved.
@@ -350,17 +313,32 @@ pub fn arena_rung(
     compiled: &CompiledModel,
     tokens: u32,
 ) -> Result<ArenaMap, Error> {
-    let serial = arena::Concurrency::sequential(&compiled.regions, trace.nodes.len());
+    arena_rung_for(trace, budgets, compiled, tokens, None)
+}
+
+/// [`arena_rung`], laid for fires of the classes `kept` alone where stated:
+/// what only others read has no place in it ([`ArenaMap::holds`]).
+pub fn arena_rung_for(
+    trace: &Trace,
+    budgets: &Budgets,
+    compiled: &CompiledModel,
+    tokens: u32,
+    kept: Option<&poem_ir::ClassSet>,
+) -> Result<ArenaMap, Error> {
+    let serial = compiled.concurrency.in_order();
     let concurrency = if compiled.arena_forked.is_some() {
         &serial
     } else {
         &compiled.concurrency
     };
     let mut narrow = budgets.clone();
-    narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(tokens);
-    narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(tokens);
-    narrow.tokens.buckets.retain(|&rows| rows <= tokens);
-    arena::carve(trace, &narrow, &compiled.classes, concurrency)
+    narrow.tokens = budgets.tokens.rung(tokens, tokens);
+    match kept {
+        None => arena::carve(trace, &narrow, &compiled.classes, concurrency),
+        Some(kept) => {
+            arena::carve_for_classes(trace, &narrow, &compiled.classes, concurrency, kept)
+        }
+    }
 }
 
 /// The carve of `compiled`'s arena for fires whose widest voxel value is of
@@ -392,37 +370,15 @@ pub fn arena_clips(
     Ok(map)
 }
 
-/// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`
-/// or `ScalarField::LaneTokens` interval 0 where `cutpoints[0] == 1`).
+/// The classes of one-token lanes alone (`Builtin::SingleToken`).
 #[must_use]
 pub fn decode_classes(trace: &Trace, classes: &poem_ir::ClassTable) -> poem_ir::ClassSet {
     let mut out = poem_ir::ClassSet::default();
-    let single_bit = trace
-        .facts
-        .table
-        .iter()
-        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
-    let scalar_decode_bit = trace
-        .facts
-        .scalar_axes
-        .iter()
-        .find(|a| {
-            a.field == poem_ir::ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1)
-        })
-        .and_then(|_| {
-            trace.facts.table.iter().position(|f| {
-                *f == poem_ir::Fact::ScalarInterval {
-                    field: poem_ir::ScalarField::LaneTokens,
-                    index: 0,
-                }
-            })
-        });
+    let Some(bit) = trace.facts.single_token() else {
+        return out;
+    };
     for (ci, class) in classes.classes.iter().enumerate() {
-        let is_decode = class.words.iter().all(|&w| {
-            single_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
-                || scalar_decode_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
-        });
-        if is_decode {
+        if class.words.iter().all(|&word| word & (1u64 << bit) != 0) {
             out.insert(ci);
         }
     }
@@ -437,16 +393,14 @@ pub fn arena_decode_rung(
     compiled: &CompiledModel,
     lanes: u32,
 ) -> Result<ArenaMap, Error> {
-    let serial = arena::Concurrency::sequential(&compiled.regions, trace.nodes.len());
+    let serial = compiled.concurrency.in_order();
     let concurrency = if compiled.arena_forked.is_some() {
         &serial
     } else {
         &compiled.concurrency
     };
     let mut narrow = budgets.clone();
-    narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(lanes);
-    narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(lanes);
-    narrow.tokens.buckets.retain(|&rows| rows <= lanes);
+    narrow.tokens = budgets.tokens.rung(lanes, lanes);
     let active = decode_classes(trace, &compiled.classes);
     if active.is_empty() {
         return arena::carve(trace, &narrow, &compiled.classes, concurrency);
@@ -546,7 +500,7 @@ mod tests {
 
         assert_eq!(
             compile(&b.trace, &Budget::new(4, 16), &DeviceProfile::default()),
-            Err(Error::TooManyFacts { facts: 21 }),
+            Err(Error::TooManyFactWords { words: 1 << 21 }),
         );
     }
 }

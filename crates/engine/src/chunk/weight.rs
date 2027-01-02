@@ -77,15 +77,17 @@ pub struct WeightShape {
     /// would leave conversations only what the weights do not take.
     #[serde(default)]
     pub reclaimable: bool,
+    /// The most staging slots one read of the shape's atoms uses (a layer's
+    /// experts), for an engine that copies the atoms it misses on before the
+    /// op that reads them more than once; 0 for one that does not. Past the
+    /// floor they are a runtime's to lend, from chunks no state needs, and
+    /// to take back: with fewer, the engine reads what they do not seat where
+    /// it lies.
+    #[serde(default)]
+    pub staged: u32,
 }
 
 impl WeightShape {
-    /// Every atom resident: the bytes the weight takes unstreamed.
-    #[must_use]
-    pub fn all_bytes(&self) -> u64 {
-        self.slot_bytes.saturating_mul(u64::from(self.count))
-    }
-
     #[must_use]
     pub fn floor_bytes(&self) -> u64 {
         self.slot_bytes.saturating_mul(u64::from(self.floor_slots))
@@ -139,27 +141,6 @@ pub struct WeightResidency {
     /// never followed by one that names fewer atoms.
     #[serde(default)]
     pub held: bool,
-}
-
-/// How often fires read each atom since the engine last said, misses
-/// included: `(atom, reads)`, each atom at most once.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightUses {
-    pub uses: Vec<(WeightAtom, u32)>,
-    /// Where each weight shape's atoms lie as this is answered, for an
-    /// engine that counts them: a statistic, which residency does not read.
-    #[serde(default)]
-    pub held: Vec<WeightHeld>,
-}
-
-/// A weight shape's atoms by where a fire reads them now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightHeld {
-    pub shape: ShapeId,
-    /// Atoms in a slot of the pool.
-    pub resident: u32,
-    /// Atoms read from the host copy, or streamed through staging.
-    pub host: u32,
 }
 
 /// The experts a fire's `routes` name, each once and ascending: what a

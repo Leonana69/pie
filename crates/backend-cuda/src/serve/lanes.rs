@@ -23,6 +23,11 @@ pub struct Seated<'a> {
     pub readable: u32,
     pub set: u64,
     pub kv_less: bool,
+    /// It names no record: it reads no recurrent state and no window.
+    pub recordless: bool,
+    /// It names no page: it reads no row of the kv list
+    /// (`engine::Lane::pageless`).
+    pub pageless: bool,
     pub translation: &'a [u32],
     /// One past the last slot a row the lane's program places may land at
     /// (`KvDelta::write_end`); its rows land in `[folded, write_end)`.
@@ -53,7 +58,6 @@ pub struct Seated<'a> {
     pub group: Option<u32>,
     pub inputs: &'a [InputFeed],
     pub reports: u64,
-    pub tap: Option<&'a engine::fire::Tap>,
 }
 
 impl<'a> Seated<'a> {
@@ -68,6 +72,8 @@ impl<'a> Seated<'a> {
             readable: 0,
             set: 0,
             kv_less: false,
+            recordless: false,
+            pageless: false,
             translation: &[],
             write_end: 0,
             window: &[],
@@ -84,7 +90,6 @@ impl<'a> Seated<'a> {
             group: None,
             inputs: &[],
             reports: 0,
-            tap: None,
         }
     }
 

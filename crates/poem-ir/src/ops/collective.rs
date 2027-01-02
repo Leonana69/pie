@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
+use crate::ops::reads::{Reads, list};
 use crate::value::ValueId;
 
 /// A logical communicator: the channel a collective synchronises over,
@@ -28,7 +29,6 @@ pub enum Collective {
         buf: ValueId,
         #[output(alias = buf)]
         buf_out: ValueId,
-        #[serde(default)]
         comm: CommId,
     },
     AllGather {
@@ -36,7 +36,6 @@ pub enum Collective {
         x: ValueId,
         #[output]
         y: ValueId,
-        #[serde(default)]
         comm: CommId,
     },
     ReduceScatter {
@@ -44,7 +43,6 @@ pub enum Collective {
         x: ValueId,
         #[output]
         y: ValueId,
-        #[serde(default)]
         comm: CommId,
     },
     /// Point-to-point activation / side-output send across pipeline stages or
@@ -52,19 +50,15 @@ pub enum Collective {
     Send {
         #[input]
         x: ValueId,
-        #[serde(default)]
         comm: CommId,
         dst_stage: u32,
-        #[serde(default)]
         tag: u32,
     },
     /// Point-to-point activation / side-output receive from an upstream pipeline
     /// stage or peer on `comm` (inherits the matching `Send`'s `Guard`).
     Recv {
-        #[serde(default)]
         comm: CommId,
         src_stage: u32,
-        #[serde(default)]
         tag: u32,
         #[output]
         y: ValueId,
@@ -96,7 +90,6 @@ pub enum Collective {
         slots: u32,
         top_k: u32,
         layer: u32,
-        #[serde(default)]
         comm: CommId,
         #[output]
         rows: ValueId,
@@ -123,7 +116,6 @@ pub enum Collective {
         local: ValueId,
         ep: u32,
         top_k: u32,
-        #[serde(default)]
         comm: CommId,
         #[output]
         routed: ValueId,
@@ -180,10 +172,30 @@ impl Collective {
     pub const fn is_p2p(&self) -> bool {
         matches!(self, Collective::Send { .. } | Collective::Recv { .. })
     }
+}
 
-    /// True if DCE must retain this node as a side-effectful liveness root.
-    #[must_use]
-    pub const fn is_liveness_root(&self) -> bool {
-        matches!(self, Collective::Send { .. })
+impl Collective {
+    /// What a row of the output reads of each input, of every rank's: the
+    /// ranks share out columns and hold the same rows, so what cuts one
+    /// rank's rows cuts them all alike.
+    pub(super) fn reads(&self, sink: &mut Vec<(ValueId, Reads)>) {
+        use Reads::{Own, Whole};
+        match self {
+            Collective::AllReduce { buf: x, .. }
+            | Collective::AllGather { x, .. }
+            | Collective::ReduceScatter { x, .. }
+            | Collective::Send { x, .. } => list(sink, Own, [*x]),
+            Collective::Recv { .. } => {}
+            // Rows go to the ranks their routes name.
+            Collective::Dispatch {
+                x, routes, weights, ..
+            } => {
+                list(sink, Whole, [*x, *routes]);
+                list(sink, Whole, *weights);
+            }
+            Collective::Combine {
+                y, origin, local, ..
+            } => list(sink, Whole, [*y, *origin, *local]),
+        }
     }
 }

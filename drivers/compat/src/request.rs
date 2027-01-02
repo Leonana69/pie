@@ -1,9 +1,12 @@
 //! The normalized chat request every protocol parses its wire format into.
 
 use crate::image::Picture;
+use crate::numbers::{self, LARGEST};
 use crate::reply::Finish;
+use inferlet::pieces::Mark;
 use serde::Deserialize;
 use serde_json::Value;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -33,6 +36,76 @@ pub enum Part {
     Image(usize),
     /// A clip: its index in [`Message::clips`].
     Audio(usize),
+    /// A video: its index in [`Message::videos`]. A template sees none: each
+    /// is pictures and what is said between them by then ([`crate::clips`]).
+    Video(usize),
+    /// What a model's release writes about a video's frames.
+    Said(Mark, String),
+}
+
+/// A picture of a message.
+#[derive(Clone, Debug)]
+pub enum Still {
+    /// As the client sent it (PNG, JPEG, ...).
+    Encoded(Vec<u8>),
+    /// Frames of a video, sized as the model reads them.
+    Frames(Rc<Group>),
+}
+
+/// The frames of a video a model reads as one picture, and the tokens its
+/// run is spelled with: before it, its rows' own, after it.
+#[derive(Debug)]
+pub struct Group {
+    pub frames: inferlet::media::Frames,
+    pub span: [String; 3],
+    /// Its place among those its tower reads together: one past the first
+    /// goes on in the run before it.
+    pub time: u32,
+}
+
+impl Still {
+    /// The bytes the client sent.
+    ///
+    /// # Errors
+    ///
+    /// Frames of a video, which came as none.
+    pub fn bytes(&self) -> Result<&[u8], String> {
+        match self {
+            Still::Encoded(bytes) => Ok(bytes),
+            Still::Frames(_) => Err("this model reads no video here".into()),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Still {
+    fn from(bytes: Vec<u8>) -> Still {
+        Still::Encoded(bytes)
+    }
+}
+
+impl PartialEq for Still {
+    fn eq(&self, other: &Still) -> bool {
+        match (self, other) {
+            (Still::Encoded(a), Still::Encoded(b)) => a == b,
+            (Still::Frames(a), Still::Frames(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// How often a request asks a video to be looked at; the model's release's
+/// way where it says nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pace {
+    pub fps: Option<f64>,
+    pub frames: Option<u32>,
+}
+
+/// A video, encoded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Video {
+    pub bytes: Vec<u8>,
+    pub pace: Pace,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,9 +122,11 @@ pub struct Message {
     pub content: String,
     /// The reasoning an assistant turn carried (`reasoning_content`), which a
     /// template that replays reasoning writes back inside its thinking block.
-    pub reasoning: String,
-    /// The encoded pictures (PNG, JPEG, ...) of a user turn's `parts`.
-    pub images: Vec<Vec<u8>>,
+    /// `None` where the request states none: an empty one it does state is
+    /// `Some`, and [`Message::inline`] tells the two apart.
+    pub reasoning: Option<String>,
+    /// The pictures of a user turn's `parts`.
+    pub images: Vec<Still>,
     /// The pictures given by URL, each an index in `images` (empty until
     /// fetched) and its URL; [`crate::fetch::media`] fetches them.
     pub remote: Vec<(usize, String)>,
@@ -59,6 +134,10 @@ pub struct Message {
     /// URL, as `remote`'s pictures are.
     pub clips: Vec<Vec<u8>>,
     pub remote_clips: Vec<(usize, String)>,
+    /// The videos of a user turn's `parts`, and those given by URL, as
+    /// `remote`'s pictures are.
+    pub videos: Vec<Video>,
+    pub remote_videos: Vec<(usize, String)>,
     /// Tool calls an assistant turn made (empty for every other role).
     pub tool_calls: Vec<ToolCall>,
     /// For a [`Role::Tool`] message: the name of the tool that answered.
@@ -68,7 +147,41 @@ pub struct Message {
     pub tool_call_id: Option<String>,
 }
 
+/// When a template takes an assistant turn's reasoning out of its text, up to
+/// a `</think>` there, and so leaves no such mark in the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Splits {
+    /// Never: the text is the answer, whatever it quotes.
+    Never,
+    /// Where the request states no reasoning ([`Message::reasoning`]).
+    Unstated,
+    /// Whatever the request states.
+    Always,
+}
+
 impl Message {
+    /// The reasoning stated, empty where there is none.
+    #[must_use]
+    pub fn thought(&self) -> &str {
+        self.reasoning.as_deref().unwrap_or_default()
+    }
+
+    /// The reasoning and the answer a template that `splits` reads out of
+    /// this turn's text: the one up to the first `close`, the other after the
+    /// last. `None` where it writes the text whole.
+    #[must_use]
+    pub fn inline(&self, splits: Splits, open: &str, close: &str) -> Option<(&str, &str)> {
+        match splits {
+            Splits::Never => return None,
+            Splits::Unstated if self.reasoning.is_some() => return None,
+            Splits::Unstated | Splits::Always => {}
+        }
+        let (head, _) = self.content.split_once(close)?;
+        let (_, answer) = self.content.rsplit_once(close)?;
+        let reasoning = head.rsplit_once(open).map_or(head, |(_, after)| after);
+        Some((reasoning, answer))
+    }
+
     /// A message with no content yet.
     pub fn new(role: Role) -> Self {
         Self {
@@ -76,11 +189,13 @@ impl Message {
             parts: Vec::new(),
             listed: false,
             content: String::new(),
-            reasoning: String::new(),
+            reasoning: None,
             images: Vec::new(),
             remote: Vec::new(),
             clips: Vec::new(),
             remote_clips: Vec::new(),
+            videos: Vec::new(),
+            remote_videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
             tool_call_id: None,
@@ -109,7 +224,7 @@ impl Message {
     /// Appends an encoded picture.
     pub fn push_image(&mut self, bytes: Vec<u8>) {
         self.parts.push(Part::Image(self.images.len()));
-        self.images.push(bytes);
+        self.images.push(bytes.into());
     }
 
     /// Appends a picture: its bytes, or its URL to fetch them from.
@@ -121,6 +236,20 @@ impl Message {
                 self.push_image(Vec::new());
             }
         }
+    }
+
+    /// Appends a video: its bytes, or its URL to fetch them from.
+    pub fn push_video(&mut self, video: Picture, pace: Pace) {
+        let at = self.videos.len();
+        self.parts.push(Part::Video(at));
+        let bytes = match video {
+            Picture::Bytes(bytes) => bytes,
+            Picture::Remote(url) => {
+                self.remote_videos.push((at, url));
+                Vec::new()
+            }
+        };
+        self.videos.push(Video { bytes, pace });
     }
 
     /// Appends a clip: its bytes, or its URL to fetch them from.
@@ -313,6 +442,8 @@ pub struct Options {
     pub prompt: String,
     /// Thought parts are returned (Gemini's `includeThoughts`).
     pub include_thoughts: bool,
+    /// A video it sent holds sound, which the model is not given.
+    pub unheard: bool,
 }
 
 impl Default for Options {
@@ -326,6 +457,7 @@ impl Default for Options {
             prompt_logprobs: None,
             prompt: String::new(),
             include_thoughts: false,
+            unheard: false,
         }
     }
 }
@@ -431,7 +563,7 @@ impl ChatRequest {
 }
 
 /// The `function.name` (or top-level `name`) of a tool definition.
-fn tool_name(tool: &str) -> Option<String> {
+pub(crate) fn tool_name(tool: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(tool).ok()?;
     parsed
         .get("function")
@@ -485,9 +617,12 @@ pub struct Sampling {
     /// Draft with the model's drafter where it pays; on unless the request
     /// turns it off.
     pub speculative: bool,
-    /// Draft above temperature zero too; off unless the request asks for
-    /// speculation outright.
-    pub speculative_sampled: bool,
+    /// The request asks for speculation outright: a drafter not worth it
+    /// everywhere (the model's own head) drafts too, where the request begins
+    /// with no other beside it.
+    pub speculative_asked: bool,
+    /// Its route says to draft so beside others too (`speculative = "always"`).
+    pub speculative_beside: bool,
     /// `None`, as of `top_p` and `top_k`: the request names none, and the
     /// model's release says ([`Sampling::or_release`]).
     pub temperature: Option<f32>,
@@ -517,7 +652,8 @@ impl Default for Sampling {
     fn default() -> Self {
         Self {
             speculative: true,
-            speculative_sampled: false,
+            speculative_asked: false,
+            speculative_beside: false,
             temperature: None,
             top_p: None,
             top_k: None,
@@ -571,21 +707,28 @@ impl Sampling {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.temperature.is_some_and(|t| !t.is_finite() || t < 0.0) {
-            return Err("temperature must be a finite number >= 0".into());
+        let held = |name, x: f32, within| numbers::held(name, x.into(), &within);
+        if let Some(t) = self.temperature {
+            held("temperature", t, 0.0..=LARGEST)?;
         }
         if self.top_p.is_some_and(|p| !(p > 0.0 && p <= 1.0)) {
             return Err("top_p must be in (0, 1]".into());
         }
-        if !self.presence_penalty.is_finite() || !self.frequency_penalty.is_finite() {
-            return Err("penalties must be finite".into());
-        }
-        if !(self.repetition_penalty.is_finite() && self.repetition_penalty > 0.0) {
+        held(
+            "presence_penalty",
+            self.presence_penalty,
+            -LARGEST..=LARGEST,
+        )?;
+        held(
+            "frequency_penalty",
+            self.frequency_penalty,
+            -LARGEST..=LARGEST,
+        )?;
+        held("repetition_penalty", self.repetition_penalty, 0.0..=LARGEST)?;
+        if self.repetition_penalty <= 0.0 {
             return Err("repetition_penalty must be > 0".into());
         }
-        if !(0.0..=1.0).contains(&self.min_p) {
-            return Err("min_p must be in [0, 1]".into());
-        }
+        held("min_p", self.min_p, 0.0..=1.0)?;
         if [self.logprobs, self.prompt_logprobs]
             .iter()
             .any(|k| k.is_some_and(|k| k > MAX_TOP_LOGPROBS))
@@ -603,13 +746,88 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Reasoning a request states and pie does not replay is stated all the
+    /// same, so no template looks for it in the text.
     #[test]
-    fn prompt_logprobs_past_the_cap_are_refused() {
-        let sampling = Sampling {
-            prompt_logprobs: Some(MAX_TOP_LOGPROBS + 1),
-            ..Sampling::default()
+    fn each_api_says_whether_a_turn_s_reasoning_is_stated() {
+        use crate::chat::Pictures::User;
+        use crate::{anthropic, gemini, openai};
+        use serde_json::json;
+        let chat = |turn| {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}, turn]});
+            openai::chat::parse(body, User)
         };
-        assert!(sampling.validate().is_err());
+        let messages = |content| {
+            let turns = json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": content}]);
+            anthropic::parse(
+                json!({"model": "m", "max_tokens": 9, "messages": turns}),
+                User,
+            )
+        };
+        let responses = |items: &[Value]| {
+            let said = json!({"role": "assistant", "content": "a"});
+            let input = [&[json!({"role": "user", "content": "hi"})], items, &[said]].concat();
+            openai::responses::parse(json!({"model": "m", "input": input}), User)
+        };
+        let contents = |parts| {
+            gemini::parse(
+                &json!({"contents": [{"role": "model", "parts": parts}]}),
+                User,
+            )
+        };
+        let text = json!({"type": "text", "text": "a"});
+        for (got, want) in [
+            (
+                chat(json!({"role": "assistant", "content": "a", "reasoning_content": "r"})),
+                Some("r"),
+            ),
+            (
+                chat(json!({"role": "assistant", "content": "a", "reasoning_content": ""})),
+                Some(""),
+            ),
+            (
+                chat(json!({"role": "assistant", "content": "a", "reasoning_content": null})),
+                None,
+            ),
+            (chat(json!({"role": "assistant", "content": "a"})), None),
+            (
+                messages(json!([{"type": "thinking", "thinking": "r"}, text])),
+                Some(""),
+            ),
+            (messages(json!([text])), None),
+            (
+                responses(&[json!({"type": "reasoning", "summary": []})]),
+                Some(""),
+            ),
+            (responses(&[]), None),
+            (
+                contents(json!([{"text": "r", "thought": true}, {"text": "a"}])),
+                Some(""),
+            ),
+            (contents(json!([{"text": "a"}])), None),
+        ] {
+            let req = got.unwrap_or_else(|why| panic!("{}", why.body));
+            assert_eq!(req.messages.last().unwrap().reasoning.as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn a_number_past_its_range_is_refused_by_name() {
+        let past = f32::INFINITY;
+        let mut each = [(); 5].map(|()| Sampling::default());
+        each[0].temperature = Some(past);
+        each[1].presence_penalty = past;
+        each[2].frequency_penalty = -past;
+        each[3].repetition_penalty = past;
+        each[4].min_p = past;
+        let names = ["temperature", "presence_penalty", "frequency_penalty"];
+        for (sampling, name) in
+            (each.iter()).zip(names.iter().chain(&["repetition_penalty", "min_p"]))
+        {
+            let why = sampling.validate().expect_err(name);
+            assert!(why.contains(name), "{why}");
+        }
+        assert_eq!(Sampling::default().validate(), Ok(()));
     }
 
     #[test]

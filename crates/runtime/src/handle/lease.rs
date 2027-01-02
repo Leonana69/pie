@@ -10,6 +10,7 @@ use super::held::{Held, Parts};
 use super::table::{Landing, Slot};
 use crate::inferlet::host::frames::{Frames, Pcm};
 use crate::inferlet::host::grammar::{self, Matcher};
+use crate::inferlet::host::reading::{Who, reading};
 use crate::inferlet::host::working_set::{self, WorkingSet};
 use crate::inferlet::process::ProcessResidency;
 use crate::inferlet::{ProcessCtx, ProcessId};
@@ -60,14 +61,16 @@ impl Lease {
     /// Does what can fail on what a client wrote before anything moves: a
     /// grammar that does not compile, or bytes that decode to nothing, is
     /// lost for that reason, and the rest go back as they came.
-    pub(crate) fn prepare(&mut self) -> Result<(), String> {
+    pub(crate) async fn prepare(&mut self, who: Who) -> Result<(), String> {
         for Bound { slot, handle, .. } in &mut self.bound {
             let made = match handle {
                 Slot::Unborn(HandleKind::Matcher(source)) => grammar::compile_matcher(source)
                     .map(|matcher| Slot::Matcher(Box::new(Mutex::new(matcher))))
                     .map_err(|error| error.to_string()),
                 Slot::Unborn(HandleKind::Frames(bytes)) => {
-                    Frames::decode(bytes).map(|frames| Slot::Frames(Box::new(frames)))
+                    let bytes = bytes.clone();
+                    let read = reading(who.clone(), move |gone| Frames::decode(&bytes, gone));
+                    read.await.map(|frames| Slot::Frames(Box::new(frames)))
                 }
                 _ => continue,
             };
@@ -411,6 +414,22 @@ mod tests {
     use super::*;
     use crate::handle::snapshot;
     use crate::pipeline::fire::fold_tests::ending;
+    use crate::scheduler::worker::test_lane::TestLane;
+    use ::engine::wire::SlotsTurn;
+
+    /// `asked`, the engine's lane answering what it sends.
+    async fn answered<T>(lane: &mut TestLane, asked: impl Future<Output = T>) -> T {
+        let answers = async {
+            loop {
+                lane.take();
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            done = asked => done,
+            () = answers => unreachable!("the lane answers for as long as it is asked"),
+        }
+    }
 
     /// What the session heard of `name`: a set parked.
     fn parked(settled: Vec<(HandleName, Landing)>, name: HandleName) -> Box<Held> {
@@ -435,7 +454,8 @@ mod tests {
     async fn a_set_given_with_its_last_fold_in_flight_lands_at_the_length_the_fold_leaves()
     -> anyhow::Result<()> {
         let kept = std::env::temp_dir().join(format!("pie-snapshots-{}", uuid::Uuid::new_v4()));
-        snapshot::configure(kept.clone(), u64::MAX)?;
+        snapshot::configure(kept.clone(), u64::MAX);
+        let mut lane = TestLane::install(0);
         for dropped in [false, true] {
             let mut ending = ending(dropped).await?;
             let session = uuid::Uuid::new_v4().as_u128() as ClientId;
@@ -502,10 +522,13 @@ mod tests {
             let pages = ending.stores.kv.lock().folded(child.parts().kv.id);
             assert_eq!(pages.unwrap(), 7, "{dropped}");
             let label = format!("ordinary-{dropped}");
-            let saved = snapshot::save(&held, "tenant", &label).await;
+            // One shard keeps its share, and lets it go with the snapshot.
+            let kept = SlotsTurn::Done(vec![([3u8; 32], 5u64, 4u64)]);
+            lane.slot_turns.push_back(serde_json::to_vec(&kept)?);
+            let saved = answered(&mut lane, snapshot::save(&held, "tenant", &label)).await;
             let saved = saved.unwrap_or_else(|refused| panic!("{dropped}: {}", refused.message));
             assert_eq!(saved["tokens"], 7, "{dropped}: {saved}");
-            snapshot::delete("tenant", &label)
+            answered(&mut lane, snapshot::delete("tenant", &label))
                 .await
                 .unwrap_or_else(|refused| panic!("{dropped}: {}", refused.message));
         }

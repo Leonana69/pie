@@ -1,7 +1,9 @@
 //! The sampled tokens classified by the message they are in, by the
 //! recipient its header names: `self` is reasoning, `user` and `commentary`
 //! are content, and a message to anyone else, where the request has tools,
-//! holds calls. A header is never text.
+//! holds calls. The model may leave a message with no mark, writing the
+//! next one's `to=self`, `to=user` or `to=commentary` header after its text.
+//! A tool message requires its own start mark.
 
 pub use inferlet::demux::Event;
 use inferlet::tokenizer::TextDecoder;
@@ -23,6 +25,8 @@ enum Kind {
     Content,
     /// A message to a tool, its text so far.
     Call(String),
+    /// A message to the developer, which no one is shown.
+    Dropped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,33 +38,61 @@ enum Place {
 pub struct Demux {
     bytes: fn(u32) -> Vec<u8>,
     marks: Marks,
-    /// The request's tools can be called.
-    tools: bool,
+    /// The request's tools that can be called.
+    tools: Vec<String>,
     /// The decoder of the message's text.
     text: TextDecoder,
     /// `None` is a raw prompt's continuation: every token is content.
     place: Option<Place>,
+    /// The end of the message's text that may be the next one's header.
+    held: String,
+    /// Spark's routes: a message that names no one is reasoning, and one to
+    /// the `developer` is dropped.
+    spark: bool,
     pub reasoning_text: String,
+}
+
+/// Where the end of `text` begins that a `<|message|>` after it would make a
+/// header: `to=NAME`, or what may grow into one.
+fn header_at(text: &str) -> Option<usize> {
+    let said = text.trim_end();
+    let named = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    if let Some(at) = said.rfind("to=") {
+        return said[at + 3..].chars().all(named).then_some(at);
+    }
+    (["to", "t"].iter())
+        .find(|start| text.ends_with(**start))
+        .map(|start| text.len() - start.len())
 }
 
 impl Demux {
     /// The answer begins inside a header: the cue wrote `<|start|>assistant`.
     /// `bytes` are a token's.
-    pub fn new(bytes: fn(u32) -> Vec<u8>, marks: Marks, tools: bool, raw: bool) -> Self {
+    pub fn new(bytes: fn(u32) -> Vec<u8>, marks: Marks, tools: Vec<String>, raw: bool) -> Self {
         Self {
             bytes,
             marks,
             tools,
             text: TextDecoder::new(),
             place: (!raw).then(|| Place::Header(Vec::new())),
+            held: String::new(),
+            spark: false,
             reasoning_text: String::new(),
         }
+    }
+
+    /// It reads Spark's messages where `spark`.
+    #[must_use]
+    pub fn spark(mut self, spark: bool) -> Self {
+        self.spark = spark;
+        self
     }
 
     /// Classify one token. A stop token that ends the turn is not fed.
     pub fn feed(&mut self, token: u32) -> Vec<Event> {
         let marks = self.marks;
         let mut events = Vec::new();
+        let headed = self.headed();
         match &mut self.place {
             Some(Place::Header(header)) if token == marks.message => {
                 let header = std::mem::take(header);
@@ -79,6 +111,11 @@ impl Demux {
                 } else {
                     Place::Message(Kind::Content)
                 });
+            }
+            Some(Place::Message(_)) if token == marks.message && headed => {
+                let header = std::mem::take(&mut self.held);
+                self.close(&mut events);
+                self.place = Some(Place::Message(self.kind(&header)));
             }
             _ => {
                 let text = self.text.feed_bytes(&(self.bytes)(token));
@@ -106,6 +143,13 @@ impl Demux {
         events
     }
 
+    /// Whether the text held back is an unmarked non-tool header.
+    fn headed(&self) -> bool {
+        let header = self.held.trim_end();
+        matches!(header, "to=self" | "to=user" | "to=commentary")
+            || self.spark && header == "to=developer"
+    }
+
     /// What a message is, by its header (`assistant to=user`).
     fn kind(&self, header: &str) -> Kind {
         let to = header.split_once("to=").map(|(_, to)| {
@@ -114,7 +158,9 @@ impl Demux {
         });
         match to {
             Some("self") => Kind::Reasoning,
-            Some(to) if self.tools && !matches!(to, "" | "user" | "commentary") => {
+            None | Some("") if self.spark => Kind::Reasoning,
+            Some("developer") if self.spark => Kind::Dropped,
+            Some(to) if !self.tools.is_empty() && !matches!(to, "" | "user" | "commentary") => {
                 Kind::Call(String::new())
             }
             _ => Kind::Content,
@@ -122,10 +168,21 @@ impl Demux {
     }
 
     fn write(&mut self, text: String, events: &mut Vec<Event>) {
+        let mut text = std::mem::take(&mut self.held) + &text;
+        if self.place.is_some()
+            && let Some(at) = header_at(&text)
+        {
+            self.held = text.split_off(at);
+        }
+        self.say(text, events);
+    }
+
+    fn say(&mut self, text: String, events: &mut Vec<Event>) {
         if text.is_empty() {
             return;
         }
         match &mut self.place {
+            Some(Place::Message(Kind::Dropped)) => {}
             Some(Place::Message(Kind::Call(written))) => written.push_str(&text),
             Some(Place::Message(Kind::Reasoning)) => {
                 self.reasoning_text.push_str(&text);
@@ -138,11 +195,11 @@ impl Demux {
     /// The message ended: a message to a tool makes the calls it spells, and
     /// one that spells none is content.
     fn close(&mut self, events: &mut Vec<Event>) {
-        let rest = self.text.finish();
-        self.write(rest, events);
+        let rest = std::mem::take(&mut self.held) + &self.text.finish();
+        self.say(rest, events);
         match &self.place {
             Some(Place::Message(Kind::Reasoning)) => events.push(Event::ReasoningEnd),
-            Some(Place::Message(Kind::Call(written))) => match calls(written) {
+            Some(Place::Message(Kind::Call(written))) => match calls(written, &self.tools) {
                 Some(calls) => events.extend(
                     calls
                         .into_iter()

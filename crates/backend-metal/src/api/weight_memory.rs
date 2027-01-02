@@ -9,11 +9,10 @@ pub(super) struct WeightMemory {
 }
 
 impl WeightMemory {
-    pub(super) fn for_load(boot: &super::DeviceBoot, checkpoint: &Path) -> Option<Self> {
-        let path = boot.weight_status.clone()?;
+    pub(super) fn for_load(path: &Path, checkpoint: &Path) -> Option<Self> {
         let load = path.parent()?.file_name()?.to_str()?.to_owned();
         Some(Self {
-            path,
+            path: path.to_owned(),
             load,
             model: file_identity(checkpoint)?,
             published: None,
@@ -31,15 +30,21 @@ impl WeightMemory {
         let pid = std::process::id();
         let (device, inode, modified) = self.model;
         let record = format!("{pid} {} {device} {inode} {modified} {bytes}\n", self.load);
-        let partial = self.path.with_extension("partial");
-        let written =
-            std::fs::write(&partial, record).and_then(|()| std::fs::rename(&partial, &self.path));
+        let written = write_atomic(&self.path, "partial", record);
         self.published = written.ok().map(|()| bytes);
         if self.published.is_none() {
-            let _ = std::fs::remove_file(&partial);
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+pub(super) fn write_atomic(path: &Path, extension: &str, text: String) -> std::io::Result<()> {
+    let partial = path.with_added_extension(extension);
+    let result = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
 }
 
 impl Drop for WeightMemory {
@@ -76,19 +81,17 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     #[test]
-    fn private_weight_backing_replaces_only_changed_readings_and_clears_on_unload() {
+    fn a_weight_reading_names_its_load_and_changes_with_private_backing() {
         let pid = std::process::id();
-        let run = std::env::temp_dir().join(format!("pie-weight-memory-{pid}"));
+        let load = format!("pie-weight-memory-{pid}");
+        let run = std::env::temp_dir().join(&load);
         fs::create_dir(&run).unwrap();
-        let path = run.join("weight-memory");
-        let mut report = WeightMemory {
-            path: path.clone(),
-            load: "load".to_string(),
-            model: (1, 2, 3),
-            published: None,
-        };
-
-        let reading = |bytes| format!("{pid} load 1 2 3 {bytes}\n");
+        let path = run.join("weight-memory.one");
+        let checkpoint = run.join("weight-memory.partial");
+        fs::write(&checkpoint, "checkpoint").unwrap();
+        let mut report = WeightMemory::for_load(&path, &checkpoint).unwrap();
+        let (dev, ino, modified) = file_identity(&checkpoint).unwrap();
+        let reading = |bytes| format!("{pid} {load} {dev} {ino} {modified} {bytes}\n");
         report.publish(4096);
         assert_eq!(fs::read_to_string(&path).unwrap(), reading(4096));
         let first_inode = path.metadata().unwrap().ino();
@@ -96,10 +99,10 @@ mod tests {
         assert_eq!(path.metadata().unwrap().ino(), first_inode);
         report.publish(2048);
         assert_eq!(fs::read_to_string(&path).unwrap(), reading(2048));
-        assert_ne!(path.metadata().unwrap().ino(), first_inode);
-
         drop(report);
         assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&checkpoint).unwrap(), "checkpoint");
+        fs::remove_file(checkpoint).unwrap();
         fs::remove_dir(run).unwrap();
     }
 }

@@ -86,10 +86,10 @@ pub fn guest_state(
     let run = room.run_of(pair_sets).max(room.run_of(&instance_sets));
     let per_instance = state_of(&instance_sets, run, room);
     GuestState {
-        // What a later fire reads as a fire left it (a beam group's state): laid first in the instance's place, copied
-        // down a tier at a park and back byte for byte. A group's state
-        // grows with its beams squared, past an Instance slot's chunk, so it
-        // lies in the place's run of whole chunks rather than the tables.
+        // What a later fire reads as a fire left it (a beam group's state):
+        // laid first in the instance's place. A group's state grows with its
+        // beams squared, past an Instance slot's chunk, so it lies in the
+        // place's run of whole chunks rather than the tables.
         resident,
         // The instance's value scratch after it, dead between fires: one
         // arm (today's arms folded in), the place's packing slack with it.
@@ -98,6 +98,21 @@ pub fn guest_state(
         per_pair: state_of(pair_sets, run, room),
         run,
     }
+}
+
+/// `state`, whose places lie each in one run of a buffer's `most` chunks of
+/// `chunk` bytes: a run past a buffer can never be opened, compaction or not,
+/// so it is refused here rather than asked of the pool (where a restore would
+/// wait on it for good: a beam of 32 on an M5, a run of 57 where one held 35).
+pub fn within(state: GuestState, most: u32, chunk: u64) -> Result<GuestState> {
+    if state.run > most {
+        return Err(Fault::Ceiling {
+            what: "bytes in one piece for a step of a guest's program",
+            need: u64::from(state.run) * chunk,
+            have: u64::from(most) * chunk,
+        });
+    }
+    Ok(state)
 }
 
 /// An instance's sets as its place lays them: its resident state first
@@ -165,5 +180,12 @@ mod tests {
         let piece = u64::from(state.run) * room.chunk_bytes;
         let taken = vec![piece; state.per_pair.div_ceil(piece) as usize];
         assert_eq!(places(&pair, &taken).unwrap().last(), Some(&(3, 0)));
+        // (a buffer of 14 chunks holds each; a shorter one can never, and says
+        // what the step takes and what it gives)
+        assert!(within(state, 14, 1 << 20).is_ok());
+        let why = within(state, 13, 1 << 20).unwrap_err();
+        assert!(
+            matches!(why, Fault::Ceiling { need, have, .. } if (need, have) == (14 << 20, 13 << 20))
+        );
     }
 }

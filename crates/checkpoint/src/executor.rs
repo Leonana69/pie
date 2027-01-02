@@ -1,5 +1,5 @@
 pub mod arena;
-mod digests;
+pub mod digests;
 #[cfg(feature = "import")]
 pub mod iq_grid;
 pub mod sink;
@@ -14,8 +14,8 @@ use crate::executor::arena::ArenaBacking;
 use crate::executor::sink::{MemorySink, TensorSink};
 use crate::plan::LoadPlan;
 
-/// Live counters emitted by [`Execution::run`] for M7 orthogonal weight layout
-/// (`TensorRecipe` zero-copy slices + `$PIE_HOME/cache/blobs/<xxh3>` hits/misses).
+/// What [`Execution::run`] counts of its planes: those taken as they lie, and
+/// the repacks it found in or left to `<cache_dir>/blobs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlobStats {
     pub zero_copy_slices: u64,
@@ -78,7 +78,7 @@ impl<'a> Execution<'a> {
         }
     }
 
-    /// Overrides the `$PIE_HOME/cache/blobs` LRU blob cache used for layout
+    /// Overrides the `<cache_dir>/blobs` LRU blob cache used for layout
     /// transforms (defaults to [`BlobStore::default_home`]).
     #[must_use]
     pub fn blob_store(mut self, store: BlobStore) -> Self {

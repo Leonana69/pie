@@ -88,57 +88,6 @@ fn noted(faults: &mut Vec<GuestFault>, flying: &Flying, fired: Fired) {
 }
 
 impl Shell {
-    /// The taps the fire's lanes ask for, a group a layer, each with every
-    /// tapped lane's copies and landings.
-    fn tapping(
-        &mut self,
-        lanes: &[super::lanes::Seated<'_>],
-    ) -> Result<Option<crate::tap::Tapping>> {
-        let taps: Vec<&engine::fire::Tap> = lanes.iter().filter_map(|seated| seated.tap).collect();
-        if taps.is_empty() {
-            return Ok(None);
-        }
-        let (Some(plan), Some(sink)) = (self.kv_taps.as_ref(), self.tap_sink.clone()) else {
-            return Err(Fault::Unsupported(
-                "a lane asks for a tap, and this load reads no layer out as it goes".to_string(),
-            ));
-        };
-        if let Some(tap) = taps.iter().find(|tap| tap.pages.len() != tap.slots.len()) {
-            return Err(Fault::program(
-                "serve::tap",
-                format!(
-                    "a tap names {} pages and {} host slots",
-                    tap.pages.len(),
-                    tap.slots.len()
-                ),
-            ));
-        }
-        let mut groups = Vec::with_capacity(plan.len());
-        for (index, group) in plan.iter().enumerate() {
-            let mut copies = Vec::new();
-            let mut lands = Vec::with_capacity(taps.len());
-            for tap in &taps {
-                let spans = self
-                    .pools
-                    .tap_spans(&group.planes, &tap.pages, &tap.slots)?;
-                copies.extend(spans.copies);
-                lands.push((tap.tag, spans.lands));
-            }
-            groups.push(crate::tap::Group {
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                last_node: group.last_node,
-                copies,
-                lands,
-            });
-        }
-        Ok(Some(crate::tap::Tapping::new(
-            groups,
-            self.device.stream(),
-            self.device.tap_stream(),
-            sink,
-        )))
-    }
-
     pub(super) fn enqueue_on(
         &mut self,
         p: &mut Prepared<'_>,
@@ -155,21 +104,12 @@ impl Shell {
             .buffers
             .as_ref()
             .map(|buffers| buffers.scratch(&self.pools));
-        let tapping = self.tapping(p.lanes)?;
-        // A windowed fire's own-row pages start as their ring pages: one
-        // launch of every page's copy.
-        let fills: Vec<(u64, u64, u64)> = p
-            .ring_work
-            .fills
-            .iter()
-            .map(|&(to, from)| (to, from, p.ring_work.page_bytes))
-            .chain(p.ring_work.refills.iter().copied())
-            .collect();
-        self.copy_ring_runs(&fills)?;
+        // The folded rows a windowed fire's own pages and slots start with, from
+        // their ring pages: one launch of every copy.
+        self.copy_ring_runs(&p.ring_work.fills)?;
         let pad = self.pads();
         let mut fire = FireCtx {
             live: &self.live,
-            tapping: tapping.as_ref(),
             device: &self.device,
             trace: &self.trace,
             grid_makers: &self.grid_makers,
@@ -213,6 +153,9 @@ impl Shell {
             readout_rows: &mut self.readout_rows,
             readout_rowed: (&self.readout_rowed.0, self.readout_rowed.1),
             packing_rowed: &self.packing_rowed,
+            patch_folds: &self.patch_folds,
+            clip_rows: &self.clip_rows,
+            held_rows: &mut self.held_rows,
             capture: self.capture.as_mut(),
             budget: &self.budget,
             owed: &mut self.owed,
@@ -238,17 +181,6 @@ impl Shell {
         // the ring pages they read.
         self.copy_ring_runs(&p.ring_work.snaps)?;
         self.fold_rings(&p.ring_work)?;
-        if tapping.is_some() {
-            // The read-outs hold the tapped pages and the host slots they
-            // fill until they land: a later fire that writes a page waits for
-            // them (`Pools::fence_swaps`), and so does the host before it
-            // touches a slot (`Pools::settle_host_slots`).
-            let taps = || p.lanes.iter().filter_map(|seated| seated.tap);
-            let pages: Vec<u32> = taps().flat_map(|tap| tap.pages.iter().copied()).collect();
-            let slots: Vec<u32> = taps().flat_map(|tap| tap.slots.iter().copied()).collect();
-            self.pools
-                .hold_until(self.device.tap_stream(), pages, slots)?;
-        }
         super::btrace::flush(seq);
         Ok((p.windows.launches(), readback))
     }
@@ -286,8 +218,6 @@ struct FireCtx<'a> {
     /// What the runtime reads of this shell: how a serving fire was served
     /// is counted on it.
     live: &'a engine::live::Live,
-    /// The fire's taps, when a lane asks for one.
-    tapping: Option<&'a crate::tap::Tapping>,
     device: &'a Context,
     trace: &'a Trace,
     /// The trace's grid makers ([`crate::voxels::GridMakers`]).
@@ -321,6 +251,9 @@ struct FireCtx<'a> {
     readout_rows: &'a mut Buffer,
     readout_rowed: (&'a [bool], Option<poem_ir::ValueId>),
     packing_rowed: &'a [bool],
+    patch_folds: &'a [u32],
+    clip_rows: &'a poem_exec::fire::clips::ClipRows,
+    held_rows: &'a mut std::collections::BTreeSet<(bool, bool, Vec<u32>)>,
     /// Where the fire's capturing lanes write their readers' rows.
     capture: Option<&'a mut crate::scores::CaptureLayout>,
     budget: &'a Budget,
@@ -551,6 +484,76 @@ impl FireCtx<'_> {
         Ok(())
     }
 
+    /// Holds a load's first fire of each set of classes, armed or served, to
+    /// its lanes' rows: none of its launches writes another's, or reads a row that holds
+    /// another value by then (`poem_exec::fire::cells`). The first with several
+    /// lanes of a class is asked too: arming goes smallest first, and a lane
+    /// alone of its class has no other's row of it to take. A fire whose
+    /// windows are copied together is not asked.
+    fn hold_rows(&mut self, p: &Prepared<'_>, slots: &SlotTable, forked: bool) -> Result<()> {
+        use poem_exec::fire::cells::{Fire, Place};
+        use poem_exec::fire::reach::{Readouts, Rows};
+        use poem_exec::fire::window::{Cutting, Windows};
+
+        let classes: Vec<u32> = p.descriptor.classes.present_in_order().collect();
+        let lanes = p.composition.lanes();
+        let set = (forked, lanes.len() > classes.len(), classes);
+        if self.held_rows.contains(&set) || p.windows.copied() > 0 {
+            return Ok(());
+        }
+        self.held_rows.insert(set);
+        let begun = std::time::Instant::now();
+        let mut bounds = vec![0];
+        bounds.extend(
+            lanes
+                .iter()
+                .map(|lane| (lane.row_offset + lane.rows) as i32),
+        );
+        let tables = poem_ir::PerAxis::from_fn(|axis| p.composition.table(axis));
+        let cutting = Cutting {
+            copies: None,
+            grouped: true,
+            held_to: None,
+        };
+        let refused = |why: String| Fault::program("fire::cells", why);
+        let windows = Windows::cut(self.trace, self.compiled, tables, &bounds, &cutting)
+            .map_err(|why| refused(format!("{why:?}")))?;
+        Fire {
+            trace: self.trace,
+            compiled: self.compiled,
+            lanes,
+            laid: &Rows::of(self.trace, &self.compiled.classes),
+            read_out: Readouts {
+                bounds: &p.readout_indptr,
+                every: p.readout_rows.len() as u32,
+            },
+            clips: &p.clip_starts,
+            place: &|id| {
+                let slot = (*slots.slots.get(id.0 as usize)?)?;
+                Some(Place {
+                    buffer: 0,
+                    first: slot.ptr,
+                    row_bytes: u64::from(slot.width)
+                        * poem_compiler::arena::elem_bytes(slot.dtype)?,
+                    rows: slot.rows,
+                })
+            },
+            windows: &|region| {
+                let runs = 0..windows.runs(region);
+                runs.map(|run| windows.at(region, run)).collect()
+            },
+        }
+        .check()
+        .map_err(refused)?;
+        tracing::debug!(
+            sets = self.held_rows.len(),
+            lanes = lanes.len(),
+            us = begun.elapsed().as_micros() as u64,
+            "a fire of new classes held to its lanes' rows"
+        );
+        Ok(())
+    }
+
     fn stage(&mut self, p: &mut Prepared<'_>, slot: &SlotGuard) -> Result<Staged> {
         for fresh in &p.fresh {
             self.pools.clear_on(self.device.stream(), *fresh)?;
@@ -755,25 +758,15 @@ impl FireCtx<'_> {
             rows,
             p.composition.bucket(),
         ));
-        // A fire that runs the side streams carves the arena laid out for
-        // them (`CompiledModel::arena_forked`); the rest the one in order.
-        let forks = !self.device.side_ctx().is_empty() && record::forks(self.compiled, &p.key);
-        let (map, forked) = match &self.compiled.arena_forked {
-            Some(forked) if forks => (forked, true),
-            _ => (&self.compiled.arena, false),
-        };
-        // `arena_forked` is carved for `max_lanes.min(forked_until)` lanes
-        // (`temporal::plan`); a fire that forks has `bucket <= forked_until`,
-        // so its live lanes fit within that narrowed ceiling.
-        let lane_cap = if forked {
-            self.budget
-                .max_lanes
-                .min(self.compiled.streams.forked_until)
-        } else {
-            self.budget.max_lanes
-        };
-        let carve_lanes = u64::from(p.lane_carve).max(u64::from(lane_count));
-        let lane_value_rows = carve_lanes.min(u64::from(lane_cap));
+        let side_streams = !self.device.side_ctx().is_empty();
+        let (map, forked) = super::fire_arena(self.compiled, side_streams, &p.key);
+        let lane_value_rows = u64::from(super::carved_lanes(
+            self.compiled,
+            self.budget,
+            forked,
+            p.lane_carve,
+            lane_count,
+        ));
         // A guest input's rows past the fire's own are read by its padded
         // rows: they hold zeros, not what an earlier fire fed.
         for seat in self.inputs.guest_seats() {
@@ -845,6 +838,7 @@ impl FireCtx<'_> {
                 .present_in_order()
                 .collect::<Vec<u32>>(),
         )?;
+        self.hold_rows(p, &slots, forked)?;
         self.lay_capture(p)?;
         if let Some(ep) = self.ep {
             ep.seats(forked).seat(
@@ -998,6 +992,7 @@ impl FireCtx<'_> {
             readout_rows: handles.readout_rows,
             readout_live: handles.readout_live,
             readout_indptr: p.readout_indptr.clone(),
+            clip_starts: p.clip_starts.clone(),
             patches: staged.patches.as_ref().map(|seats| seats.patches),
             patch_segments: staged.patches.as_ref().map(|seats| seats.segments),
             patch_routes: staged.patches.as_ref().map(|seats| seats.routes),
@@ -1034,7 +1029,7 @@ impl FireCtx<'_> {
                 mask_origin: handles.mask_origin,
                 pool_state: self.pools.pool_slabs(),
                 row_tables: self.pools.row_tables(),
-                expert_tables: self.pools.expert_tables(),
+                expert_tables: self.pools.expert_tables(self.device.stream()),
                 expert_staging: self.expert_staged.cloned(),
             },
             device: self.device.device(),
@@ -1129,10 +1124,11 @@ impl FireCtx<'_> {
         .across(&side_ctx, &stream)
         .ceilings(ceilings)
         .decoded_tiles(self.decoded_tiles)
-        .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .readout_rowed(self.readout_rowed)
         .packing_rowed(self.packing_rowed)
+        .patch_folds(self.patch_folds)
+        .clip_rows(self.clip_rows)
         .regions(self.regions)
         .packs(self.packs)
         .resolving_builtins(self.size_bypass_packs)
@@ -1140,12 +1136,7 @@ impl FireCtx<'_> {
         .with_host_comm(self.host_comm)
         .with_gpu_comm(self.gpu_comm)
         .with_overlay_root(self.overlay_root);
-        self.packs.prepare_step_with_run(
-            &run,
-            p.descriptor.rows,
-            p.descriptor.bucket,
-            self.device.stream(),
-        )?;
+        self.packs.prepare_step(&run, self.device.stream())?;
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }
@@ -1338,12 +1329,6 @@ impl FireCtx<'_> {
         if !self.arming {
             self.tally_rocm(rocm_before, compiled_before, walked.is_ok());
         }
-        if let Some(tapping) = self.tapping {
-            match &walked {
-                Ok(()) => tapping.finish(),
-                Err(error) => tapping.fail(&error.to_string()),
-            }
-        }
         self.device.ctx().disarm();
         self.device.ctx().disarm_stage();
         self.device.ctx().disarm_region();
@@ -1392,14 +1377,12 @@ impl FireCtx<'_> {
         let mut lane_class = vec![0usize; lane_count];
         let mut lane_row = vec![0u32; lane_count];
         let mut first_row = vec![0u32; lane_count];
-        let mut voxel_first = vec![0u32; lane_count];
         let mut lane_clips = vec![(0u32, 0u32); lane_count];
         for (at, row) in p.composition.lanes().iter().enumerate() {
             let source = row.source as usize;
             lane_class[source] = row.class as usize;
             lane_row[source] = u32::try_from(at).unwrap_or(u32::MAX);
             first_row[source] = row.row_offset;
-            voxel_first[source] = row.voxel_offset;
             lane_clips[source] = (row.clip_offset, row.clips);
         }
         // Each lane's rows of a plane: its readout indices where its output
@@ -1434,35 +1417,6 @@ impl FireCtx<'_> {
                     ),
                 })
             };
-        // A voxel output laid out by clips of its own starts each lane at its
-        // first clip's offset in that grid.
-        let grids: Vec<Option<Vec<i32>>> = self
-            .exports
-            .outputs
-            .iter()
-            .map(|out| {
-                out.grid.and_then(|grid| {
-                    crate::voxels::host_grid(
-                        self.trace,
-                        self.grid_makers,
-                        &p.voxel_tables.grid,
-                        grid,
-                    )
-                })
-            })
-            .collect();
-        let first_voxel = |out: usize, lane: usize| -> u32 {
-            match &grids[out] {
-                Some(table) => {
-                    let (first, _) = lane_clips[lane];
-                    table
-                        .get(first as usize * 4 + 3)
-                        .map_or(0, |&offset| u32::try_from(offset).unwrap_or(0))
-                }
-                None => voxel_first[lane],
-            }
-        };
-
         let mut lane_planes: Vec<Option<(String, crate::kernels_cuda::Tensor)>> =
             vec![None; lane_count];
         let mut names = vec![String::new(); lane_count];
@@ -1536,7 +1490,7 @@ impl FireCtx<'_> {
                 .seat_lanes(attached.instance, attached.lanes)?;
             for k in 0..attached.lanes {
                 let at = attached.lane as usize + k as usize;
-                for (index, out) in self.exports.outputs.iter().enumerate() {
+                for out in &self.exports.outputs {
                     if !out.classes.contains(lane_class[at])
                         || !reads
                             .iter()
@@ -1555,7 +1509,6 @@ impl FireCtx<'_> {
                         &|lane| rows_of(lane, out.decl.readout),
                         attached.lane as usize + attached.lanes as usize,
                         lane_row[at],
-                        first_voxel(index, at),
                     )?;
                 }
             }
@@ -1623,7 +1576,6 @@ impl FireCtx<'_> {
         rows_of: &dyn Fn(usize) -> Vec<u32>,
         end: usize,
         lane_row: u32,
-        first_voxel: u32,
     ) -> Result<()> {
         let name = &out.decl.name;
         // A capturing lane's rows are its reader's state, not the arena's:
@@ -1818,16 +1770,10 @@ impl FireCtx<'_> {
                 )
             }
             poem_ir::InputAxis::Voxel => {
-                // An output on a scaled voxel axis (a decoder's pixels) holds
-                // its lanes' voxels at its own scale, as the run slices it.
-                let (num, den) = match self.trace.values.get(out.values[0].0 as usize) {
-                    Some(poem_ir::ValueDecl {
-                        ty: poem_ir::Ty::Tensor { shape, .. },
-                        ..
-                    }) => shape.first().and_then(|dim| dim.voxel_scale()),
-                    _ => None,
-                }
-                .unwrap_or((1, 1));
+                let rows = |lane: usize| {
+                    let (values, row) = (&self.trace.values, lane_rows(lane));
+                    (self.clip_rows).lane_rows(values, out.values[0], &row, &p.clip_starts)
+                };
                 self.programs.bind_output(
                     instance,
                     name,
@@ -1836,16 +1782,8 @@ impl FireCtx<'_> {
                     storage,
                     width,
                     width,
-                    first_voxel,
-                    held(&|lane| {
-                        let row = lane_rows(lane);
-                        Some(poem_ir::value::scaled_span(
-                            num,
-                            den,
-                            row.voxel_offset,
-                            row.voxels,
-                        ))
-                    }),
+                    rows(at).0,
+                    held(&|lane| Some(rows(lane))),
                 )
             }
         }

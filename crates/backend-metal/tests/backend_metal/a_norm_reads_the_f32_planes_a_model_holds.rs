@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! The fused norms of bf16 rows read weight planes held in F32 at that
 //! element: a model that holds its norms so answers as the host does.
 
@@ -19,7 +17,7 @@ def forward(s, inputs):
     x = rmsnorm_per_head(ops.linear.matmul(rmsnorm(x, s.r, 1e-5), s.a), s.h, 64, 1e-5)
     y = ops.elemwise.add(x, ops.linear.matmul(x, s.a))
     x = ops.linear.matmul(rmsnorm_grouped_plus_one(y, s.g, 128, 1e-5), s.a)
-    output("logits", ops.linear.lm_head(ops.gather.rows(ops.elemwise.add(x, y), inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(ops.elemwise.add(x, y).read(), s.head))
 
 def model():
     row = lambda: weight([512], dtype.f32)
@@ -39,10 +37,9 @@ def model():
 
 #[test]
 fn a_norm_reads_the_f32_planes_a_model_holds() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let trace = Program::open(
         &Source::files([
             ("norms.poem", PROGRAM),

@@ -3,6 +3,7 @@
 //! writes its turns its own way, in a module of its own; a route's
 //! `args` say which is its ([`Format`]).
 
+use crate::tools::schema;
 pub use crate::tools::xml as calls;
 pub mod dots;
 pub mod ernie;
@@ -12,9 +13,9 @@ pub mod minicpm;
 pub mod typescript;
 
 use crate::args::Args;
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::Value;
 
 /// A release's form of the template.
@@ -83,19 +84,25 @@ impl Format {
         match self {
             // The model opens its own.
             Self::Dots => false,
-            Self::Ernie => on,
-            Self::MiniCpm => minicpm::cue_opens(on),
-            Self::GigaChat => gigachat::cue_opens(on) && gigachat::cues(req),
+            Self::Ernie | Self::MiniCpm => on,
+            Self::GigaChat => on && gigachat::cues(req),
         }
     }
 
-    /// The conversation and the cue.
-    pub fn write(self, req: &ChatRequest) -> Result<Pieces, String> {
-        if req.messages.iter().any(|m| !m.images.is_empty()) {
-            return Err("the invoke driver serves language models, which take no pictures".into());
+    /// The conversation and the cue, `spans` each message's pictures and
+    /// `sounds` its clips.
+    pub fn write(
+        self,
+        req: &ChatRequest,
+        spans: &[Vec<Span>],
+        sounds: &[Vec<Span>],
+    ) -> Result<Pieces, String> {
+        let media = |m: &Message| !m.images.is_empty() || !m.clips.is_empty();
+        if self != Self::Dots && req.messages.iter().any(media) {
+            return Err("this model takes no pictures and no clips".into());
         }
         match self {
-            Self::Dots => dots::write(req),
+            Self::Dots => dots::write(req, spans, sounds),
             Self::Ernie => ernie::write(req),
             Self::GigaChat => gigachat::write(req),
             Self::MiniCpm => minicpm::write(req),
@@ -126,7 +133,7 @@ impl Format {
         };
         TurnCalls {
             opens: Opens::Marker(marker.into()),
-            parse,
+            parse: std::rc::Rc::new(parse),
         }
     }
 
@@ -135,7 +142,7 @@ impl Format {
     pub fn typed(self, name: &str, arguments: String, tools: &[String]) -> String {
         match self {
             Self::GigaChat => arguments,
-            _ => calls::typed(name, &arguments, tools),
+            _ => schema::typed(name, &arguments, tools),
         }
     }
 
@@ -170,23 +177,13 @@ pub fn split_system(req: &ChatRequest) -> (Option<&str>, &[Message]) {
 }
 
 /// An assistant turn's reasoning and content, the reasoning read out of the
-/// content where that spells it.
+/// content where that spells it and the request states none.
 pub fn reasoned(m: &Message) -> (&str, &str) {
-    let (Some((before, _)), Some((_, rest))) = (
-        m.content.split_once("</think>"),
-        m.content.rsplit_once("</think>"),
-    ) else {
-        return (&m.reasoning, &m.content);
-    };
-    if !m.reasoning.is_empty() {
-        return (&m.reasoning, &m.content);
+    match m.inline(Splits::Unstated, "<think>", "</think>") {
+        Some((reasoning, content)) => (
+            reasoning.trim_matches('\n'),
+            content.trim_start_matches('\n'),
+        ),
+        None => (m.thought(), &m.content),
     }
-    let before = before.trim_end_matches('\n');
-    let reasoning = before
-        .rsplit_once("<think>")
-        .map_or(before, |(_, after)| after);
-    (
-        reasoning.trim_start_matches('\n'),
-        rest.trim_start_matches('\n'),
-    )
 }

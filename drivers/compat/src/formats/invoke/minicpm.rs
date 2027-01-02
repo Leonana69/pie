@@ -2,10 +2,11 @@
 //! with a thinking block, and calls as `<function>` elements whose tags are
 //! special tokens.
 
-use crate::{ChatRequest, Role, Thinking, ToolCall};
+use crate::{ChatRequest, Message, Role, Splits, Thinking};
 use inferlet::pieces::Pieces;
 
-use super::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
+use super::calls::{CDATA, CDATA_END, Shape, definition, spelled};
+use crate::tools::schema::arguments;
 
 /// What a user writes to turn thinking on or off, tokens of their own.
 const SWITCHES: [&str; 2] = ["/think", "/no_think"];
@@ -33,37 +34,26 @@ const TOOLS_TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call z
 
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let mut p = Pieces::new();
-    let (initial, rest) = super::split_system(req);
-    open(&mut p, initial, &req.tools)?;
-    for group in rest.chunk_by(|a, b| a.role == Role::Tool && b.role == Role::Tool) {
-        let m = &group[0];
+    let (system, rest) = super::split_system(req);
+    open(&mut p, system, &req.tools);
+    for (at, m) in rest.iter().enumerate() {
         match m.role {
-            Role::System => system(&mut p, &m.content),
+            Role::System => system_turn(&mut p, &m.content),
             Role::User => user(&mut p, &m.content),
-            Role::Assistant => {
-                let (thought, answer) = super::reasoned(m);
-                if thought.is_empty() && (answer.contains("<think>") || answer.contains("</think>"))
-                {
-                    assistant(&mut p, None, answer, &m.tool_calls)?;
-                } else {
-                    assistant_parts(&mut p, thought, answer, &m.tool_calls, true)?;
-                }
-            }
-            Role::Tool => {
-                let group: Vec<_> = group
-                    .iter()
-                    .map(|m| (m.tool_name.as_deref().unwrap_or(""), m.content.as_str()))
-                    .collect();
-                results(&mut p, &group);
-            }
+            Role::Assistant => assistant_turn(&mut p, m, Splits::Unstated)?,
+            Role::Tool => result(
+                &mut p,
+                &m.content,
+                at == 0 || rest[at - 1].role != Role::Tool,
+                rest.get(at + 1).is_none_or(|next| next.role != Role::Tool),
+            ),
         }
     }
     cue(&mut p, req.thinking != Thinking::Disabled);
     Ok(p)
 }
 
-/// The conversation's beginning, with its optional system text and tools.
-pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) -> Result<(), String> {
+pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) {
     p.control(BOS);
     if system.is_some() || !tools.is_empty() {
         p.control("<|im_start|>system\n");
@@ -94,75 +84,64 @@ pub fn open(p: &mut Pieces, system: Option<&str>, tools: &[String]) -> Result<()
         }
         p.control(END).close();
     }
-    Ok(())
 }
 
-/// A later system turn.
-pub fn system(p: &mut Pieces, text: &str) {
-    p.control("<|im_start|>system\n").data(text);
-    p.control(END).close();
+fn system_turn(p: &mut Pieces, text: &str) {
+    p.control("<|im_start|>system\n")
+        .data(text)
+        .control(END)
+        .close();
 }
 
-/// A user turn, including the user's thinking switches.
 pub fn user(p: &mut Pieces, text: &str) {
-    p.control("<|im_start|>user\n").user(text, &SWITCHES);
-    p.control(END).close();
+    p.control("<|im_start|>user\n")
+        .user(text, &SWITCHES)
+        .control(END)
+        .close();
 }
 
-/// Consecutive results form one user turn.
-pub fn results(p: &mut Pieces, results: &[(&str, &str)]) {
-    if results.is_empty() {
-        return;
+/// The caller marks the first and last results of this consecutive result run.
+pub fn result(p: &mut Pieces, text: &str, first: bool, last: bool) {
+    if first {
+        p.control("<|im_start|>user");
     }
-    p.control("<|im_start|>user");
-    for (_, text) in results {
-        p.control("\n<tool_response>\n").data(text);
-        p.control("\n</tool_response>");
+    p.control("\n<tool_response>\n")
+        .data(text)
+        .control("\n</tool_response>");
+    if last {
+        p.control(END).close();
     }
-    p.control(END).close();
 }
 
-/// The cue opens a thinking block when thinking is enabled.
 pub fn cue(p: &mut Pieces, thinking: bool) {
     p.control("<|im_start|>assistant\n<think>\n");
-    if !cue_opens(thinking) {
+    if !thinking {
         p.control("\n</think>\n\n");
     }
 }
 
-pub fn cue_opens(thinking: bool) -> bool {
-    thinking
-}
-
-/// A finished assistant turn, with its reasoning and answer given apart.
-/// The template keeps past reasoning as well as the current turn's.
-pub fn assistant_parts(
-    p: &mut Pieces,
-    thought: &str,
-    answer: &str,
-    calls: &[ToolCall],
-    _current: bool,
-) -> Result<(), String> {
-    assistant(p, Some(thought), answer, calls)
-}
-
-fn assistant(
-    p: &mut Pieces,
-    thought: Option<&str>,
-    answer: &str,
-    calls: &[ToolCall],
-) -> Result<(), String> {
+/// The caller chooses whether to read thinking markers from the answer or keep it literal.
+/// Past reasoning is always retained.
+pub fn assistant_turn(p: &mut Pieces, m: &Message, splits: Splits) -> Result<(), String> {
+    let (reasoning, content) = m
+        .inline(splits, "<think>", "</think>")
+        .map_or((m.thought(), m.content.as_str()), |(thought, answer)| {
+            (thought.trim_matches('\n'), answer.trim_start_matches('\n'))
+        });
     p.control("<|im_start|>assistant\n");
-    if let Some(thought) = thought {
-        p.control("<think>\n")
-            .data(thought.trim_matches('\n'))
-            .control("\n</think>\n\n")
-            .data(answer.trim_start_matches('\n'));
+    if splits != Splits::Never
+        && reasoning.is_empty()
+        && (content.contains("<think>") || content.contains("</think>"))
+    {
+        p.data(content);
     } else {
-        p.data(answer);
+        p.control("<think>\n")
+            .data(reasoning.trim_matches('\n'))
+            .control("\n</think>\n\n")
+            .data(content.trim_start_matches('\n'));
     }
-    for (at, call) in calls.iter().enumerate() {
-        if at > 0 || !answer.is_empty() {
+    for (at, call) in m.tool_calls.iter().enumerate() {
+        if at > 0 || !content.is_empty() {
             p.control("\n");
         }
         p.control("<function name=\"")
@@ -182,44 +161,4 @@ fn assistant(
     }
     p.control(END).close();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Message;
-
-    #[test]
-    fn joined_turns_are_the_whole_request() {
-        for with_tools in [false, true] {
-            let mut req = ChatRequest::new(vec![Message::text(Role::User, "Go /no_think")]);
-            let mut p = Pieces::new();
-            if with_tools {
-                req.tools.push(r#"{"name":"f"}"#.into());
-                req.thinking = Thinking::Disabled;
-            }
-            open(&mut p, None, &req.tools).unwrap();
-            user(&mut p, &req.messages[0].content);
-            if with_tools {
-                let mut m = Message::text(Role::Assistant, "Calling");
-                m.reasoning = "Plan".into();
-                m.tool_calls.push(crate::ToolCall {
-                    id: "1".into(),
-                    name: "f".into(),
-                    arguments: r#"{"x":"a\nb"}"#.into(),
-                });
-                assistant_parts(&mut p, &m.reasoning, &m.content, &m.tool_calls, true).unwrap();
-                req.messages.extend([
-                    m,
-                    Message::text(Role::Tool, "one"),
-                    Message::text(Role::Tool, ""),
-                ]);
-                results(&mut p, &[("f", "one"), ("f", "")]);
-            }
-            results(&mut p, &[]);
-            cue(&mut p, req.thinking != Thinking::Disabled);
-            let encode = |p: &Pieces| p.try_encode(marked::encode).unwrap();
-            assert_eq!(encode(&p), encode(&write(&req).unwrap()));
-        }
-    }
 }

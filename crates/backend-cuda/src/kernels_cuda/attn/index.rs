@@ -24,24 +24,9 @@ const K_BLOCK: u32 = 256;
 
 pub(crate) const POOL_BLOCK: u32 = 256;
 
-#[must_use]
-fn q_rope_block(n_heads: i32) -> u32 {
-    (n_heads.unsigned_abs().div_ceil(32) * 32).max(32)
-}
-
 pub(crate) fn pool_pitch(op: &'static str, pool: &KvPool, row: i32) -> Result<(), Error> {
-    // A row of bf16 keys written into a narrower plane would spill into the
-    // next cell's; an index's keys stay bf16 at any kv.
-    if pool.keys.dtype != Dtype::Bf16 {
-        return Err(refuse(
-            op,
-            format!(
-                "an index's key rows are bf16, and this pool holds {:?} ones; declare the \
-                 index's kv space bf16",
-                pool.keys.dtype
-            ),
-        ));
-    }
+    // (the element the pool keeps them in, or that it is none)
+    kv::element(op, pool.keys.dtype)?;
     if pool.layout != 0 {
         return Err(refuse(
             op,
@@ -62,98 +47,6 @@ pub(crate) fn pool_pitch(op: &'static str, pool: &KvPool, row: i32) -> Result<()
         ));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn layernorm_rope(
-    ctx: &Ctx,
-    k: &mut Tensor,
-    positions: Tensor,
-    weight: Tensor,
-    bias: Tensor,
-    eps: f32,
-    rope_dim: u32,
-    theta: f32,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_layernorm_rope";
-    dtype_dispatch!(OP, k.dtype, { Bf16 => () });
-    debug_assert_eq!(positions.dtype, Dtype::I32, "`{OP}` reads i32 positions");
-    let head_dim = count(OP, "the index key row's width", k.width)?;
-    let rope_dim = stated(OP, rope_dim)?;
-    ctx.fire(
-        OP,
-        // A warp a row where the profile says (`kernel.elemwise.rows_vec`).
-        if ctx.tuning().rows_vec() {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_knorm_rope_warp<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(k.rows, 32))
-        } else {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_knorm_rope<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(k.rows, K_BLOCK))
-        },
-        &[
-            k.arg(),
-            k.arg(),
-            weight.arg(),
-            bias.arg(),
-            positions.arg(),
-            head_dim.arg(),
-            rope_dim.arg(),
-            theta.arg(),
-            eps.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn rope(
-    ctx: &Ctx,
-    q: &mut Tensor,
-    positions: Tensor,
-    heads: u32,
-    head_dim: u32,
-    rope_dim: u32,
-    theta: f32,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_rope";
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
-    debug_assert_eq!(positions.dtype, Dtype::I32, "`{OP}` reads i32 positions");
-    let n_heads = count(OP, "the head count this rotation states", heads)?;
-    let head_dim = stated(OP, head_dim)?;
-    let rope_dim = stated(OP, rope_dim)?;
-    ctx.fire(
-        OP,
-        // A thread a (head, pair) where the profile says
-        // (`kernel.elemwise.rows_vec`).
-        if ctx.tuning().rows_vec() {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_q_rope_pairs<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(q.rows, K_BLOCK))
-        } else {
-            Fire::at(kernel(
-                INDEX,
-                "::pie::attn::index::index_q_rope<::pie::bf16>",
-            ))
-            .apply(Launch::per_row(q.rows, q_rope_block(n_heads)))
-        },
-        &[
-            q.arg(),
-            q.arg(),
-            positions.arg(),
-            n_heads.arg(),
-            head_dim.arg(),
-            rope_dim.arg(),
-            theta.arg(),
-            ctx.stage(),
-        ],
-    )
 }
 
 /// The bytes of one DeepSeek-V4.1 FP4 index key (`attn/index.cuh`'s
@@ -316,36 +209,6 @@ pub struct QueryTurn {
     pub yarn: Option<crate::kernels_cuda::elemwise::rope::Yarn>,
 }
 
-/// [`topk`] of queries whose tail `turn` rotates first, turned as the
-/// tensor-core scorer loads them: whether it fired (nothing is fired where
-/// the scorer is another).
-#[allow(clippy::too_many_arguments)]
-pub fn topk_turned(
-    ctx: &Ctx,
-    q: RaggedTensor,
-    weights: Option<Tensor>,
-    keys: &KvPool,
-    heads: u32,
-    head_dim: u32,
-    top_k: u32,
-    ratio: u32,
-    turn: QueryTurn,
-    selection: &mut Tensor,
-) -> Result<bool, Error> {
-    ranked(
-        ctx,
-        q,
-        weights,
-        keys,
-        heads,
-        head_dim,
-        top_k,
-        ratio,
-        Some(turn),
-        selection,
-    )
-}
-
 /// [`topk`]'s blocks read back as the tokens each stands for, then the
 /// row's own open block's (`top_k * ratio + ratio - 1` a row, -1 unused):
 /// `attn.index_topk` scored `pooled_tokens`.
@@ -501,7 +364,6 @@ fn ranked(
     selection: &mut Tensor,
 ) -> Result<bool, Error> {
     const OP: &str = "attn.index_topk";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
     debug_assert_eq!(selection.dtype, Dtype::I32, "`{OP}` writes i32 page ids");
     let heads = count(OP, "the head count this ranking states", heads)?;
     let head_dim = count(OP, "the key width this ranking states", head_dim)?;
@@ -513,6 +375,12 @@ fn ranked(
     // tensor-core scorer widened as they load, where it takes the shape and
     // the tcgen05 one does not; else widened to bf16 pages for the others.
     let fp4 = fp4_keys(keys);
+    // The tensor-core scorers read bf16 rows and keys; the generic one any.
+    let row = kv::element(OP, q.data.dtype)?;
+    let plain = !fp4 && (q.data.dtype != Dtype::Bf16 || keys.keys.dtype != Dtype::Bf16);
+    if fp4 {
+        dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
+    }
     let q = if fp4 {
         if turn.is_some() || head_dim != 128 {
             return Ok(false);
@@ -597,6 +465,7 @@ fn ranked(
     #[cfg(feature = "cuda")]
     if ctx.tuning().index_tc5()
         && !fp4
+        && !plain
         && head_dim == 128
         && heads <= 64
         && selection.rows >= TC5_FROM
@@ -622,21 +491,21 @@ fn ranked(
     // The tensor-core scorer where the profile asks for it and the heads fit
     // one mma's rows at its key width.
     // (one to four tiles of 16 heads: DeepSeek-V4's indexer is 64 wide).
-    // The ranking's selection by radix (`kernel.sdpa.index_radix`) rather
-    // than forty bisection passes.
-    let radix = ctx.tuning().index_radix();
     let (entry, smem) = match heads {
         // Its slots keep a key's row in a page in 16 bits.
-        h if ctx.tuning().index_mma() && head_dim == 128 && h <= 64 && keys.page_size < 1 << 16 => {
+        h if !plain
+            && ctx.tuning().index_mma()
+            && head_dim == 128
+            && h <= 64
+            && keys.page_size < 1 << 16 =>
+        {
             let tiles: u32 = match h.unsigned_abs().div_ceil(16) {
                 1 => 1,
                 2 => 2,
                 _ => 4,
             };
             (
-                format!(
-                    "::pie::attn::index::index_topk_paged_mma<::pie::bf16, {tiles}, {radix}, {fp4}>"
-                ),
+                format!("::pie::attn::index::index_topk_paged_mma<::pie::bf16, {tiles}, {fp4}>"),
                 // The query, 16 rows a tile, and each warp's two chunks of 16
                 // keys, at 128 + 8 bf16 a row.
                 (16 * tiles + 2 * (K_BLOCK / 32) * 16) * (128 + 8) * 2,
@@ -644,7 +513,10 @@ fn ranked(
         }
         _ if turn.is_some() => return Ok(false),
         _ => (
-            format!("::pie::attn::index::index_topk_paged<::pie::bf16, {radix}>"),
+            format!(
+                "::pie::attn::index::index_topk_paged<{row}, {}>",
+                kv::element(OP, keys.keys.dtype)?
+            ),
             0,
         ),
     };
@@ -655,13 +527,7 @@ fn ranked(
             let dim = stated(OP, t.dim)?;
             let (factor, low, high) = match t.yarn {
                 Some(y) => {
-                    let (low, high) = crate::kernels_cuda::elemwise::rope::ramp_bounds(
-                        dim,
-                        t.theta,
-                        y.beta_fast,
-                        y.beta_slow,
-                        i32::try_from(y.original_max_position).unwrap_or(i32::MAX),
-                    );
+                    let (low, high) = y.ramp(t.dim, t.theta);
                     (y.factor, low, high)
                 }
                 None => (1.0, 0.0, 0.0),
@@ -733,7 +599,10 @@ pub fn topk_block_max(
     selection: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.index_topk";
-    dtype_dispatch!(OP, q.data.dtype, { Bf16 => () });
+    let (row, key) = (
+        kv::element(OP, q.data.dtype)?,
+        kv::element(OP, keys.keys.dtype)?,
+    );
     debug_assert_eq!(selection.dtype, Dtype::I32, "`{OP}` writes i32 block ids");
     let heads = count(OP, "the head count this ranking states", heads)?;
     let head_dim = count(OP, "the key width this ranking states", head_dim)?;
@@ -801,7 +670,7 @@ pub fn topk_block_max(
         OP,
         Fire::at(kernel(
             INDEX,
-            "::pie::attn::index::index_topk_block_max<::pie::bf16>",
+            &format!("::pie::attn::index::index_topk_block_max<{row}, {key}>"),
         ))
         .apply(Launch::per_row(selection.rows, K_BLOCK)),
         &[

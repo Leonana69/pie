@@ -1,18 +1,8 @@
 //! The rotary family against host references.
 
+use crate::common::host::data;
 use backend_xla::bench::{Bench, assert_close, round_bf16};
 use backend_xla::lower::stablehlo::elemwise::rope;
-
-fn data(n: usize, seed: u32) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let h = (i as u32)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(seed.wrapping_mul(40503));
-            round_bf16(((h >> 8) % 2000) as f32 / 1000.0 - 1.0)
-        })
-        .collect()
-}
 
 /// One rotated pair of a `unit`-wide run: `(lo, hi, axis, freq)`.
 type Pair = (usize, usize, usize, f32);
@@ -314,5 +304,45 @@ fn axial_pairs_turn_at_one_angle_or_each_at_its_own() {
             }
         }
         assert_close(&b.read_f32(x), &want, 1e-2, 1e-2);
+    }
+}
+
+/// A grid's blocks: three sections over the first 78 of a head's 80 columns,
+/// each a ladder of its own, a pair half the turned columns apart.
+#[test]
+fn a_blocked_turn_gives_each_section_its_own_ladder() {
+    use backend_xla::lower::stablehlo::elemwise::rope_mrope;
+    let (rows, heads, hd, rotary) = (5usize, 2usize, 80usize, 78u32);
+    let sections = [13u32; 3];
+    let width = heads * hd;
+    let pos = positions(rows * 3);
+    let xs = [11, 12].map(|seed| data(rows * width, seed));
+    let mut b = Bench::new();
+    let p = b.i32(rows as u32, 3, &pos);
+    let planes = [&xs[0], &xs[1]].map(|x| b.bf16(rows as u32, width as u32, x));
+    let [q, k] = planes;
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (q_v, k_v, p_v) = (l.read(q)?, l.read(k)?, l.read(p)?);
+                let v =
+                    rope_mrope::blocked(l.f(), q_v, k_v, p_v, sections, rotary, hd as u32, 1e4)?;
+                for (plane, v) in planes.into_iter().zip(v) {
+                    l.land(plane, v.expect("a turned plane"))?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let pairs: Vec<Pair> = (0..39)
+        .map(|i| (i, i + 39, i / 13, inv_freq(1e4, i % 13, 26)))
+        .collect();
+    let at: Vec<f32> = pos.iter().map(|&p| p as f32).collect();
+    for (plane, x) in planes.into_iter().zip(&xs) {
+        let want = turn_ref(x, width, hd, &pairs, &at, 3, 1.0);
+        assert_close(&b.read_f32(plane), &want, 1e-2, 1e-2);
     }
 }

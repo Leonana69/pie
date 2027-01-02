@@ -92,45 +92,6 @@ pub fn matmul_f32(ctx: &Ctx, act: Tensor, w: Tensor, y: &mut Tensor) -> Result<(
     }
 }
 
-pub fn matmul_bias(
-    ctx: &Ctx,
-    act: Tensor,
-    w: Tensor,
-    bias: Tensor,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    act_x_wt(ctx, "fused.matmul_bias", act, w, Some(bias), y)
-}
-
-/// `h = silu(act · gateᵀ) · (act · upᵀ)` over a packed `[gate | up]` bank in
-/// one fire, for the few rows a decode carries. `Ok(false)` when the fused
-/// fire does not cover the shape, leaving the matmul and the swiglu to the
-/// caller.
-pub fn matmul_swiglu(
-    ctx: &Ctx,
-    act: Tensor,
-    gate_up: Tensor,
-    h: &mut Tensor,
-) -> Result<bool, Error> {
-    const OP: &str = "fused.matmul_glu";
-    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
-    if gate_up.dtype != dtype::Dtype::Bf16 || gate_up.rows != 2 * h.width || h.rows == 0 {
-        return Ok(false);
-    }
-    let i = count(OP, "the intermediate width", h.width)?;
-    let k = count(OP, "the contraction", act.width)?;
-    let m = ctx.opaque_rows(stated(OP, h.rows)?);
-    #[cfg(feature = "rocm")]
-    {
-        dense::act_x_wt_swiglu(ctx, act.ptr, gate_up.ptr, h.ptr, m, i, k)
-    }
-    #[cfg(not(feature = "rocm"))]
-    {
-        let _ = (ctx, m, i, k);
-        Err(crate::kernels_cuda::jit::runtimeless(OP))
-    }
-}
-
 pub fn lm_head(ctx: &Ctx, act: Tensor, w: Tensor, y: &mut Tensor) -> Result<(), Error> {
     act_x_wt(ctx, "linear.matmul", act, w, None, y)
 }
@@ -170,142 +131,6 @@ pub fn lm_head_live(
     act_x_wt(ctx, OP, act, w, None, y)
 }
 
-/// `z = rmsnorm(x + y) · wᵀ` in one launch where that pays
-/// (`ResidualAddRmsnormMatmul`): `x + y` lands in `y_out` and the normed
-/// rows in `out`, each block norming its own copy where it stages them for
-/// the product. `Ok(false)`, landing nothing, where the product would not take
-/// the skinny kernel or the blocks' redundant norms cost more than the
-/// launch they save; the caller then runs the norm and the product apart.
-#[allow(clippy::too_many_arguments)]
-pub fn residual_add_rmsnorm_matmul(
-    ctx: &Ctx,
-    x: Tensor,
-    y: Tensor,
-    weight: Tensor,
-    plus_one: bool,
-    eps: f32,
-    w: Tensor,
-    y_out: &mut Tensor,
-    out: &mut Tensor,
-    z: &mut Tensor,
-) -> Result<bool, Error> {
-    const OP: &str = "fused.residual_add_rmsnorm_matmul";
-    if [x.dtype, y.dtype, weight.dtype, w.dtype, y_out.dtype, out.dtype, z.dtype]
-        .iter()
-        .any(|&d| d != Dtype::Bf16)
-        || x.rows != y.rows
-        || x.rows != z.rows
-        || x.width != y.width
-        // The norm's weight as a load lays it (k rows of one) or one row.
-        || u64::from(weight.rows) * u64::from(weight.width) != u64::from(x.width)
-        || w.width != x.width
-        || w.rows != z.width
-        || z.rows == 0
-    {
-        return Ok(false);
-    }
-    let n = count(OP, "the columns this projection lands", z.width)?;
-    let k = count(OP, "the contraction this projection walks", x.width)?;
-    let m = ctx.opaque_rows(stated(OP, z.rows)?);
-    #[cfg(feature = "rocm")]
-    {
-        dense::act_x_wt_normed(
-            ctx,
-            w.ptr,
-            z.ptr,
-            m,
-            n,
-            k,
-            super::gemv::SkinnyNorm {
-                x: x.ptr,
-                y: y.ptr,
-                w: weight.ptr,
-                y_out: y_out.ptr,
-                out: out.ptr,
-                eps,
-                plus_one: i32::from(plus_one),
-            },
-        )
-    }
-    #[cfg(not(feature = "rocm"))]
-    {
-        let _ = (ctx, plus_one, eps, y_out, out, m, n, k);
-        Err(crate::kernels_cuda::jit::runtimeless(OP))
-    }
-}
-
-/// `h = swiglu(rmsnorm(x + y) · gate_upᵀ)` in one launch where that pays
-/// (`ResidualAddRmsnormMatmulSwigluMatmul`'s first half): `x + y` lands in
-/// `y_out` and the normed rows in `out`, each block norming its own copy
-/// where it stages them for the packed `[gate | up]` product. `Ok(false)`,
-/// landing nothing, where the gated product would not take the skinny
-/// kernel or the blocks' redundant norms cost more than the launch they
-/// save; the caller then runs the norm and the MLP apart.
-#[allow(clippy::too_many_arguments)]
-pub fn residual_add_rmsnorm_matmul_swiglu(
-    ctx: &Ctx,
-    x: Tensor,
-    y: Tensor,
-    weight: Tensor,
-    plus_one: bool,
-    eps: f32,
-    gate_up: Tensor,
-    y_out: &mut Tensor,
-    out: &mut Tensor,
-    h: &mut Tensor,
-) -> Result<bool, Error> {
-    const OP: &str = "fused.residual_add_rmsnorm_matmul_swiglu_matmul";
-    if [
-        x.dtype,
-        y.dtype,
-        weight.dtype,
-        gate_up.dtype,
-        y_out.dtype,
-        out.dtype,
-        h.dtype,
-    ]
-    .iter()
-    .any(|&d| d != Dtype::Bf16)
-        || x.rows != y.rows
-        || x.rows != h.rows
-        || x.width != y.width
-        || u64::from(weight.rows) * u64::from(weight.width) != u64::from(x.width)
-        || gate_up.width != x.width
-        || gate_up.rows != 2 * h.width
-        || h.rows == 0
-    {
-        return Ok(false);
-    }
-    let i = count(OP, "the intermediate width", h.width)?;
-    let k = count(OP, "the contraction this projection walks", x.width)?;
-    let m = ctx.opaque_rows(stated(OP, h.rows)?);
-    #[cfg(feature = "rocm")]
-    {
-        dense::act_x_wt_swiglu_normed(
-            ctx,
-            gate_up.ptr,
-            h.ptr,
-            m,
-            i,
-            k,
-            super::gemv::SkinnyNorm {
-                x: x.ptr,
-                y: y.ptr,
-                w: weight.ptr,
-                y_out: y_out.ptr,
-                out: out.ptr,
-                eps,
-                plus_one: i32::from(plus_one),
-            },
-        )
-    }
-    #[cfg(not(feature = "rocm"))]
-    {
-        let _ = (ctx, plus_one, eps, y_out, out, m, i, k);
-        Err(crate::kernels_cuda::jit::runtimeless(OP))
-    }
-}
-
 pub fn act_x_wt(
     ctx: &Ctx,
     op: &'static str,
@@ -314,9 +139,18 @@ pub fn act_x_wt(
     bias: Option<Tensor>,
     y: &mut Tensor,
 ) -> Result<(), Error> {
+    // The libraries' products and the kernels before them are bf16's: a product
+    // over f16 takes the one written over its elements.
+    if act.dtype == Dtype::F16 {
+        super::lane_gemm::act_x_wt(ctx, op, act, w, y)?;
+        return match bias {
+            Some(bias) => crate::kernels_cuda::elemwise::pointwise::add_bias(ctx, bias, y),
+            None => Ok(()),
+        };
+    }
     dtype_dispatch!(op, act.dtype, { Bf16 => () });
-    // The product reads both operands bf16, as the CUDA twin does: a weight
-    // held at another width is refused by name, never read at this one.
+    // A weight held at another width than bf16 is refused by name, never read
+    // at this one.
     dtype_dispatch!(op, w.dtype, { Bf16 => () });
     debug_assert_eq!(
         act.rows, y.rows,
@@ -411,40 +245,4 @@ pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 2] {
         ("linear.act_quant_codes", (m * k).max(16)),
         ("linear.act_quant_scales", (m * (k / 32)).max(16)),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::act_x_wt;
-    use crate::kernels_cuda::error::Error;
-    use crate::kernels_cuda::jit::Ctx;
-    use crate::kernels_cuda::tensor::Tensor;
-    use dtype::Dtype;
-
-    /// ROCm has no verified f16 product: an f16 projection is refused by the
-    /// op's name before anything is enqueued (the plan a load compiles
-    /// fails there), never run through the bf16 one.
-    #[test]
-    #[allow(unsafe_code)]
-    fn an_f16_product_is_refused_by_name() {
-        // SAFETY: the refusal comes before any fire, so the null stream is
-        // never handed to the runtime.
-        let ctx = unsafe { Ctx::on(core::ptr::null_mut()) };
-        let act = Tensor::new(0, 4, 32, Dtype::F16);
-        let w = Tensor::new(0, 16, 32, Dtype::F16);
-        let mut y = Tensor::new(0, 4, 16, Dtype::F16);
-        let refused = act_x_wt(&ctx, "linear.matmul", act, w, None, &mut y)
-            .expect_err("an f16 product is refused");
-        assert!(
-            matches!(
-                refused,
-                Error::DtypeUnsupported {
-                    op: "linear.matmul",
-                    dtype: Dtype::F16
-                }
-            ),
-            "{refused}"
-        );
-        assert_eq!(refused.to_string(), "`linear.matmul` has no F16 kernel");
-    }
 }

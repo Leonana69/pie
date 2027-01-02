@@ -1,7 +1,6 @@
 //! The MoE family (routers, selects, the routed MLP) against host references.
 
 use backend_xla::bench::{Bench, assert_close, round_bf16};
-use backend_xla::handle::Bank;
 use backend_xla::lower::stablehlo::linear::moe;
 use dtype::Dtype;
 
@@ -80,7 +79,7 @@ fn the_routers_answer_the_host() {
     let cs = b.f32(1, se as u32, &corr_sink);
     let gs = b.f32(1, 1, &[0.75]);
     let mut outs = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..5 {
         outs.push((
             b.zeros(Dtype::I32, t as u32, k as u32),
             b.zeros(Dtype::F32, t as u32, k as u32),
@@ -190,24 +189,6 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            backend_xla::lower::lower(ctx, |l| {
-                let logits_v = l.read(x)?;
-                let bias_v = l.read(c)?;
-                let o_routes = o[5].0;
-                let o_weights = o[5].1;
-                let (v0, v1) = moe::predict_route(
-                    l.f(),
-                    logits_v,
-                    bias_v,
-                    e as u32,
-                    k as u32,
-                    o_routes.landing(),
-                    o_weights.landing(),
-                )?;
-                l.land(o_routes, v0)?;
-                l.land(o_weights, v1)?;
-                Ok(())
-            })?;
             // A fan-out past the expert count: the tail lands expert 0 at weight 0.
             backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
@@ -260,8 +241,8 @@ fn the_routers_answer_the_host() {
         return;
     }
 
-    let mut want_r: Vec<Vec<i32>> = vec![Vec::new(); 6];
-    let mut want_w: Vec<Vec<f32>> = vec![Vec::new(); 6];
+    let mut want_r: Vec<Vec<i32>> = vec![Vec::new(); 5];
+    let mut want_w: Vec<Vec<f32>> = vec![Vec::new(); 5];
     let (mut wide_r, mut wide_w) = (Vec::new(), Vec::new());
     for r in 0..t {
         let row = &lg[r * e..(r + 1) * e];
@@ -279,11 +260,10 @@ fn the_routers_answer_the_host() {
         // sigmoid family
         let sig: Vec<f32> = row.iter().map(|&v| sigmoid(v)).collect();
         let ssp: Vec<f32> = row.iter().map(|&v| sqrt_softplus(v)).collect();
-        let cases: [(usize, &[f32], bool, bool, f32); 4] = [
+        let cases: [(usize, &[f32], bool, bool, f32); 3] = [
             (2, &sig, false, true, 2.5),
             (3, &sig, true, false, 1.5),
             (4, &ssp, true, true, 1.0),
-            (5, &ssp, true, false, 1.0),
         ];
         for (slot, score, biased, renormalize, scaling) in cases {
             let rank: Vec<f32> = (0..e)
@@ -303,7 +283,7 @@ fn the_routers_answer_the_host() {
         wide_r.extend([0, 0]);
         wide_w.extend(w);
     }
-    for s in 0..6 {
+    for s in 0..5 {
         assert_eq!(b.read_i32(outs[s].0), want_r[s], "router {s} routes");
         assert_close(&b.read_f32(outs[s].1), &want_w[s], 1e-6, 1e-4);
     }
@@ -386,222 +366,56 @@ fn a_sigmoid_router_reads_f32_logits_unrounded() {
 
 // ---------------------------------------------------------------- matmuls
 
-/// A host expert bank: dequantized f32 weights `[E, N, K]` plus the planes a
-/// kernel reads.
-struct HostBank {
-    w: Vec<f32>,
-    codes: Vec<u8>,
-    scales: Vec<f32>,
-    biases: Option<Vec<f32>>,
-    scale_bytes: Vec<u8>,
-    group: u32,
-    bits: u32,
-    /// Land the codes as little-endian u32 words instead of bytes.
-    words: bool,
-}
-
-fn dense_bank(e: usize, n: usize, k: usize, seed: u32) -> HostBank {
-    let w: Vec<f32> = data(e * n * k, seed)
+/// `y[p] = W[routes[p]] · x[p / top_k]`, a token's picks in turn; a route
+/// outside the bank keeps `prev`: at so few pairs that they gather, at more,
+/// which sort, and with most crowding one expert (more rows than a tile of
+/// the loop).
+#[test]
+fn a_dense_select_answers_the_host_gathered_and_sorted() {
+    const PREV: f32 = 7.0;
+    let (e, n, k) = (6usize, 24usize, 96usize);
+    let bank: Vec<f32> = data(e * n * k, 30)
         .iter()
         .map(|v| round_bf16(v * 0.25))
         .collect();
-    HostBank {
-        w,
-        codes: Vec::new(),
-        scales: Vec::new(),
-        biases: None,
-        scale_bytes: Vec::new(),
-        group: 0,
-        bits: 16,
-        words: false,
-    }
-}
-
-impl HostBank {
-    fn land(&self, b: &mut Bench, e: usize) -> Bank {
-        let e32 = e as u32;
-        let codes = if self.words {
-            let w: Vec<u32> = self
-                .codes
-                .chunks(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            b.u32(e32, (w.len() / e) as u32, &w)
-        } else {
-            b.u8(e32, (self.codes.len() / e) as u32, &self.codes)
-        };
-        let (scales, biases) = match &self.biases {
-            Some(bi) => (
-                b.bf16(e32, (self.scales.len() / e) as u32, &self.scales),
-                Some(b.bf16(e32, (bi.len() / e) as u32, bi)),
-            ),
-            None => (
-                b.u8(e32, (self.scale_bytes.len() / e) as u32, &self.scale_bytes),
-                None,
-            ),
-        };
-        Bank {
-            codes,
-            scales,
-            biases,
-            group: self.group,
-            bits: self.bits,
-        }
-    }
-
-    fn dense(&self, b: &mut Bench, e: usize) -> backend_xla::handle::Tensor {
-        b.bf16(e as u32, (self.w.len() / e) as u32, &self.w)
-    }
-}
-
-/// `y[p] = W[routes[p]] · x_row(p) (+ bias)`, rows with a route outside the
-/// bank keep `prev`.
-#[allow(clippy::too_many_arguments)]
-fn select_ref(
-    w: &[f32],
-    e: usize,
-    n: usize,
-    k: usize,
-    x: &[f32],
-    per_token: bool,
-    routes: &[i32],
-    top_k: usize,
-    bias: Option<&[f32]>,
-    prev: f32,
-) -> Vec<f32> {
-    let mut y = vec![prev; routes.len() * n];
-    for (p, &r) in routes.iter().enumerate() {
-        if r < 0 || r as usize >= e {
-            continue;
-        }
-        let r = r as usize;
-        let xr = if per_token { p / top_k } else { p };
-        for c in 0..n {
-            let mut acc: f32 = (0..k).map(|j| w[(r * n + c) * k + j] * x[xr * k + j]).sum();
-            if let Some(bi) = bias {
-                acc += bi[r * n + c];
-            }
-            y[p * n + c] = round_bf16(acc);
-        }
-    }
-    y
-}
-
-const PREV: f32 = 7.0;
-
-/// Runs one select entry over a small (gather) and a large (ragged) fire.
-fn check_select(bank: &HostBank, e: usize, n: usize, k: usize, which: &str) {
-    let bias = data(e * n, 21);
-    // (tokens, top_k): 2x2 = 4 pairs < e gathers; 5x3 = 15 pairs sorts;
-    // then 15 pairs crowding one expert (more rows than a tile of the loop).
     for (t, tk, crowded) in [(2usize, 2usize, false), (5, 3, false), (5, 3, true)] {
         let x = data(t * k, 22);
         let mut routes: Vec<i32> = (0..t * tk)
             .map(|i| (hash(i, 23 + t as u32) % e as u32) as i32)
             .collect();
         if crowded {
-            for (i, r) in routes.iter_mut().enumerate() {
-                if i % 7 != 3 {
-                    *r = 1;
-                }
+            for (_, r) in routes.iter_mut().enumerate().filter(|(i, _)| i % 7 != 3) {
+                *r = 1;
             }
         }
         routes[1] = -1;
         let mut b = Bench::new();
         let xt = b.bf16(t as u32, k as u32, &x);
         let rt = b.i32(t as u32, tk as u32, &routes);
-        let bt = b.bf16(e as u32, n as u32, &bias);
-        let prev = vec![PREV; t * tk * n];
-        let y = b.bf16((t * tk) as u32, n as u32, &prev);
-        let biased = which == "bias";
-        let run = match which {
-            "dense" => {
-                let d = bank.dense(&mut b, e);
-                b.run(|ctx| {
-                    backend_xla::lower::lower(ctx, |l| {
-                        let x_v = l.read(xt)?;
-                        let routes_v = l.read(rt)?;
-                        let y_v = l.read(y)?;
-                        let bank_v = l.read(d)?;
-                        let o_y = y;
-                        let tuning = l.tuning();
-                        let v = moe::matmul_select(l.f(), x_v, bank_v, routes_v, y_v, tuning)?;
-                        l.land(o_y, v)
-                    })
-                })
-            }
-            _ => {
-                let bk = bank.land(&mut b, e);
-                if biased {
-                    b.run(|ctx| {
-                        backend_xla::lower::lower(ctx, |l| {
-                            let x_v = l.read(xt)?;
-                            let routes_v = l.read(rt)?;
-                            let bias_v = l.read(bt)?;
-                            let y_v = l.read(y)?;
-                            let bank_v = l.bank(bk)?;
-                            let o_y = y;
-                            let tuning = l.tuning();
-                            let v = moe::matmul_select_bias(
-                                l.f(),
-                                x_v,
-                                bank_v,
-                                bias_v,
-                                routes_v,
-                                y_v,
-                                tuning,
-                            )?;
-                            l.land(o_y, v)
-                        })
-                    })
-                } else {
-                    b.run(|ctx| {
-                        backend_xla::lower::lower(ctx, |l| {
-                            let x_v = l.read(xt)?;
-                            let routes_v = l.read(rt)?;
-                            let y_v = l.read(y)?;
-                            let bank_v = l.bank(bk)?;
-                            let o_y = y;
-                            let tuning = l.tuning();
-                            let v = moe::matmul_select_quant(
-                                l.f(),
-                                x_v,
-                                bank_v,
-                                routes_v,
-                                y_v,
-                                tuning,
-                            )?;
-                            l.land(o_y, v)
-                        })
-                    })
-                }
-            }
-        };
-        if !run.unwrap_or_else(|err| panic!("{which}: {err}\n{}", b.last_module)) {
+        let wt = b.bf16(e as u32, (n * k) as u32, &bank);
+        let y = b.bf16((t * tk) as u32, n as u32, &vec![PREV; t * tk * n]);
+        let ran = b.run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (x_v, w_v, r_v, y_v) = (l.read(xt)?, l.read(wt)?, l.read(rt)?, l.read(y)?);
+                let tuning = l.tuning();
+                let v = moe::matmul_select(l.f(), x_v, w_v, r_v, y_v, tuning)?;
+                l.land(y, v)
+            })
+        });
+        if !ran.unwrap_or_else(|err| panic!("{err}\n{}", b.last_module)) {
             return;
         }
-        let want = select_ref(
-            &bank.w,
-            e,
-            n,
-            k,
-            &x,
-            true,
-            &routes,
-            tk,
-            biased.then_some(&bias[..]),
-            PREV,
-        );
-        let got = b.read_f32(y);
+        let mut want = vec![PREV; t * tk * n];
+        for (p, &r) in routes.iter().enumerate().filter(|(_, r)| **r >= 0) {
+            for c in 0..n {
+                let row = &bank[(r as usize * n + c) * k..][..k];
+                let acc: f32 = row.iter().zip(&x[p / tk * k..]).map(|(a, b)| a * b).sum();
+                want[p * n + c] = round_bf16(acc);
+            }
+        }
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert_close(&got, &want, 0.01 * scale.max(1.0), 1e-2);
+        assert_close(&b.read_f32(y), &want, 0.01 * scale.max(1.0), 1e-2);
     }
-}
-
-#[test]
-fn a_dense_select_answers_the_host_gathered_and_sorted() {
-    let (e, n, k) = (6, 24, 96);
-    check_select(&dense_bank(e, n, k, 30), e, n, k, "dense");
 }
 
 /// The routed MLP on one sort (`moe::experts`) lands, for every token, the

@@ -1,6 +1,5 @@
 //! A release written from names and shapes, and the check that an importer
 //! reads one whole onto its program. Each family's tests use some of it.
-#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -285,6 +284,59 @@ pub fn program(arch: &str, args: &[&str]) -> Program {
         .unwrap_or_else(|why| panic!("open {arch}: {why:#}"))
 }
 
+/// The weights of the slots the program `models/<arch>` makes of `args` states.
+pub fn slotted(arch: &str, args: &[&str]) -> Vec<poem_ir::Param> {
+    let trace = (program(arch, args))
+        .trace(arch, poem::Platform::Metal, &Knobs::default())
+        .unwrap_or_else(|why| panic!("{arch} {args:?}: {why:#}"));
+    (trace.params.into_iter())
+        .filter(|param| param.placement.in_slot())
+        .collect()
+}
+
+/// Reads `release`, a file of what `slot` of the program `models/<arch>` makes of `args` holds, by
+/// what its importer reads a slot of `kind` by, and asserts each of its weights is read, once, onto all those of the
+/// slot and no other: where it is `whole`, those of the part a file may leave out among them.
+pub fn reads_slot(
+    arch: &str,
+    args: &[&str],
+    release: &Release,
+    kind: &str,
+    slot: &str,
+    whole: bool,
+) {
+    let program = program(arch, args);
+    assert!(program.slots().iter().any(|held| held == slot));
+    let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
+    let contract = (program.import_slot(&source, kind, &Knobs::default()))
+        .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"))
+        .expect("the importer reads a slot");
+    let landed: BTreeSet<&str> = (contract.tensors.iter())
+        .filter(|held| held.visibility == checkpoint::contract::Visibility::Public)
+        .map(|held| held.name.as_str())
+        .collect();
+    let slots = slotted(arch, args);
+    let of_slot = slots
+        .iter()
+        .filter(|param| whole || param.placement == poem_ir::ParamPlacement::Slot)
+        .map(|param| param.name.as_str())
+        .filter(|name| {
+            name.strip_prefix(slot)
+                .is_some_and(|name| name.starts_with('.'))
+        });
+    assert_eq!(landed, of_slot.collect(), "{arch} {args:?}");
+    let mut read = BTreeSet::new();
+    for tensor in &contract.tensors {
+        tensor.expr.visit(&mut |node| {
+            if let checkpoint::contract::Expr::Src(name) = node {
+                read.insert(name.clone());
+            }
+        });
+    }
+    let held: BTreeSet<String> = release.names.iter().cloned().collect();
+    assert_eq!(read, held, "{arch} {args:?} leaves tensors unread");
+}
+
 /// Reads `release` onto the program `models/<arch>` makes of `args`, by its
 /// importer, each weight held at the precision the release stores it at
 /// (a block-FP8 plane read as its codes and factors, not widened), and
@@ -299,11 +351,13 @@ pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
 /// declares without them is read.
 pub fn reads_whole_without(arch: &str, args: &[&str], release: &Release, without: &[&str]) {
     let read = reads(arch, args, release, without);
+    // (a packed leg opens under the leg's own name)
+    let opened = |name: &str| name.strip_suffix("_packed").unwrap_or(name).to_string();
     let unread: Vec<&str> = release
         .names
         .iter()
         .map(String::as_str)
-        .filter(|name| !read.contains(*name))
+        .filter(|name| !read.contains(&opened(name)))
         .collect();
     assert!(
         unread.is_empty(),
@@ -335,59 +389,8 @@ pub fn reads_cut(arch: &str, args: &[&str], release: &Release) {
     reads(arch, args, release, &[]);
 }
 
-/// The weights of the slots the program `models/<arch>` makes of `args` states.
-pub fn slotted(arch: &str, args: &[&str]) -> Vec<poem_ir::Param> {
-    let trace = (program(arch, args))
-        .trace(arch, poem::Platform::Metal, &Knobs::default())
-        .unwrap_or_else(|why| panic!("{arch} {args:?}: {why:#}"));
-    (trace.params.into_iter())
-        .filter(|param| param.placement.in_slot())
-        .collect()
-}
-
-/// Reads `release`, a file of what `slot` of the program `models/<arch>` makes of `args` holds, by
-/// its importer's `reader`, and asserts each of its weights is read, once, onto all those of the
-/// slot and no other: where it is `whole`, those of the part a file may leave out among them.
-pub fn reads_slot(
-    arch: &str,
-    args: &[&str],
-    release: &Release,
-    reader: &str,
-    slot: &str,
-    whole: bool,
-) {
-    let program = program(arch, args);
-    assert!(program.slots().iter().any(|held| held == slot));
-    let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
-    let contract = (program.import_slot(&source, reader, &Knobs::default()))
-        .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"))
-        .expect("the importer reads a slot");
-    let landed: BTreeSet<&str> = contract.tensors.iter().map(|t| t.name.as_str()).collect();
-    let slots = slotted(arch, args);
-    let of_slot = slots
-        .iter()
-        .filter(|param| whole || param.placement == poem_ir::ParamPlacement::Slot)
-        .map(|param| param.name.as_str())
-        .filter(|name| {
-            name.strip_prefix(slot)
-                .is_some_and(|name| name.starts_with('.'))
-        });
-    assert_eq!(landed, of_slot.collect(), "{arch} {args:?}");
-    let mut read = BTreeSet::new();
-    for tensor in &contract.tensors {
-        tensor.expr.visit(&mut |node| {
-            if let checkpoint::contract::Expr::Src(name) = node {
-                read.insert(name.clone());
-            }
-        });
-    }
-    let held: BTreeSet<String> = release.names.iter().cloned().collect();
-    assert_eq!(read, held, "{arch} {args:?} leaves tensors unread");
-}
-
-/// The program `models/<arch>` makes of `args`, what its weights are held at, `release` opened,
-/// and the contract by which its importer reads the one of the other, but for the parts
-/// `without`.
+/// The reads of `release` onto the program `models/<arch>` makes of `args`, but those of the
+/// parts `without`: the program, how it was asked for, the release, and what lands of it.
 fn contracted(
     arch: &str,
     args: &[&str],
@@ -469,10 +472,7 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
         left.is_empty(),
         "{arch} {args:?} leaves layers unread: {left:?}"
     );
-    let tensors = contract
-        .tensors
-        .iter()
-        .chain(contract.groups.iter().flat_map(|g| g.tensors.iter()));
+    let tensors = contract.tensors.iter();
     let mut landed = BTreeSet::new();
     let mut read = BTreeSet::new();
     for tensor in tensors {

@@ -373,6 +373,11 @@ pub struct Lane {
     /// The lane takes no seat; the state it carries, if any, is the record its fixed table names.
     #[serde(default)]
     pub kv_less: bool,
+    /// The lane's class reads no row of the load's kv list
+    /// (`poem_ir::LaneClass::pageless`): it names none of its pages, and its
+    /// rows are the ledger's alone.
+    #[serde(default)]
+    pub pageless: bool,
     /// The lane's class is read at its own rows
     /// (`poem_ir::LaneClass::rows_in_place`): its rows, where they are one
     /// run, are read where they lie ([`Self::table_rows`]).
@@ -382,10 +387,6 @@ pub struct Lane {
     /// committed.
     #[serde(default)]
     pub reports: u64,
-    /// Pages of this lane's to read out as the fire computes them; only to
-    /// an engine that taps ([`crate::Taps::groups`]).
-    #[serde(default)]
-    pub tap: Option<Tap>,
     /// The lane's slot refs of the kv list, of the window buffer
     /// ([`crate::SlotRole::WindowBuffer`]) and of each window list, in token
     /// order, by the shapes of the engine's [`crate::chunk::ChunkFacts`]
@@ -427,25 +428,17 @@ pub struct Lane {
     pub window: Option<WindowFold>,
     /// Whole-slot copies `[src, dst]` (logical slot refs) of each list
     /// shape, made on the stream before the fire runs, after the fires
-    /// before it: the rs list, where a lane writes buffered rows into a
-    /// slot it shared with a fork (CONTRACT-BC 18; its
-    /// `RsVerb::Buffer::pages` already name `dst`), and the window buffer,
-    /// where a lane writes rows into a partly filled slot it shares with a
-    /// fork or a prefix-cache entry (CONTRACT-BC 21; its table already
-    /// names `dst`). Every lane's copies of a fire land before any lane of it reads or writes; no two name the
-    /// same `dst`.
+    /// before it: the kv list, where a lane writes rows into a page another
+    /// set still reads (a fork's, a sealed one; its table already names
+    /// `dst`), the rs list, where it writes buffered rows into a slot it
+    /// shared with a fork (CONTRACT-BC 18; its `RsVerb::Buffer::pages`
+    /// already name `dst`), and the window buffer, where it writes rows into
+    /// a partly filled slot it shares with a fork or a prefix-cache entry
+    /// (CONTRACT-BC 21; its table already names `dst`). Every lane's copies
+    /// of a fire land before any lane of it reads or writes, a refused
+    /// lane's too; no two name the same `dst`.
     #[serde(default)]
     pub slot_copies: Vec<(ShapeId, Vec<[u32; 2]>)>,
-}
-
-/// Pool pages `pages[i]` read into host kv slots `slots[i]` as the fire
-/// writes them, a group of their planes at a time (a layer's), each group
-/// told to the engine's tap sink under `tag` as it lands.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tap {
-    pub tag: u64,
-    pub pages: Vec<u32>,
-    pub slots: Vec<u32>,
 }
 
 /// The channel a lane feeds guest input `id` from.
@@ -699,98 +692,6 @@ impl Lane {
                 }
                 self.validate_slot_bounds(facts, shape, refs, false)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Checks the lane's slot refs against the engine's chunks: each shape
-    /// stated, of the kind its table says, each piece of a fixed shape
-    /// named, every ref inside the pool (or the shape's pinned run) and off
-    /// the reserved chunks, but a window list's null ref 0 in its table; a
-    /// lane's windowed layers stated exactly where the engine states them,
-    /// its window buffer's base on a slot's first row.
-    pub fn validate_chunks(&self, facts: &ChunkFacts) -> Result<()> {
-        self.validate_snapshot_chunks(facts)?;
-        match (&self.window, facts.window_buffer()) {
-            (Some(_), None) => {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} states windowed layers the engine does not state",
-                    self.slot
-                )));
-            }
-            (None, Some(_)) if !self.kv_less => {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} states no window fold on a load with windowed layers",
-                    self.slot
-                )));
-            }
-            (Some(window), Some(shape)) => {
-                if let SlotKind::List { tokens, .. } = shape.kind
-                    && !window.base.is_multiple_of(tokens)
-                {
-                    return Err(Error::Invalid(format!(
-                        "lane in slot {} starts its window buffer at row {}, inside a slot \
-                         of {tokens} rows",
-                        self.slot, window.base
-                    )));
-                }
-            }
-            _ => {}
-        }
-        for (id, pieces) in self.record.pieces() {
-            if let Some(SlotKind::Fixed { pieces: stated }) = facts.shape(*id).map(|s| s.kind)
-                && pieces.len() != stated as usize
-            {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} names {} piece(s) of fixed shape {id}, which has {stated}",
-                    self.slot,
-                    pieces.len()
-                )));
-            }
-        }
-        let fixed: Vec<(ShapeId, Vec<u32>)> = self
-            .record
-            .pieces()
-            .iter()
-            .map(|(shape, pieces)| (*shape, pieces.iter().flatten().copied().collect()))
-            .collect();
-        let copies: Vec<(ShapeId, Vec<u32>)> = self
-            .slot_copies
-            .iter()
-            .map(|(shape, pairs)| (*shape, pairs.iter().flatten().copied().collect()))
-            .collect();
-        // Each shape's refs, whether they are fixed pieces, and whether a
-        // null ref 0 may stand among them (a window list's table).
-        let refs = self
-            .tables
-            .iter()
-            .map(|(shape, refs)| (*shape, refs.as_slice(), false, true))
-            .chain(
-                copies
-                    .iter()
-                    .map(|(shape, refs)| (*shape, refs.as_slice(), false, false)),
-            )
-            .chain(
-                fixed
-                    .iter()
-                    .map(|(shape, refs)| (*shape, refs.as_slice(), true, false)),
-            );
-        for (id, refs, fixed, table) in refs {
-            let Some(shape) = facts.shape(id) else {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} names shape {id}, which the engine does not state",
-                    self.slot
-                )));
-            };
-            if fixed == shape.kind.per_token() {
-                return Err(Error::Invalid(format!(
-                    "lane in slot {} names {:?} shape {id} as {}",
-                    self.slot,
-                    shape.kind,
-                    if fixed { "fixed" } else { "a table" }
-                )));
-            }
-            self.validate_slot_bounds(facts, shape, refs, table && shape.kind.window().is_some())?;
         }
         Ok(())
     }
@@ -1357,7 +1258,9 @@ pub fn scratch_compact(
 /// step replays them in the step's own kernels, a lane's buffered rows a
 /// kernel input and no rows of the fire (at most the run-ahead window of
 /// them, which the set's reservation holds); a wider lane's all of them,
-/// which it replays through the rung's replay scratch.
+/// which it replays through the rung's replay scratch. The rows counted as
+/// none here widen no fire's carve either: an engine lays it by the fire's
+/// own rows and lanes, whatever its lanes carry.
 #[must_use]
 pub fn lane_carried(own: u32, carried: u32) -> u32 {
     if own == 1 { 0 } else { carried }
@@ -1492,7 +1395,7 @@ impl StepMedia {
     }
 }
 
-/// A fire's patch rows by run (`inputs.run_segments()`), of each image's
+/// A fire's patch rows by run (`within = "run"`), of each image's
 /// rows and its run, `(lane, run)`, where one is known (an image of none
 /// is a run alone): an indptr of `rows.len() + 1`, one segment a run in
 /// order, the rest empty at the end.
@@ -1752,15 +1655,28 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// The rows of the widest activation rung, whatever a load's is: what a
+/// caller clears that lends no chunk of the span ([`FrameSubmission::cleared`]).
+pub const TOP_RUNG: u32 = u32::MAX;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameSubmission {
     pub steps: Vec<Step>,
+    /// The rows the activation is cleared for while the frame flies: the
+    /// span of the smallest rung that holds them lies free of state
+    /// ([`crate::chunk::ChunkFacts::act_chunks`]), and no more of it need
+    /// be. An engine whose fires lay their values in the pool lays none past
+    /// that rung's chunks, and refuses a fire that would.
+    pub cleared: u32,
 }
 
 impl FrameSubmission {
     #[must_use]
-    pub fn of(step: Step) -> FrameSubmission {
-        FrameSubmission { steps: vec![step] }
+    pub fn of(cleared: u32, step: Step) -> FrameSubmission {
+        FrameSubmission {
+            steps: vec![step],
+            cleared,
+        }
     }
 
     #[must_use]

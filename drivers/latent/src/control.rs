@@ -2,8 +2,8 @@
 //! (`control`): a ControlNet's.
 //!
 //! A model drawn under some states it (its meta's `control`): the `slots` each
-//! picture's ControlNet is laid in, one of the files the deployment reads its
-//! LoRAs from, and the `hint` each makes of a picture, so many `channels` a
+//! picture's ControlNet is laid in, one of the files the deployment keeps for
+//! its slots (`[slots] folder`), and the `hint` each makes of a picture, so many `channels` a
 //! cell of `compression` pixels a side. Its `control` reading turns a picture's
 //! pixels into that hint, once; a `denoise` lane under the control is given it
 //! at every step, by its switch (`control_1`), beside how strongly it counts.
@@ -24,7 +24,8 @@ use inferlet::latent::prelude::*;
 use inferlet::media::{Filter, Frames};
 use serde_json::Value;
 
-use crate::{Failed, init, on};
+use crate::slots::Fill;
+use crate::{Failed, on, reference};
 
 /// The reading that makes a picture's hint, and the key a request asks by.
 const CONTROL: &str = "control";
@@ -132,14 +133,15 @@ pub struct Opened {
 pub async fn open(
     req: &ImageRequest,
     body: &inferlet::serve::Blob,
+    meta: &Value,
 ) -> std::result::Result<Option<Opened>, Failed> {
     if req.controls.is_empty() {
         return Ok(None);
     }
-    let stated = Stated::of(&inferlet::meta::meta_value()?)?.ok_or_else(|| {
+    let stated = Stated::of(meta)?.ok_or_else(|| {
         refused(
             "this model is told nothing by a picture: it is served for no ControlNet (`-a \
-             controls=1` for one)",
+             control=1` for one)",
         )
     })?;
     let (asked, most) = (req.controls.len(), stated.slots.len());
@@ -159,7 +161,8 @@ pub async fn open(
         asked.push(Asked {
             name: control.name.clone(),
             kind,
-            picture: init::decoded(&control.picture, CONTROL, body).await?,
+            picture: (reference::decoded(&control.picture, body, false).await)
+                .map_err(|why| refused(format!("a picture of `control`: {why}")))?,
             strength: control.strength,
             over: (control.start, control.end),
         });
@@ -172,22 +175,36 @@ impl Opened {
         self.asked.len()
     }
 
-    /// The ControlNet of each, and the slot it is laid in.
-    pub fn fills(&self) -> Vec<inferlet::loras::Fill> {
-        (self.asked.iter().zip(&self.stated.slots))
-            .map(|(asked, slot)| inferlet::loras::Fill {
-                slot: slot.clone(),
-                name: asked.name.clone(),
-                kind: asked.kind.as_ref().map(|(kind, _)| kind.clone()),
-            })
-            .collect()
+    /// What lays the ControlNet of each in the slot that is its.
+    pub fn fills(&self) -> impl Iterator<Item = Fill<'_>> {
+        (self.asked.iter().zip(&self.stated.slots)).map(|(asked, slot)| Fill {
+            key: CONTROL,
+            slot,
+            name: &asked.name,
+            reads: asked.kind.as_ref().map(|(kind, _)| kind.as_str()),
+        })
     }
 
-    /// The size drawn under the first of them where the request names none
-    /// ([`compat::start::size_of`]).
+    /// The size drawn under the first of them where the request names none: as
+    /// many pixels as `most` in its shape, each side a multiple of `multiple`.
     pub fn size(&self, most: u64, multiple: u32) -> (u32, u32) {
         let picture = &self.asked[0].picture;
-        compat::start::size_of((picture.width(), picture.height()), most, multiple)
+        reference::scaled(picture.width(), picture.height(), most as f64, multiple)
+    }
+
+    /// What they are over a latent of `height` by `width` before any is read,
+    /// their hints stand-ins: what a pass of that size is weighed with.
+    pub fn weighed(&self, height: u32, width: u32) -> Vec<Control> {
+        let shape = [1, height, width, self.stated.channels];
+        (self.asked.iter().enumerate())
+            .map(|(at, asked)| Control {
+                hint: Channel::new(shape, dtype::f32),
+                given: self.stated.given.map(nothing),
+                strength: Channel::from([asked.strength]),
+                over: asked.over,
+                switch: switch(at),
+            })
+            .collect()
     }
 
     /// Each one's hint for a picture of `size`, laid over it as a picture
@@ -205,7 +222,7 @@ impl Opened {
         } = self.stated;
         let mut controls = Vec::new();
         for (at, asked) in self.asked.into_iter().enumerate() {
-            let picture = init::covering(asked.picture, size, Filter::Lanczos)?;
+            let picture = covering(&asked.picture, size)?;
             let cells = [size.1 / compression, size.0 / compression, channels];
             let hint = hint(pipe, at, &picture, cells)?;
             let (hint, given) = match (asked.kind, given) {
@@ -240,20 +257,6 @@ pub struct Control {
 }
 
 impl Control {
-    /// It over a latent of `height` by `width`, its hint a stand-in: what a
-    /// pass of that size is weighed with, and nothing is drawn by.
-    pub fn sized(&self, height: u32, width: u32) -> Control {
-        let shape = self.hint.shape();
-        let channels = shape.dims().last().copied().unwrap_or(1);
-        Control {
-            hint: Channel::new([1, height, width, channels], dtype::f32),
-            given: self.given,
-            strength: self.strength,
-            over: self.over,
-            switch: self.switch.clone(),
-        }
-    }
-
     /// Whether step `step` of `steps` is drawn under it: one that begins no
     /// sooner than its part does, and ends no later.
     pub fn counts(&self, step: u32, steps: u32) -> bool {
@@ -273,6 +276,21 @@ impl Control {
         }
         pass.input(at, &format!("{}_strength", self.switch), &self.strength)
     }
+}
+
+/// `picture` over a drawing of `width` by `height`: as large as covers it, and
+/// cut to it about its middle.
+fn covering(picture: &Frames, (width, height): (u32, u32)) -> std::result::Result<Frames, String> {
+    let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
+    let scale = (f64::from(width) / w).max(f64::from(height) / h);
+    let across = ((w * scale).round() as u32).max(width);
+    let down = ((h * scale).round() as u32).max(height);
+    let picture = picture.resize(across, down, Filter::Lanczos)?;
+    if (across, down) == (width, height) {
+        return Ok(picture);
+    }
+    let (left, top) = ((across - width) / 2, (down - height) / 2);
+    picture.crop(left as i32, top as i32, width, height, (0, 0, 0))
 }
 
 fn within((from, to): (f32, f32), step: u32, steps: u32) -> bool {

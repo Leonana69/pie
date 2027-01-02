@@ -9,10 +9,6 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/index.metal")),
     ),
     (
-        "attn/kv_codec.metal",
-        include_str!(concat!(source_root!(), "/attn/kv_codec.metal")),
-    ),
-    (
         "attn/kv_write.metal",
         include_str!(concat!(source_root!(), "/attn/kv_write.metal")),
     ),
@@ -91,6 +87,18 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "attn/voxel.metal",
         include_str!(concat!(source_root!(), "/attn/voxel.metal")),
+    ),
+    (
+        "attn/voxel_window.h",
+        include_str!(concat!(source_root!(), "/attn/voxel_window.h")),
+    ),
+    (
+        "attn/voxel_window.metal",
+        include_str!(concat!(source_root!(), "/attn/voxel_window.metal")),
+    ),
+    (
+        "attn/voxel_window_mpp.metal",
+        include_str!(concat!(source_root!(), "/attn/voxel_window_mpp.metal")),
     ),
     (
         "conv/conv3d.metal",
@@ -265,8 +273,12 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/linear/lora.metal")),
     ),
     (
-        "linear/lora_merge.metal",
-        include_str!(concat!(source_root!(), "/linear/lora_merge.metal")),
+        "linear/lora_mpp.metal",
+        include_str!(concat!(source_root!(), "/linear/lora_mpp.metal")),
+    ),
+    (
+        "linear/lora_row.h",
+        include_str!(concat!(source_root!(), "/linear/lora_row.h")),
     ),
     (
         "linear/mix_heads.metal",
@@ -291,6 +303,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "linear/moe/select_sg.metal",
         include_str!(concat!(source_root!(), "/linear/moe/select_sg.metal")),
+    ),
+    (
+        "linear/qmm_block.metal",
+        include_str!(concat!(source_root!(), "/linear/qmm_block.metal")),
     ),
     (
         "linear/qmm_mpp.metal",

@@ -1,12 +1,12 @@
 //! The generated row kernels a load fires: one for each `fused.region`
 //! region (poem-loop's, as the compiler folded it) and width its trace
 //! holds (`compiler.synth_regions`), each held to the row skeleton's contract
-//! ([`crate::kernels_cuda::synth::supports`]), printed by kernels-cuda and loaded
+//! ([`crate::kernels_cuda::synth::supports`]), printed by the kernel library and loaded
 //! with the model, so that no fire compiles one or loads its module.
 //!
 //! And the contraction skeletons' epilogues a load fires: one for each
 //! `fused.anchored` anchored region (`compiler.synth_anchors`), formed only
-//! where kernels-cuda serves it ([`crate::kernels_cuda::linear::skeleton::serves`])
+//! where the kernel library serves it ([`crate::kernels_cuda::linear::skeleton::serves`])
 //! and its every kernel loaded with the model.
 //!
 //! The fold forms only regions the skeleton takes; one it does not is the
@@ -113,7 +113,7 @@ pub fn serves_region(
                 } else if input.one {
                     In::One(input.dtype)
                 } else if input.shared {
-                    In::Shared(input.dtype)
+                    In::shared(input.dtype, input.every)
                 } else if input.each || is_by {
                     In::Each(input.dtype)
                 } else {
@@ -384,9 +384,8 @@ impl Regions {
         self.len() == 0
     }
 
-    /// Deterministic content fingerprint of the loaded synthesized row kernels
-    /// and anchored epilogues, used by step-boundary hot-swap (`ReloadPiepack`)
-    /// to detect schedule changes even when `.piepack` is unchanged.
+    /// A digest of the loaded row kernels and anchored epilogues, a part of
+    /// the load's schedule (`poem_exec::reload`).
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -456,8 +455,8 @@ pub(crate) fn forms(
                 In::Gathered(dtype)
             } else if one(decl) {
                 In::One(dtype)
-            } else if shared(decl) {
-                In::Shared(dtype)
+            } else if let Some(n) = shared(decl) {
+                In::shared(dtype, n)
             } else if each(decl) || is_by {
                 In::Each(dtype)
             } else {
@@ -493,20 +492,21 @@ fn aliased(ins: &[ValueId], outs: &[ValueId]) -> Option<String> {
     })
 }
 
-/// Whether `decl` is one row every row reads: a 1D `[W]` or `[1, W]` weight
+/// The elements of `decl` where it is one row every row reads: a 1D `[W]` or `[1, W]` weight
 /// or constant-shape 1D intermediate (e.g. `weight.cast(dtype.f32)` in
 /// `layernorm` / `rmsnorm_gated`), or a `[G, D]` one read whole, its rows
 /// one after another (a grouped norm's gain; one a row picks by id is
 /// gathered, not shared).
-pub(crate) fn shared(decl: &ValueDecl) -> bool {
-    matches!(
-        &decl.ty,
-        Ty::Tensor { shape, .. }
-            if matches!(
-                shape.as_slice(),
-                [poem_ir::Dim::Const(_)] | [poem_ir::Dim::Const(_), poem_ir::Dim::Const(_)]
-            )
-    )
+pub(crate) fn shared(decl: &ValueDecl) -> Option<u32> {
+    let Ty::Tensor { shape, .. } = &decl.ty else {
+        return None;
+    };
+    let held = match shape.as_slice() {
+        [poem_ir::Dim::Const(w)] => Some(*w),
+        [poem_ir::Dim::Const(g), poem_ir::Dim::Const(w)] => g.checked_mul(*w),
+        _ => None,
+    };
+    held.and_then(|n| u32::try_from(n).ok())
 }
 
 /// Whether `decl` is one element every row reads: a `[1]` weight or
@@ -600,10 +600,9 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers: vec![site(0, 0, 2), site(1, 1, 3)],
-            cover_hints: vec![],
             banks: vec![],
             drafting: Default::default(),
-            whole_tokens: Vec::new(),
+            token_rows: Vec::new(),
             patches: None,
             ragged_axes: vec![],
         };

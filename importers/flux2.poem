@@ -7,32 +7,14 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "told")
-load("../models/flux2.poem", "config")
-load("./lib/staged.poem", "reads", "via")
-load("./lib/upscale.poem", "read_upscaler")
+load("./lib/codec.poem", "read_conv", "read_conv_head")
+load("./lib/staged.poem", "via")
+load("./lib/stored.poem", "text_encoder")
+load("./lib/upscale.poem", "upscalers")
 
 def read_biased(reads, proj, stem):
     reads.read(proj.w, stem + ".weight")
     reads.read(proj.bias, stem + ".bias")
-
-def read_conv(reads, cv, stem):
-    name = stem + ".weight"
-    reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-    reads.read(cv.bias, stem + ".bias")
-
-def conv_head(reads, cv, stem, rows_stored):
-    kernel = stem + ".weight"
-    natural = list(cv.w.shape)
-    natural[0] = rows_stored
-    rows = cv.w.shape[0]
-    reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-    bias = stem + ".bias"
-    held = stored(bias)
-    want = encoding(cv.bias.dtype)
-    head = cv.bias.name + ".head"
-    reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-    reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
 
 def read_group_norm(reads, n, stem):
     reads.read(n.w, stem + ".weight")
@@ -64,25 +46,23 @@ def read_mid(reads, mid, half, own):
     read_resnet(reads, mid.res1, stem + last, own)
 
 def batch_norm(reads, v, mean, var):
-    if reads.probing:
-        reads.note(v.bn_scale, var)
-        reads.note(v.bn_rscale, var)
-        reads.note(v.bn_mean, mean)
-        return
-    bn_eps = 1e-4
-    held = stored(var)
-    shape = v.bn_scale.shape
-    var_eps = v.bn_scale.name + ".var_eps"
-    reads.push(tensor(var_eps, src(var).bias(bn_eps), held, shape = shape, internal = True))
-    for plane, op in [(v.bn_scale, "sqrt"), (v.bn_rscale, "rsqrt")]:
-        root = plane.name + ".of_var"
-        reads.push(tensor(root, out(var_eps).unary(op), held, shape = shape, internal = True))
-        want = encoding(plane.dtype)
-        reads.push(tensor(plane.name, out(root) if want == held else out(root).cast(want), want, shape = shape))
-    reads.read(v.bn_mean, mean)
-    want = encoding(v.bn_zero.dtype)
-    shape = v.bn_zero.shape
-    reads.push(tensor(v.bn_zero.name, fill(0.0, shape, raw(want.raw)), want, shape = shape))
+    def lay():
+        bn_eps = 1e-4
+        held = stored(var)
+        shape = v.bn_scale.shape
+        var_eps = v.bn_scale.name + ".var_eps"
+        reads.push(tensor(var_eps, src(var).bias(bn_eps), held, shape = shape, internal = True))
+        for plane, op in [(v.bn_scale, "sqrt"), (v.bn_rscale, "rsqrt")]:
+            root = plane.name + ".of_var"
+            reads.push(tensor(root, out(var_eps).unary(op), held, shape = shape, internal = True))
+            want = encoding(plane.dtype)
+            reads.push(tensor(plane.name, out(root) if want == held else out(root).cast(want), want, shape = shape))
+        reads.read(v.bn_mean, mean)
+        want = encoding(v.bn_zero.dtype)
+        shape = v.bn_zero.shape
+        reads.push(tensor(v.bn_zero.name, fill(0.0, shape, raw(want.raw)), want, shape = shape))
+
+    reads.read_from([(v.bn_scale, var), (v.bn_rscale, var), (v.bn_mean, mean), (v.bn_zero, [])], lay)
 
 def read_vae(reads, v):
     """FLUX.2's VAE under `vae.`: as diffusers stores it
@@ -92,7 +72,7 @@ def read_vae(reads, v):
     own = has(at("decoder.mid.block_1.conv1.weight"))
     batch_norm(reads, v, "vae.bn.running_mean", "vae.bn.running_var")
     read_conv(reads, v.post_quant_conv, at("decoder.post_quant_conv" if own else "post_quant_conv"))
-    conv_head(reads, v.quant_conv, at("encoder.quant_conv" if own else "quant_conv"), 64)
+    read_conv_head(reads, v.quant_conv, at("encoder.quant_conv" if own else "quant_conv"), 64)
 
     d = v.decoder
     read_conv(reads, d.conv_in, at("decoder.conv_in"))
@@ -128,88 +108,86 @@ PREFIXES = ["dit.", "dit.model.diffusion_model."]
 OWN = "double_stream_modulation_img.lin.weight"
 DIFFUSERS = "double_stream_modulation_img.linear.weight"
 
-def told_by():
-    """What stands before the denoiser's names in the checkpoint read, and
-    whether they are its makers' own; `None` in one that holds no FLUX.2."""
-    for p in PREFIXES:
-        for name in [OWN, DIFFUSERS]:
-            if has(p + name):
-                return (p, name == OWN)
-    return None
-
-def read_dit(reads, dit, taps, c, p, own, part):
-    """The denoiser `dit`, its tensors under `p`, by its makers' names where
-    `own`, else by diffusers'; and `taps`, what the text encoder is projected
-    by, columns of one of them. A weight that is a part of a tensor, or its
-    rows in another order, is read by `part(w, name, rows, columns)`: runs of
-    its rows in turn, or one of its columns, `None` for all."""
-    dim = c.dim
-    w = lambda ours, theirs: p + (ours if own else theirs) + ".weight"
-
-    def modulation(proj, name, order):
-        # A shift before its scale there, and after it here.
-        part(proj, name, [(i * dim, (i + 1) * dim) for i in order], None)
-
-    context = w("txt_in", "context_embedder")
-    reads.read(dit.x_embed, w("img_in", "x_embedder"))
-    if dit.context_embed != None:
-        reads.read(dit.context_embed, context)
-    for i, proj in enumerate(taps or []):
-        part(proj, context, None, (c.te_hidden * i, c.te_hidden * (i + 1)))
-    for embeds, ours, theirs in [
-        (dit.t_embed, "time_in", "time_guidance_embed.timestep_embedder"),
-        (dit.g_embed, "guidance_in", "time_guidance_embed.guidance_embedder"),
-    ]:
-        if embeds != None:
-            reads.read(embeds.linear_1, w(ours + ".in_layer", theirs + ".linear_1"))
-            reads.read(embeds.linear_2, w(ours + ".out_layer", theirs + ".linear_2"))
-
-    # Black Forest Labs' code calls what a norm holds its scale; ComfyUI's
-    # writes it as a weight.
-    scale = ".scale" if has(p + "double_blocks.0.img_attn.norm.query_norm.scale") else ".weight"
-    of_three = [1, 0, 2]
-    of_six = of_three + [3 + i for i in of_three]
-    stem = "double_stream_modulation_{}."
-    for proj, side in [(dit.mod_img, "img"), (dit.mod_txt, "txt")]:
-        modulation(proj, w(stem.format(side) + "lin", stem.format(side) + "linear"), of_six)
-    modulation(dit.mod_single, w("single_stream_modulation.lin", "single_stream_modulation.linear"), of_three)
-    if own:
-        modulation(dit.norm_out, p + "final_layer.adaLN_modulation.1.weight", [1, 0])
-    else:
-        reads.read(dit.norm_out, p + "norm_out.linear.weight")
-    reads.read(dit.proj_out, w("final_layer.linear", "proj_out"))
-
-    for i, block in enumerate(dit.double):
-        ours = "double_blocks.{}.".format(i)
-        theirs = "transformer_blocks.{}.".format(i)
-        for side, name, legs, norms, back, ff in [
-            (block.img, "img", ["to_q", "to_k", "to_v"], ["norm_q", "norm_k"], "to_out.0", "ff"),
-            (block.txt, "txt", ["add_q_proj", "add_k_proj", "add_v_proj"], ["norm_added_q", "norm_added_k"], "to_add_out", "ff_context"),
-        ]:
-            a = side.attn
-            attn, mlp = ours + name + "_attn.", ours + name + "_mlp."
-            for l, (leg, their) in enumerate(zip([a.q, a.k, a.v], legs)):
-                if own:
-                    part(leg, p + attn + "qkv.weight", [(l * dim, (l + 1) * dim)], None)
-                else:
-                    reads.read(leg, p + theirs + "attn." + their + ".weight")
-            for norm, own_norm, their in zip([a.q_norm, a.k_norm], ["query_norm", "key_norm"], norms):
-                reads.read(norm.w, p + (attn + "norm." + own_norm + scale if own else theirs + "attn." + their + ".weight"))
-            reads.read(a.out, w(attn + "proj", theirs + "attn." + back))
-            reads.read(side.ff.linear_in, w(mlp + "0", theirs + ff + ".linear_in"))
-            reads.read(side.ff.linear_out, w(mlp + "2", theirs + ff + ".linear_out"))
-
-    for i, block in enumerate(dit.single):
-        ours = "single_blocks.{}.".format(i)
-        theirs = "single_transformer_blocks.{}.attn.".format(i)
-        reads.read(block.in_proj, w(ours + "linear1", theirs + "to_qkv_mlp_proj"))
-        for norm, own_norm, their in [(block.q_norm, "query_norm", "norm_q"), (block.k_norm, "key_norm", "norm_k")]:
-            reads.read(norm.w, p + (ours + "norm." + own_norm + scale if own else theirs + their + ".weight"))
-        back = w(ours + "linear2", theirs + "to_out")
-        part(block.out_attn, back, None, (0, dim))
-        part(block.out_mlp, back, None, (dim, dim + c.inter))
-
 def checkpoints_of(c):
+    dim = c.dim
+
+    def part(reads, w, name, rows):
+        """The weight `w`, the runs `rows` of the tensor `name` in turn."""
+        if len(rows) == 1:
+            reads.read_over(w, name, lambda e: e.slice(0, rows[0] * dim, dim))
+        else:
+            reads.read_expr(w, concat(0, [src(name).slice(0, i * dim, dim) for i in rows]), names = name)
+
+    def column_block(reads, w, name, start, length):
+        reads.read_over(w, name, lambda e: e.slice(1, start, length))
+
+    def read_dit(reads, dit, taps, p, own):
+        """The denoiser `dit`, its tensors under `p`, by its makers' names
+        where `own`, else by diffusers'; and `taps`, what the text encoder is
+        projected by, columns of one of them."""
+        w = lambda ours, theirs: p + (ours if own else theirs) + ".weight"
+
+        context = w("txt_in", "context_embedder")
+        reads.read(dit.x_embed, w("img_in", "x_embedder"))
+        if dit.context_embed != None:
+            reads.read(dit.context_embed, context)
+        for i, proj in enumerate(taps or []):
+            column_block(reads, proj, context, c.te_hidden * i, c.te_hidden)
+        for embeds, ours, theirs in [
+            (dit.t_embed, "time_in", "time_guidance_embed.timestep_embedder"),
+            (dit.g_embed, "guidance_in", "time_guidance_embed.guidance_embedder"),
+        ]:
+            if embeds != None:
+                reads.read(embeds.linear_1, w(ours + ".in_layer", theirs + ".linear_1"))
+                reads.read(embeds.linear_2, w(ours + ".out_layer", theirs + ".linear_2"))
+
+        # Black Forest Labs' code calls what a norm holds its scale; ComfyUI's
+        # writes it as a weight.
+        scale = ".scale" if has(p + "double_blocks.0.img_attn.norm.query_norm.scale") else ".weight"
+
+        # A shift before its scale there, and after it here.
+        of_three = [1, 0, 2]
+        of_six = of_three + [3 + i for i in of_three]
+        stem = "double_stream_modulation_{}."
+        for proj, side in [(dit.mod_img, "img"), (dit.mod_txt, "txt")]:
+            part(reads, proj, w(stem.format(side) + "lin", stem.format(side) + "linear"), of_six)
+        part(reads, dit.mod_single, w("single_stream_modulation.lin", "single_stream_modulation.linear"), of_three)
+        if own:
+            part(reads, dit.norm_out, p + "final_layer.adaLN_modulation.1.weight", [1, 0])
+        else:
+            reads.read(dit.norm_out, p + "norm_out.linear.weight")
+        reads.read(dit.proj_out, w("final_layer.linear", "proj_out"))
+
+        for i, block in enumerate(dit.double):
+            ours = "double_blocks.{}.".format(i)
+            theirs = "transformer_blocks.{}.".format(i)
+            for side, name, legs, norms, back, ff in [
+                (block.img, "img", ["to_q", "to_k", "to_v"], ["norm_q", "norm_k"], "to_out.0", "ff"),
+                (block.txt, "txt", ["add_q_proj", "add_k_proj", "add_v_proj"], ["norm_added_q", "norm_added_k"], "to_add_out", "ff_context"),
+            ]:
+                a = side.attn
+                attn, mlp = ours + name + "_attn.", ours + name + "_mlp."
+                for l, (leg, their) in enumerate(zip([a.q, a.k, a.v], legs)):
+                    if own:
+                        part(reads, leg, p + attn + "qkv.weight", [l])
+                    else:
+                        reads.read(leg, p + theirs + "attn." + their + ".weight")
+                for norm, own_norm, their in zip([a.q_norm, a.k_norm], ["query_norm", "key_norm"], norms):
+                    reads.read(norm.w, p + (attn + "norm." + own_norm + scale if own else theirs + "attn." + their + ".weight"))
+                reads.read(a.out, w(attn + "proj", theirs + "attn." + back))
+                reads.read(side.ff.linear_in, w(mlp + "0", theirs + ff + ".linear_in"))
+                reads.read(side.ff.linear_out, w(mlp + "2", theirs + ff + ".linear_out"))
+
+        for i, block in enumerate(dit.single):
+            ours = "single_blocks.{}.".format(i)
+            theirs = "single_transformer_blocks.{}.attn.".format(i)
+            reads.read(block.in_proj, w(ours + "linear1", theirs + "to_qkv_mlp_proj"))
+            for norm, own_norm, their in [(block.q_norm, "query_norm", "norm_q"), (block.k_norm, "key_norm", "norm_k")]:
+                reads.read(norm.w, p + (ours + "norm." + own_norm + scale if own else theirs + their + ".weight"))
+            back = w(ours + "linear2", theirs + "to_out")
+            column_block(reads, block.out_attn, back, 0, dim)
+            column_block(reads, block.out_mlp, back, dim, c.inter)
+
     def read_te(reads, te):
         prefix = "te.language_model.model." if has("te.language_model.model.embed_tokens.weight") else "te.model."
         reads.read(te.embed, prefix + "embed_tokens.weight")
@@ -228,65 +206,43 @@ def checkpoints_of(c):
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
-    def read(reads, m):
-        def part(w, name, rows, columns):
-            if columns != None:
-                reads.read_over(w, name, lambda e: e.slice(1, columns[0], columns[1] - columns[0]))
-            elif len(rows) == 1:
-                reads.read_over(w, name, lambda e: e.slice(0, rows[0][0], rows[0][1] - rows[0][0]))
-            else:
-                e = src(name)
-                reads.read_expr(w, concat(0, [e.slice(0, at, to - at) for at, to in rows]), names = name)
+    def layout(told_by, own):
+        # The modulation its double-stream blocks share: any pipeline holds
+        # tensors under `dit.`.
+        found = lambda: [p for p in PREFIXES if has(p + told_by)]
 
-        p, own = told_by()
-        read_dit(reads, m.dit, m.te.proj, c, p, own, part)
-        read_te(reads, m.te)
-        read_vae(reads, m.vae)
+        def read(reads, m):
+            # (none is found where no checkpoint is at hand, as where a
+            # LoRA's layers are looked for)
+            read_dit(reads, m.dit, m.te.proj, (found() or PREFIXES)[0], own)
+            read_te(reads, m.te)
+            read_vae(reads, m.vae)
 
-    return [
-        checkpoint(
-            "hf",
-            told = told,
-            # The modulation its double-stream blocks share: any pipeline
-            # holds tensors under `dit.`.
-            recognizes = lambda checkpoint: told_by() != None,
-            extra = via(read),
-        ),
-    ]
+        return checkpoint("hf", recognizes = lambda checkpoint: found() != [], extra = via(read))
 
-def checkpoints(b, s, m):
-    """The formats a release is read in, onto the model `m` (`config(**m.args)` its
-    dimensions)."""
+    return [layout(DIFFUSERS, False), layout(OWN, True)]
+
+def checkpoints(b, s, c):
+    """The formats a release is read in, onto the model of
+    dimensions `c`."""
     # The text encoder is read up to the last hidden state the denoiser takes.
     b.passes_over("te.")
-    c = config(**m.args)
     # A denoiser in a file of its own comes with no tokenizer; [klein] reads
     # Qwen 3's, which pie ships (`importers/tokenizers/qwen3`).
     shipped = ["shipped:qwen3/tokenizer.json"] if c.te_qk_norm else []
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"] + shipped)
     return checkpoints_of(c)
 
-def upscalers(b, s, m):
-    """An upscaler in a file of its own, as what the model `m` holds in the
-    slot of its depth."""
-    read_upscaler(reads(b), s.upscaler)
+def precisions(target, c):
+    """What of the family is stored otherwise than an import stores it."""
+    # What a release leaves wide in its blocks and encoder: [klein] its text
+    # encoder, [dev] the text's own attention.
+    if not c.te_qk_norm:
+        return {"te.proj.**": compute(target), "dit.double.*.txt.attn.**": compute(target)}
+    return {"te.**": text_encoder(target), "te.proj.**": compute(target)}
 
-def loras(b, s, m):
-    """The names a LoRA of the family gives the weights it adds to, those of
-    its denoiser alone: its makers' and diffusers'. Before them stands what
-    the tool that wrote it puts there: ai-toolkit's and ComfyUI's
-    `diffusion_model.`, diffusers' `transformer.`, kohya's `lora_unet_`, or
-    nothing. A layer that is several of the model's weights, or one with its
-    rows in another order, is named by the part each is. A `.` in one stands
-    for kohya's `_` too."""
-    r = reads(b)
+# What is laid in its slots (`models/flux2.poem`).
+slots = {"upscaler": upscalers}
 
-    def part(w, name, rows, columns):
-        if columns != None:
-            r.read(w, "{}[:, {}:{}]".format(name, columns[0], columns[1]))
-        else:
-            r.read(w, "{}[{}]".format(name, "+".join(["{}:{}".format(at, to) for at, to in rows])))
-
-    for p in ["diffusion_model.", "transformer.", "lora_unet_", ""]:
-        for own in [True, False]:
-            read_dit(r, s.dit, s.te.proj, config(**m.args), p, own, part)
+# The file that answers for it.
+serves = "latent.wasm"

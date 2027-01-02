@@ -10,8 +10,7 @@ use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::{
-    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
-    ReadoutFacts,
+    BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration, ReadoutFacts,
 };
 use engine::wire::{
     ApplyResult, CohortId, ControlPlan, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole,
@@ -20,7 +19,6 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
-    TapGroups, TapSink, Tapped,
 };
 
 use crate::Shard;
@@ -31,20 +29,15 @@ const LIVE_TALLY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_s
 #[cfg(not(target_arch = "wasm32"))]
 const LIVE_TALLY_CHECK_STRIDE: u64 = 256;
 
-#[cfg(not(target_arch = "wasm32"))]
 type FatalFaultHook = Arc<dyn Fn(String) + Send + Sync>;
 
-#[cfg(not(target_arch = "wasm32"))]
 static FATAL_FAULT_HOOKS: std::sync::OnceLock<Mutex<Vec<(u64, FatalFaultHook)>>> =
     std::sync::OnceLock::new();
-#[cfg(not(target_arch = "wasm32"))]
 static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// RAII guard unregistering a process-level fatal shard fault hook on drop.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct FatalFaultGuard(u64);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for FatalFaultGuard {
     fn drop(&mut self) {
         if let Some(hooks) = FATAL_FAULT_HOOKS.get()
@@ -56,10 +49,9 @@ impl Drop for FatalFaultGuard {
 }
 
 /// Registers a callback invoked when any multi-shard `ShardGroup` observes a
-/// fatal shard disconnect/fault, enabling the coordinator (`pie serve`) to
+/// fatal shard disconnect/fault, enabling the coordinator (`pie-server`) to
 /// flush in-flight client error frames within [`DRAIN_GRACE`] and exit non-zero
 /// so its supervisor warm-restarts the replica (Rev 7 §3.4.3).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn on_fatal_shard_fault(hook: FatalFaultHook) -> FatalFaultGuard {
     let id = NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let hooks = FATAL_FAULT_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
@@ -74,7 +66,6 @@ pub fn trigger_fatal_shard_fault(reason: impl Into<String>) {
     notify_fatal_shard_fault(reason.into());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn notify_fatal_shard_fault(reason: String) {
     let snapshot: Vec<FatalFaultHook> = FATAL_FAULT_HOOKS
         .get()
@@ -84,13 +75,6 @@ fn notify_fatal_shard_fault(reason: String) {
     for hook in snapshot {
         hook(reason.clone());
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DrainReport {
-    pub reason: String,
-    pub failed_cohorts: usize,
-    pub poisoned_shards: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,10 +234,6 @@ impl ShardGroupCapacity {
         Ok(())
     }
     #[must_use]
-    pub fn all_reported(&self) -> bool {
-        self.per_shard.len() == self.spec.member_count()
-    }
-    #[must_use]
     pub fn effective_capacity_pages(&self) -> u32 {
         self.per_shard
             .values()
@@ -308,11 +288,6 @@ impl ShardGroupCapacity {
             .map(|c| c.pressure)
             .fold(0.0f32, f32::max)
     }
-    #[must_use]
-    pub fn free_logical_pages(&self) -> u32 {
-        self.effective_capacity_pages()
-            .saturating_sub(self.effective_pinned_pages())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,13 +317,10 @@ fn push_bounded<T>(buf: &mut VecDeque<T>, item: T) {
 
 struct GroupEvents {
     capacity: ShardGroupCapacity,
-    evictions: VecDeque<(u32, PageKind, Vec<u32>)>,
     faults: VecDeque<ShardFaultRecord>,
-    tapped: VecDeque<(u32, u32, Tapped)>,
     eviction_sink: Option<EvictionSink>,
     completion_sink: Option<CompletionSink>,
     capacity_sink: Option<CapacitySink>,
-    tap_sink: Option<TapSink>,
     split_steps: VecDeque<(FrameId, u32)>,
     in_flight_steps: Vec<(engine::StepDone, u32)>,
     /// The next tokens the eta's settled steps left each instance, taken by
@@ -363,13 +335,10 @@ impl GroupEvents {
     fn new(spec: ShardGroupSpec) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             capacity: ShardGroupCapacity::new(spec),
-            evictions: VecDeque::new(),
             faults: VecDeque::new(),
-            tapped: VecDeque::new(),
             eviction_sink: None,
             completion_sink: None,
             capacity_sink: None,
-            tap_sink: None,
             split_steps: VecDeque::new(),
             in_flight_steps: Vec::new(),
             next_tokens: HashMap::new(),
@@ -383,7 +352,6 @@ enum PendingCallback {
     Complete(CompletionSink, engine::StepDone, engine::StepOutcome),
     FaultComplete(CompletionSink, Vec<(engine::StepDone, u32)>, String),
     Capacity(CapacitySink, CapacityUpdate),
-    Tap(TapSink, Tapped),
 }
 
 pub type ShardLiveSnapshot = (String, Vec<(String, u64)>);
@@ -552,8 +520,9 @@ impl Holder {
         };
         if let Some(cb) = sink {
             let msg = format!("ShardGroup fire failed: {err}");
+            let by = engine::LostBy::of(err);
             for (done, lanes) in lost {
-                cb(done, engine::StepOutcome::lost(lanes, msg.clone()));
+                cb(done, engine::StepOutcome::lost(lanes, by, msg.clone()));
             }
         }
     }
@@ -651,8 +620,12 @@ impl ShardGroup {
                 },
             );
             drop(g);
-            #[cfg(not(target_arch = "wasm32"))]
-            notify_fatal_shard_fault(format!("shard 0 faulted: {reason}"));
+            // (a page is told the browser's own reason)
+            notify_fatal_shard_fault(if cfg!(target_arch = "wasm32") {
+                reason
+            } else {
+                format!("shard 0 faulted: {reason}")
+            });
         }));
         let facts = shard.facts().cloned().into_iter().map(|f| (0, f)).collect();
         let shards = [(0, shard)].into_iter().collect();
@@ -717,7 +690,6 @@ impl ShardGroup {
                                 | comm::CommTransportKind::Nccl
                                 | comm::CommTransportKind::HipIpc
                                 | comm::CommTransportKind::Rccl
-                                | comm::CommTransportKind::VkIpc
                         )
                 })
             });
@@ -784,12 +756,7 @@ impl ShardGroup {
                             g.capacity_sink.clone().map(|s| PendingCallback::Capacity(s, agg))
                         }
                         ShardEvent::EvictedDroppable { kind, pages } => {
-                            push_bounded(&mut g.evictions, (shard_id, *kind, pages.clone()));
                             g.eviction_sink.clone().map(|s| PendingCallback::Evict(s, *kind, pages.clone()))
-                        }
-                        ShardEvent::Tapped(t) => {
-                            push_bounded(&mut g.tapped, (shard_id, pp_stage, t.clone()));
-                            g.tap_sink.clone().map(|s| PendingCallback::Tap(s, t.clone()))
                         }
                         ShardEvent::Fault(reason) => {
                             push_bounded(&mut g.faults, ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: reason.clone() });
@@ -822,11 +789,10 @@ impl ShardGroup {
                     Some(PendingCallback::Complete(s, d, o)) => s(d, o),
                     Some(PendingCallback::FaultComplete(s, lost, msg)) => {
                         for (done, lanes) in lost {
-                            s(done, engine::StepOutcome::lost(lanes, msg.clone()));
+                            s(done, engine::StepOutcome::lost(lanes, engine::LostBy::Device, msg.clone()));
                         }
                     }
                     Some(PendingCallback::Capacity(s, a)) => s(a),
-                    Some(PendingCallback::Tap(s, t)) => s(t),
                     None => {}
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -972,7 +938,7 @@ impl ShardGroup {
                     min_bound(loaded.caps.limits.max_patch_rows, lim.max_patch_rows);
                 loaded.caps.limits.max_clips =
                     min_bound(loaded.caps.limits.max_clips, lim.max_clips);
-                // Each voxel class carries what every rank's rung holds.
+                // Each class carries what every rank's rungs hold.
                 for (class, theirs) in loaded
                     .caps
                     .classes
@@ -984,6 +950,7 @@ impl ShardGroup {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
+                    class.fire_rows = (class.fire_rows.into_iter().chain(theirs.fire_rows)).min();
                 }
                 loaded.caps.limits.mask_bits = match (loaded.caps.limits.mask_bits, lim.mask_bits) {
                     (0, x) | (x, 0) => x,
@@ -992,9 +959,6 @@ impl ShardGroup {
                 if let Some(c) = f.fire_ceiling {
                     loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(c.lanes);
                     loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(c.tokens);
-                }
-                if let Some(max_rec) = max_recorded_rung(&f.loaded.caps.steps) {
-                    loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(max_rec);
                 }
             }
             let (max_tok, max_lanes) =
@@ -1078,6 +1042,28 @@ impl ShardGroup {
         Ok(())
     }
 
+    #[must_use]
+    pub fn spec(&self) -> &ShardGroupSpec {
+        &self.spec
+    }
+    #[must_use]
+    pub fn facts(&self, shard_id: u32) -> Option<&ShardFacts> {
+        self.facts.get(&shard_id)
+    }
+    pub fn on_capacity_change(&self, sink: CapacitySink) {
+        self.events.lock().unwrap().capacity_sink = Some(sink);
+    }
+    pub fn on_evict(&self, sink: EvictionSink) {
+        self.events.lock().unwrap().eviction_sink = Some(sink);
+    }
+    pub fn on_completion(&self, sink: CompletionSink) {
+        self.events.lock().unwrap().completion_sink = Some(sink);
+    }
+    #[must_use]
+    pub fn capacity(&self) -> ShardGroupCapacity {
+        self.events.lock().unwrap().capacity.clone()
+    }
+
     fn apply_all_transactional(&self, m: ShardMutation, rollback: ShardMutation) -> Result<()> {
         let mut done = Vec::with_capacity(self.shards.len());
         for (&id, sh) in &self.shards {
@@ -1096,88 +1082,6 @@ impl ShardGroup {
         Ok(())
     }
 
-    #[must_use]
-    pub fn spec(&self) -> &ShardGroupSpec {
-        &self.spec
-    }
-    #[must_use]
-    pub fn facts(&self, shard_id: u32) -> Option<&ShardFacts> {
-        self.facts.get(&shard_id)
-    }
-    pub fn on_capacity_change(&self, sink: CapacitySink) {
-        self.events.lock().unwrap().capacity_sink = Some(sink);
-    }
-    pub fn on_evict(&self, sink: EvictionSink) {
-        self.events.lock().unwrap().eviction_sink = Some(sink);
-    }
-    pub fn on_completion(&self, sink: CompletionSink) {
-        self.events.lock().unwrap().completion_sink = Some(sink);
-    }
-    pub fn on_tap(&self, sink: TapSink) {
-        self.events.lock().unwrap().tap_sink = Some(sink);
-    }
-    #[must_use]
-    pub fn capacity(&self) -> ShardGroupCapacity {
-        self.events.lock().unwrap().capacity.clone()
-    }
-    pub fn drain_evictions(&self) -> Vec<(u32, PageKind, Vec<u32>)> {
-        std::mem::take(&mut self.events.lock().unwrap().evictions).into()
-    }
-    pub fn drain_faults(&self) -> Vec<ShardFaultRecord> {
-        std::mem::take(&mut self.events.lock().unwrap().faults).into()
-    }
-    pub fn drain_taps(&self) -> Vec<(u32, u32, Tapped)> {
-        std::mem::take(&mut self.events.lock().unwrap().tapped).into()
-    }
-
-    pub fn drain_on_fatal_fault(
-        &self,
-        failed_shard: u32,
-        reason: impl Into<String>,
-        active_cohorts: usize,
-    ) -> DrainReport {
-        let reason = reason.into();
-        let (pp_stage, tp_rank) = self
-            .spec
-            .member(failed_shard)
-            .map_or((0, 0), |m| (m.coord.pp_stage, m.coord.tp_rank));
-        let mut g = self.events.lock().unwrap();
-        push_bounded(
-            &mut g.faults,
-            ShardFaultRecord {
-                shard_id: failed_shard,
-                pp_stage,
-                tp_rank,
-                reason: reason.clone(),
-            },
-        );
-        g.evictions.clear();
-        DrainReport {
-            reason,
-            failed_cohorts: active_cohorts,
-            poisoned_shards: self.shards.len(),
-        }
-    }
-
-    pub fn alloc_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
-        self.apply_all(ShardMutation::AllocPages {
-            kind,
-            pages: pages.to_vec(),
-        })
-    }
-    pub fn unpin_pages(&self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> {
-        self.apply_all(ShardMutation::UnpinPages {
-            kind,
-            pages: pages.to_vec(),
-            mode,
-        })
-    }
-    pub fn free_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
-        self.apply_all(ShardMutation::FreePages {
-            kind,
-            pages: pages.to_vec(),
-        })
-    }
     pub fn pin_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
         self.apply_all_transactional(
             ShardMutation::PinPages {
@@ -1191,49 +1095,11 @@ impl ShardGroup {
             },
         )
     }
-    pub fn alloc_record(&self, record: u32) -> Result<()> {
-        self.alloc_pages(PageKind::Record, &[record])
-    }
-    pub fn unpin_records(&self, records: &[u32], mode: UnpinMode) -> Result<()> {
-        self.unpin_pages(PageKind::Record, records, mode)
-    }
-    pub fn pin_records(&self, records: &[u32]) -> Result<()> {
-        self.pin_pages(PageKind::Record, records)
-    }
-
-    pub fn ensure_fire_tokens(&self, min_tokens: u32) -> Result<u32> {
-        let mut min_ceiling = u32::MAX;
-        for sh in self.shards.values() {
-            if let Some(ApplyResult::U32(n)) = sh
-                .apply(vec![ShardMutation::EnsureFireTokens(min_tokens)])?
-                .results
-                .first()
-            {
-                min_ceiling = min_ceiling.min(*n);
-            }
-        }
-        Ok(if min_ceiling == u32::MAX {
-            0
-        } else {
-            min_ceiling
+    pub fn alloc_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        self.apply_all(ShardMutation::AllocPages {
+            kind,
+            pages: pages.to_vec(),
         })
-    }
-
-    pub fn update_shard_budget(
-        &self,
-        shard_id: u32,
-        device_bytes: Option<u64>,
-        yield_ratio: f32,
-    ) -> Result<()> {
-        let sh = self
-            .shards
-            .get(&shard_id)
-            .ok_or_else(|| Error::Invalid(format!("unknown shard_id {shard_id}")))?;
-        sh.apply(vec![ShardMutation::UpdateBudget {
-            device_bytes,
-            yield_ratio,
-        }])?;
-        Ok(())
     }
 
     pub fn fire_wave(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
@@ -1249,8 +1115,9 @@ impl ShardGroup {
                 .iter()
                 .any(|sp| !sp.step.attachments.is_empty())
         {
-            let (frame_id, eta_async, orig_barrier) = (
+            let (frame_id, cleared, eta_async, orig_barrier) = (
                 packet.frame_id,
+                packet.cleared,
                 self.eta_facts().is_some_and(|f| f.asynchronous),
                 packet.barrier,
             );
@@ -1282,6 +1149,7 @@ impl ShardGroup {
                             frame_id,
                             wave_slot,
                             steps: vec![sp],
+                            cleared,
                             barrier: orig_barrier || eta_async,
                         },
                         step_u32,
@@ -1302,6 +1170,7 @@ impl ShardGroup {
                         frame_id,
                         wave_slot,
                         steps: vec![sp],
+                        cleared,
                         barrier: orig_barrier || eta_async,
                     },
                 ) {
@@ -1625,8 +1494,9 @@ impl ShardGroup {
             };
             if let Some(cb) = sink {
                 let msg = format!("ShardGroup fire failed: {err}");
+                let by = engine::LostBy::of(&err);
                 for (done, lanes) in prior_lost {
-                    cb(done, engine::StepOutcome::lost(lanes, msg.clone()));
+                    cb(done, engine::StepOutcome::lost(lanes, by, msg.clone()));
                 }
             }
             return Err(err);
@@ -1725,14 +1595,12 @@ impl ShardGroup {
             true
         }
     }
+    /// [`engine::wire::ShardFacts::vm_packs_records`]; no pool of a group does.
     #[must_use]
-    pub fn supports_taps(&self) -> bool {
-        if self.spec.is_solo() {
-            self.eta_shard().supports_taps()
-        } else {
-            self.facts.values().any(|f| f.tap_groups.is_some())
-        }
+    pub fn vm_packs_records(&self) -> bool {
+        self.spec.is_solo() && self.eta_shard().vm_packs_records()
     }
+
     #[must_use]
     pub fn supports_vm_memory(&self) -> bool {
         if self.spec.is_solo() {
@@ -1752,17 +1620,6 @@ impl ShardGroup {
     }
     pub fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
         self.eta_shard_mut().settle_frame(ticket)
-    }
-
-    pub fn idle_pressure(&self, release: &dyn Fn() -> bool) -> Option<(f64, bool)> {
-        self.shards
-            .values()
-            .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {
-                crate::Transport::Local(core) => core.idle_pressure(release),
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::Transport::Loopback(_) | crate::Transport::Remote(_) => None,
-            })
-            .reduce(|(a, done_a), (b, done_b)| (a.max(b), done_a && done_b))
     }
 
     #[must_use]
@@ -1791,9 +1648,6 @@ impl ShardGroup {
                     (Some(ContextRule::Fits), ContextRule::Fits) => ContextRule::Fits,
                     _ => ContextRule::Fixed,
                 });
-            }
-            if let Some(r) = max_recorded_rung(&f.loaded.caps.steps) {
-                tokens = tokens.min(r);
             }
         }
         Some(FireCeiling {
@@ -1837,7 +1691,6 @@ impl ShardGroup {
         }
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
-        let page_size = self.eta_shard().page_size();
         let mut pending = self.eta_shard().take_pending_inbound();
         let use_overlay = self.has_gpu_overlay
             || self
@@ -1848,7 +1701,7 @@ impl ShardGroup {
             .iter()
             .enumerate()
             .map(|(idx, step)| {
-                let base = StepControl::from_step(step, page_size);
+                let base = StepControl::from_step(step);
                 let control = if use_overlay && !step.attachments.is_empty() {
                     let mut mask = vec![0u64; step.lanes.len().div_ceil(64).max(1)];
                     for att in &step.attachments {
@@ -1886,6 +1739,7 @@ impl ShardGroup {
                 frame_id,
                 wave_slot: self.spec.wave_slot_for(cohort),
                 steps,
+                cleared: frame.cleared,
                 barrier,
             },
         )?;
@@ -1919,49 +1773,21 @@ impl ShardGroup {
     pub fn close_program(&mut self, program: ProgramId) -> Result<()> {
         self.eta_shard_mut().close_program(program)
     }
-    pub fn fire_facts(&self, program: ProgramId) -> Result<FireFacts> {
-        self.eta_shard().fire_facts(program)
-    }
     pub fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
         self.eta_shard_mut().bind_instance(binding)
     }
-    pub fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+    pub fn close_instance(&mut self, id: InstanceId) -> Result<()> {
         self.events.lock().unwrap().next_tokens.remove(&id);
         self.eta_shard_mut().close_instance(id)
     }
     pub fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
         self.eta_shard_mut().beam_list(instance, beam)
     }
-    /// Adds LoRAs to every shard's weights. Where one refuses, none is left
-    /// on any: ranks never serve different weights.
-    pub fn merge_loras(&mut self, merge: &engine::lora::Merge) -> Result<engine::lora::Merged> {
-        let mut all = engine::lora::Merged::default();
-        for shard in self.shards.values() {
-            let answer = shard.apply(vec![ShardMutation::MergeLoras(merge.clone())]);
-            let merged = answer.and_then(|mut ack| match ack.results.pop() {
-                Some(engine::wire::ApplyResult::LorasMerged(merged)) => Ok(merged),
-                other => Err(Error::Invalid(format!("unexpected ApplyResult: {other:?}"))),
-            });
-            match merged {
-                Ok(merged) => {
-                    all.weights = all.weights.max(merged.weights);
-                    all.bytes += merged.bytes;
-                    all.computed |= merged.computed;
-                }
-                Err(err) if self.shards.len() == 1 => return Err(err),
-                Err(err) => {
-                    let none = ShardMutation::MergeLoras(engine::lora::Merge::default());
-                    for shard in self.shards.values() {
-                        shard.apply(vec![none.clone()])?;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Ok(all)
-    }
     pub fn register_adapter(&mut self, reg: &engine::adapter::AdapterRegistration) -> Result<()> {
         self.apply_all(ShardMutation::RegisterAdapter(reg.clone()))
+    }
+    pub fn lay(&mut self, fills: &[engine::Fill]) -> Result<()> {
+        self.apply_all(ShardMutation::Lay(fills.to_vec()))
     }
 
     #[must_use]
@@ -1970,12 +1796,6 @@ impl ShardGroup {
     }
     pub fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
         self.eta_shard_mut().open_channel(reg)
-    }
-    pub fn open_channels(
-        &mut self,
-        regs: &[ChannelRegistration],
-    ) -> Result<Vec<RegisteredChannel>> {
-        self.eta_shard_mut().open_channels(regs)
     }
     pub fn open_channels_and_bind(
         &mut self,
@@ -2012,6 +1832,11 @@ impl ShardGroup {
                 pairs: pairs.to_vec(),
             })
         }
+    }
+    /// Waits until every shard's device is done with what it was sent
+    /// ([`engine::Engine::await_device`]).
+    pub fn await_device(&self) -> Result<()> {
+        self.apply_all(ShardMutation::AwaitDevice)
     }
     pub fn update_budget(&self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
         self.apply_all(ShardMutation::UpdateBudget {
@@ -2230,17 +2055,19 @@ impl ShardGroup {
         pool_addr: &str,
         logical_keys: &[[u8; 32]],
         pages: &[u32],
+        record: Option<u32>,
     ) -> Result<(u64, Vec<state::ShardLayout>)> {
         if self.spec.is_solo() {
             return self
                 .eta_shard_mut()
-                .export_kv_to_pool(pool_addr, logical_keys, pages);
+                .export_kv_to_pool(pool_addr, logical_keys, pages, record);
         }
         let (mut total, mut layouts) = (0u64, Vec::with_capacity(self.shards.len()));
         let m = ShardMutation::ExportKvToPool {
             pool_addr: pool_addr.into(),
             logical_keys: logical_keys.to_vec(),
             pages: pages.to_vec(),
+            record,
         };
         for sh in self.shards.values() {
             match sh.apply(vec![m.clone()])?.results.into_iter().next() {
@@ -2268,6 +2095,7 @@ impl ShardGroup {
         src_layouts: &[state::ShardLayout],
         logical_keys: &[[u8; 32]],
         local_pages: &[u32],
+        record: Option<u32>,
     ) -> Result<u64> {
         if self.spec.is_solo() {
             return self.eta_shard_mut().import_kv_from_pool(
@@ -2275,6 +2103,7 @@ impl ShardGroup {
                 src_layouts,
                 logical_keys,
                 local_pages,
+                record,
             );
         }
         let mut total = 0u64;
@@ -2283,6 +2112,7 @@ impl ShardGroup {
             src_layouts: src_layouts.to_vec(),
             logical_keys: logical_keys.to_vec(),
             local_pages: local_pages.to_vec(),
+            record,
         };
         for sh in self.shards.values() {
             match sh.apply(vec![m.clone()])?.results.into_iter().next() {
@@ -2297,29 +2127,6 @@ impl ShardGroup {
             }
         }
         Ok(total)
-    }
-
-    #[must_use]
-    pub fn tap_groups(&self) -> Option<TapGroups> {
-        if self.spec.is_solo() {
-            return self.eta_shard().tap_groups();
-        }
-        let combined: Vec<_> = self
-            .facts
-            .values()
-            .filter_map(|f| f.tap_groups.as_ref())
-            .flatten()
-            .cloned()
-            .collect();
-        (!combined.is_empty()).then_some(combined)
-    }
-
-    pub fn subscribe_taps(&mut self, sink: TapSink) {
-        if self.spec.is_solo() {
-            self.eta_shard_mut().subscribe_taps(sink);
-        } else {
-            self.on_tap(sink);
-        }
     }
 }
 
@@ -2393,20 +2200,8 @@ fn clamp_stated_steps(caps: &mut engine::Capabilities) {
     caps.steps.shapes = new_shapes;
 }
 
-fn max_recorded_rung(steps: &engine::StatedSteps) -> Option<u32> {
-    if steps.shapes.is_empty() {
-        return None;
-    }
-    steps
-        .shapes
-        .shapes
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| u32::try_from(*idx).map_or(true, |id| !steps.eager.contains(&id)))
-        .map(|(_, s)| s.rung)
-        .max()
-}
-
+/// The shape shard `shard_id` states a step of `lanes` in, those it runs
+/// eager among them ([`engine::StatedSteps::eager`]).
 fn resolve_shard_shape(
     shard_id: u32,
     stated: Option<&engine::StatedSteps>,
@@ -2424,12 +2219,6 @@ fn resolve_shard_shape(
             "shard {shard_id} has no covering recorded rung: {gap}"
         ))
     })?;
-    if stated.eager.contains(&shape.id) {
-        return Err(Error::Invalid(format!(
-            "shard {shard_id} matched eager rung {} for step {comp}",
-            shape.id
-        )));
-    }
     Ok(Some(shape))
 }
 
@@ -2634,6 +2423,109 @@ mod tests {
         assert_eq!(chunks.eager_rungs, [16]);
     }
 
+    /// A group short of room for its graph bodies: every shard armed the
+    /// shapes of its smallest rung and stated the rest eager. An eager shape
+    /// is slower, never refused, and takes nothing off what the group fires.
+    #[test]
+    fn a_group_fires_the_shapes_its_shards_run_eager() {
+        use crate::tests::{MockBackend, test_load_request};
+        const TOP: u32 = 512;
+        struct Unarmed(MockBackend);
+        impl engine::wire::Backend for Unarmed {
+            fn kind(&self) -> &str {
+                self.0.kind()
+            }
+            fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
+                let mut facts = self.0.open(plan)?;
+                let caps = &mut facts.loaded.caps;
+                caps.chunks.act_chunks = vec![(8, 1), (64, 1), (TOP, 1)];
+                (caps.limits.max_lanes, caps.limits.max_tokens) = (8, TOP);
+                clamp_stated_steps(caps);
+                let shapes = caps.steps.shapes.shapes.iter().enumerate();
+                caps.steps.eager = shapes
+                    .filter(|(_, shape)| shape.rung > 8)
+                    .map(|(at, _)| at as u32)
+                    .collect();
+                assert!(!caps.steps.eager.is_empty());
+                Ok(facts)
+            }
+            fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
+                self.0.apply(m)
+            }
+            fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+                self.0.fire(packet)
+            }
+            fn set_event_sink(&mut self, sink: engine::wire::EventSink) {
+                self.0.set_event_sink(sink);
+            }
+        }
+        let stage = |at: u32| StageAssignment {
+            pp_stage: at,
+            tp_size: 1,
+            layer_start: at,
+            layer_end: at + 1,
+            shard_ids: vec![at],
+            backend_kind: "cpu".into(),
+        };
+        let plan = ShardGroupPlan {
+            replica_id: 0,
+            mesh: MeshDims {
+                dp: 1,
+                ep: 1,
+                pp: 2,
+                tp: 1,
+            },
+            wave_depth: 2,
+            comm: comm::CommConfig::default(),
+            stages: vec![stage(0), stage(1)],
+        };
+        let load = |at: u32| ShardLoadPlan {
+            handshake: engine::wire::ShardHandshake::default(),
+            coord: ShardCoord {
+                pp_stage: at,
+                pp_size: 2,
+                ..ShardCoord::default()
+            },
+            request: test_load_request(),
+            comm: comm::CommConfig::default(),
+            global_analysis: None,
+        };
+        let shard = || Shard::local(Box::new(Unarmed(MockBackend::new())));
+        let mut group = ShardGroup::open(
+            &plan,
+            BTreeMap::from([(0, load(0)), (1, load(1))]),
+            BTreeMap::from([(0, shard()), (1, shard())]),
+        )
+        .unwrap();
+
+        // A prompt of forty tokens, past the rung that holds bodies.
+        let step = Step {
+            lanes: vec![engine::fire::Lane {
+                tokens: vec![1; 40],
+                ..engine::fire::Lane::default()
+            }],
+            ..Step::default()
+        };
+        let packet = FramePacket {
+            frame_id: FrameId(1),
+            wave_slot: WaveSlot(0),
+            steps: vec![StepPacket {
+                control: ControlPlan::Inline(StepControl::from_step(&step)),
+                step,
+                inbound_cells: vec![],
+            }],
+            barrier: false,
+            cleared: engine::fire::TOP_RUNG,
+        };
+        let fired = group.fire_wave(CohortId(0), packet).map(|_| ());
+        let loaded = group.loaded().unwrap().caps.limits.max_tokens;
+        let ceiling = group.fire_ceiling().unwrap().tokens;
+        assert!(
+            fired.is_ok() && (loaded, ceiling) == (TOP, TOP),
+            "{fired:?}, fires of {loaded} and {ceiling} tokens at most"
+        );
+    }
+
     fn sample_pp_plan() -> ShardGroupPlan {
         ShardGroupPlan {
             replica_id: 0,
@@ -2735,7 +2627,6 @@ mod tests {
                     device_facts: None,
                     readout_facts: engine::program::ReadoutFacts::default(),
                     fire_ceiling: None,
-                    tap_groups: None,
                     cover_fingerprint: None,
                     kernel_consensus_digest: None,
                     committed_covers: Vec::new(),
@@ -2747,8 +2638,8 @@ mod tests {
                     supports_channels: false,
                     channel_hold_policy: engine::wire::ChannelHoldPolicy::None,
                     supports_peers: false,
-                    supports_taps: false,
                     supports_vm_memory: false,
+                    vm_packs_records: false,
                     vm_swap_pages: 0,
                     vm_host_chunks: 0,
                     vm_disk_chunks: 0,
@@ -2845,10 +2736,9 @@ mod tests {
                     caches: vec![],
                     banks: vec![],
                     drafting: Default::default(),
-                    whole_tokens: Vec::new(),
+                    token_rows: Vec::new(),
                     patches: None,
                     ragged_axes: vec![],
-                    cover_hints: vec![],
                     covers: vec![],
                     values: vec![],
                     nodes: vec![],
@@ -2895,11 +2785,12 @@ mod tests {
             frame_id: FrameId(7),
             wave_slot: WaveSlot(0),
             steps: vec![StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(&step, 16)),
+                control: ControlPlan::Inline(StepControl::from_step(&step)),
                 step,
                 inbound_cells: vec![],
             }],
             barrier: false,
+            cleared: engine::fire::TOP_RUNG,
         };
         group.fire_wave(CohortId(0), pkt).unwrap();
         assert!(settled.lock().unwrap().is_empty());
@@ -2957,7 +2848,7 @@ mod tests {
         }
     }
 
-    /// A solo group's shard (single-device `pie serve`) faulting reaches the
+    /// A solo group's shard (single-device `pie-server`) faulting reaches the
     /// coordinator's fatal hook as a member's does: a device that died under
     /// its engine ends the process instead of wedging it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3009,22 +2900,8 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(mine.len(), 1, "the fatal hook fires once: {mine:?}");
-        let faults = group.drain_faults();
+        let faults = &group.events.lock().unwrap().faults;
         assert_eq!(faults.len(), 1, "the group records the fault");
         assert!(faults[0].reason.contains("error 700"), "{:?}", faults[0]);
-    }
-
-    #[test]
-    fn shard_group_eviction_buffer_is_bounded_under_sustained_evictions() {
-        let mut buf = VecDeque::new();
-        for i in 0..1000u32 {
-            push_bounded(&mut buf, (0u32, PageKind::Kv, vec![i]));
-        }
-        assert_eq!(buf.len(), MAX_BUFFERED_EVENTS);
-        assert_eq!(
-            buf.front().unwrap().2,
-            vec![1000 - MAX_BUFFERED_EVENTS as u32]
-        );
-        assert_eq!(buf.back().unwrap().2, vec![999]);
     }
 }

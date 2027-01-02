@@ -5,17 +5,14 @@
 # 0, conditioned on a sinusoidal timestep embedding and, where it has one,
 # an added micro-conditioning embedding.
 #
-# It may be told what to draw by ControlNets (`control_net`): each a copy of
-# its way down and middle that reads a control picture beside the latents, and
-# whose values are added to what the way down hands to the way up. A union
-# (`_union`) reads many kinds of picture, told of each which it is.
+# What may add to what the way down hands to the way up is called with it: a
+# ControlNet (`./control.poem`), which is made of the same way down. So is what
+# its cross-attentions read beside the text: a picture's look (`./look.poem`).
 #
-# Its projections and transformer weights are the group `proj`; its
-# convolutions hold bf16 taps beside an f32 bias. Each field is named as the
-# importers read it.
+# Each field is named as the importers read it.
 
-load("//lib/elemwise.poem", "copy", "residual_add", "sinusoid")
-load("//lib/mlp.poem", "gating", "glu", "quick_gelu")
+load("//lib/elemwise.poem", "residual_add", "sinusoid")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/schedules.poem", "epsilon_velocity")
 load("//lib/vae.poem", "group_norm")
@@ -23,8 +20,8 @@ load("//lib/vae.poem", "group_norm")
 def embedder(in_dim, out_dim):
     """Two-layer SiLU embedder for timestep or micro-conditioning embeddings."""
     s = struct(
-        linear_1 = linear(in_dim, out_dim, group = "proj", bias = True),
-        linear_2 = linear(out_dim, out_dim, group = "proj", bias = True),
+        linear_1 = linear(in_dim, out_dim, bias = True),
+        linear_2 = linear(out_dim, out_dim, bias = True),
     )
 
     def forward(s, x):
@@ -38,11 +35,11 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps):
     shape1 = conv([1, 1], [1, 1], [0, 0])
     s = struct(
         norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        time_proj = linear(time_dim, c_out, group = "proj", bias = True),
+        conv1 = conv3d(c_in, c_out, 9, bias = dtype.f32),
+        time_proj = linear(time_dim, c_out, bias = True),
         norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+        conv2 = conv3d(c_out, c_out, 9, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
 
     def forward(s, x, grid, emb):
@@ -54,51 +51,39 @@ def unet_resnet(c_in, c_out, time_dim, groups, eps):
 
     return module(s, forward)
 
-def transformer_block(ch, head_dim, context_dim, eps, look = False):
+def transformer_block(ch, head_dim, context_dim, eps):
     """BasicTransformerBlock: self-attention, text cross-attention and a
-    GeGLU FFN. Where it reads a `look`, its cross-attention's query reads a
-    picture's rows too, by keys and values of their own (IP-Adapter's
-    decoupled cross-attention), and what the two read is added."""
+    GeGLU FFN. Where it is given the keys and values of a look beside the
+    text's, its cross-attention's query reads those too, and what the two read
+    is added."""
     inter = 4 * ch
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         norm1 = layernorm(ch, eps = eps),
-        attn1_q = linear(ch, ch, group = "proj"),
-        attn1_k = linear(ch, ch, group = "proj"),
-        attn1_v = linear(ch, ch, group = "proj"),
-        attn1_out = linear(ch, ch, group = "proj", bias = True),
+        attn1_q = linear(ch, ch),
+        attn1_k = linear(ch, ch),
+        attn1_v = linear(ch, ch),
+        attn1_out = linear(ch, ch, bias = True),
         norm2 = layernorm(ch, eps = eps),
-        attn2_q = linear(ch, ch, group = "proj"),
-        attn2_k = linear(context_dim, ch, group = "proj"),
-        attn2_v = linear(context_dim, ch, group = "proj"),
-        attn2_out = linear(ch, ch, group = "proj", bias = True),
-        look_k = linear(context_dim, ch, group = "proj") if look else None,
-        look_v = linear(context_dim, ch, group = "proj") if look else None,
+        attn2_q = linear(ch, ch),
+        attn2_k = linear(context_dim, ch),
+        attn2_v = linear(context_dim, ch),
+        attn2_out = linear(ch, ch, bias = True),
         norm3 = layernorm(ch, eps = eps),
-        ff_in = linear(ch, 2 * inter, group = "proj", bias = True),
-        ff_out = linear(inter, ch, group = "proj", bias = True),
+        ff_in = linear(ch, 2 * inter, bias = True),
+        ff_out = linear(inter, ch, bias = True),
     )
 
-    def forward(s, x, kv_ctx, vg_csr, cg_csr, lg_csr):
+    def forward(s, x, kv_ctx, at):
         h1 = s.norm1(x)
-        o1 = ops.attn.ragged(
-            s.attn1_q(h1),
-            s.attn1_k(h1),
-            s.attn1_v(h1),
-            vg_csr,
-            vg_csr,
-            head_dim,
-            sm_scale,
-            group_block_diagonal(),
-        )
+        o1 = ops.attention(s.attn1_q(h1), s.attn1_k(h1), s.attn1_v(h1), head_dim, sm_scale, grid = at)
         x = residual_add(s.attn1_out(o1), x)
 
         q = s.attn2_q(s.norm2(x))
-        o2 = ops.attn.ragged(q, kv_ctx[0], kv_ctx[1], vg_csr, cg_csr, head_dim, sm_scale, group_block_diagonal())
-        if s.look_k != None:
-            # (a group with no picture has no such rows, and reads zeros)
-            seen = ops.attn.ragged(q, kv_ctx[2], kv_ctx[3], vg_csr, lg_csr, head_dim, sm_scale, group_block_diagonal())
-            o2 = residual_add(seen, o2)
+        o2 = ops.attention(q, kv_ctx[0], kv_ctx[1], head_dim, sm_scale, grid = at)
+        if len(kv_ctx) > 2:
+            # (a group of no look has no such rows, and reads zeros)
+            o2 = residual_add(ops.attention(q, kv_ctx[2], kv_ctx[3], head_dim, sm_scale, grid = at), o2)
         x = residual_add(s.attn2_out(o2), x)
 
         val, gate = ops.gather.split_cols(s.ff_in(s.norm3(x)), inter)
@@ -106,20 +91,20 @@ def transformer_block(ch, head_dim, context_dim, eps, look = False):
 
     return module(s, forward)
 
-def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps, look = False):
+def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
     """Transformer2DModel: GroupNorm, `proj_in`, `depth` transformer blocks,
     `proj_out` (the 1x1 projections held as linears) and its residual."""
     s = struct(
         norm = group_norm(ch, groups, 1e-6),
-        proj_in = linear(ch, ch, group = "proj", bias = True),
-        blocks = [transformer_block(ch, head_dim, context_dim, eps, look) for _ in range(depth)],
-        proj_out = linear(ch, ch, group = "proj", bias = True),
+        proj_in = linear(ch, ch, bias = True),
+        blocks = [transformer_block(ch, head_dim, context_dim, eps) for _ in range(depth)],
+        proj_out = linear(ch, ch, bias = True),
     )
 
-    def forward(s, x, grid, kvs, vg_csr, cg_csr, lg_csr):
+    def forward(s, x, grid, kvs, at):
         h = s.proj_in(s.norm(x, grid, False))
         for b, kv_ctx in zip(s.blocks, kvs):
-            h = b(h, kv_ctx, vg_csr, cg_csr, lg_csr)
+            h = b(h, kv_ctx, at)
         return ops.elemwise.add(x, s.proj_out(h))
 
     return module(s, forward)
@@ -131,16 +116,17 @@ def unet_grid(channels):
     many halvings divide reaches exactly."""
     return 1 << (len(channels) - 1)
 
-def look_blocks(c):
-    """The attention blocks of the U-Net of the dimensions `c`, each by its
-    name in diffusers, in the order of `look_strength`'s columns: down, middle,
-    up."""
+def attention_blocks(c, mid_depth):
+    """The attention blocks of the UNet of the dimensions `c`, in the order it
+    reads its text (down, middle, up): each one's name in diffusers, its
+    channels and its depth."""
     n = len(c.channels)
-    down = ["down_blocks.{}.attentions.{}".format(i, r) for i in range(n) if c.transformer_depths[i] > 0 for r in range(c.layers_per_block)]
-    up = ["up_blocks.{}.attentions.{}".format(i, r) for i in range(n) if c.transformer_depths[n - 1 - i] > 0 for r in range(c.layers_per_block + 1)]
-    return down + ["mid_block.attentions.0"] + up
+    down = [("down_blocks.{}.attentions.{}".format(i, r), c.channels[i], c.transformer_depths[i]) for i in range(n) if c.transformer_depths[i] > 0 for r in range(c.layers_per_block)]
+    rev = lambda i: n - 1 - i
+    up = [("up_blocks.{}.attentions.{}".format(i, r), c.channels[rev(i)], c.transformer_depths[rev(i)]) for i in range(n) if c.transformer_depths[rev(i)] > 0 for r in range(c.layers_per_block + 1)]
+    return down + [("mid_block.attentions.0", c.channels[-1], mid_depth)] + up
 
-def _skips(c):
+def skips(c):
     """The channels of each of the values the way down of the dimensions `c`
     hands to the way up, in the order it makes them."""
     chs = c.channels
@@ -151,8 +137,8 @@ def _skips(c):
             widths.append(ch)
     return widths
 
-def _way_down(c, head_dims, mid_depth, look = False):
-    """The fields of a U-Net's way down and its middle."""
+def way_down(c, head_dims, mid_depth):
+    """The fields of a UNet's way down and its middle."""
     res, attn, down = [], [], []
     c_prev = c.channels[0]
     for i, ch in enumerate(c.channels):
@@ -160,260 +146,83 @@ def _way_down(c, head_dims, mid_depth, look = False):
         for _ in range(c.layers_per_block):
             stage_r.append(unet_resnet(c_prev, ch, c.time_dim, c.unet_groups, c.unet_eps))
             stage_a.append(
-                spatial_transformer(ch, c.transformer_depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps, look)
+                spatial_transformer(ch, c.transformer_depths[i], head_dims[i], c.context_dim, c.unet_groups, c.unet_eps)
                 if c.transformer_depths[i] > 0 else None,
             )
             c_prev = ch
         res.append(stage_r)
         attn.append(stage_a)
-        down.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.channels) else None)
+        down.append(conv3d(ch, ch, 9, bias = dtype.f32) if i + 1 < len(c.channels) else None)
     top = c.channels[-1]
     return dict(
         down_res = res,
         down_attn = attn,
         down_conv = down,
         mid_res0 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps),
-        mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps, look),
+        mid_attn = spatial_transformer(top, mid_depth, head_dims[-1], c.context_dim, c.unet_groups, c.unet_eps),
         mid_res1 = unet_resnet(top, top, c.time_dim, c.unet_groups, c.unet_eps),
     )
 
-def _walk_down(s, x, g, emb, arm, down_kvs, mid_kvs, cg_csr, lg_csr):
+def text_kvs(st, ctx):
+    """The keys and values each block of the spatial transformer `st`, where
+    there is one, reads of the text rows `ctx`."""
+    return [(b.attn2_k(ctx), b.attn2_v(ctx)) for b in st.blocks] if st != None else None
+
+def walk_down(s, x, g, emb, down_kvs, mid_kvs):
     """`x`, what `conv_in` made on the grid `g`, through the way down and the
-    middle of `s` (`_way_down`). Returns the middle's value and its grid, what
-    the way up reads beside it, and each stage's embedding and latent rows'
-    bounds (`arm`'s groups') at its grid."""
+    middle of `s` (`way_down`). Returns the middle's value and its grid, what
+    the way up reads beside it, and each stage's embedding and grid (the up
+    path's stage reads its twin's)."""
     # (diffusers pads 1 on each side; on the even extents a UNet takes, the
     # far pad is never read, and padding the near side alone keeps the
     # out rows a quarter of the in)
     shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
-    skips, embs, csrs = [x], [emb], []
+    handed, embs, grids = [x], [emb], []
     for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
-        csr = arm.group_indptr_at(g)
-        csrs.append(csr)
+        grids.append(g)
         for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
             x = res(x, g, emb)
             if attn != None:
-                x = attn(x, g, kvs, csr, cg_csr, lg_csr)
-            skips.append(x)
+                x = attn(x, g, kvs, g)
+            handed.append(x)
         if dnc != None:
             emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
             x, g = dnc(x, g, shape_down)
-            skips.append(x)
+            handed.append(x)
             embs.append(emb)
     x = s.mid_res0(x, g, emb)
-    x = s.mid_attn(x, g, mid_kvs, csrs[-1], cg_csr, lg_csr)
-    return s.mid_res1(x, g, emb), g, skips, embs, csrs
+    x = s.mid_attn(x, g, mid_kvs, grids[-1])
+    return s.mid_res1(x, g, emb), g, handed, embs, grids
 
-def _embedded(s, img_in, t, channels, add_embed_in, given = None):
-    """Each lane's embedding of its timestep `t` and, where `add_embed_in` is
-    given, of its size and pooled text; and those two inputs. `given`, the
-    inputs, where another embedder of the same lanes read them."""
-    temb = s.time_embed(sinusoid(t, channels, 10000.0, True, 1.0).cast(dtype.bf16))
-    if add_embed_in == None:
-        return temb, None
-    ids = 256
-    size, pooled = given or (
-        img_in.input("image_size", dtype.f32, "lane", 2),
-        img_in.input("pooled", dtype.bf16, "lane", add_embed_in - 6 * ids),
-    )
+def sized_inputs(img_in, add_embed_in):
+    """What a UNet that embeds a micro-conditioning of `add_embed_in` reads for
+    it: each lane's `image_size` and its `pooled` text."""
+    size = img_in.input("image_size", "lane", 2, dtype.f32)
+    return size, img_in.input("pooled", "lane", add_embed_in - 6 * _SIZE_IDS)
+
+# The width of a size's sinusoids.
+_SIZE_IDS = 256
+
+def embedded(s, t, channels, sized = None):
+    """Each lane's embedding of its timestep `t` and, where it reads them, of
+    its size and pooled text (`sized_inputs`)."""
+    temb = s.time_embed(sinusoid(t, channels, 10000.0, True, 1.0).cast())
+    if sized == None:
+        return temb
+    size, pooled = sized
     h, w = ops.gather.split_cols(size, 1)
     crop = h * 0.0
     # (original size, crop's top-left, target size)
-    times = [sinusoid(x, ids, 10000.0, True, 1.0).cast(dtype.bf16) for x in [h, w, crop, crop, h, w]]
-    return ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times))), (size, pooled)
+    times = [sinusoid(x, _SIZE_IDS, 10000.0, True, 1.0).cast() for x in [h, w, crop, crop, h, w]]
+    return ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times)))
 
-# The channels of the convolutions that read a control picture, from its pixels
-# to its latents' grid, each side halved where the channels change.
-_HINT = [16, 32, 96, 256]
-
-# The kinds of picture a union ControlNet reads, each by the name a request
-# gives it, and its place among those its makers count (xinsir's, in which
-# lines drawn by hand, a line art and Canny's edges are one). A file holds the
-# first so many of `_UNION_ROWS`; the last two, a blurred picture and one with
-# a hole, are no picture to draw by, and are read by nothing here.
-UNION_KINDS = {"pose": 0, "depth": 1, "scribble": 2, "lines": 3, "edges": 3, "normal": 4, "segment": 5}
-_UNION_ROWS = 8
-
-# The width of the sinusoids that say which kinds are given.
-_UNION_IDS = 256
-
-def _union(c):
-    """What a union ControlNet holds beside a plain one's weights (diffusers'
-    `ControlNetUnionModel`): an embedding of which kind its picture is
-    (`given`), added to the timestep's, and a shift of that picture's hint
-    (`shift`), which one transformer layer makes of the hint's mean, told its
-    kind (`kinds`). That layer attends over the pictures drawn at once, not
-    over what is read of one (its makers' `nn.MultiheadAttention` takes its
-    first axis, theirs, for the rows), and those of a guided pair are one: a
-    picture attends to itself, and what it reads is its own value (`v`)."""
-    ch = c.channels[0]
-    one = lambda a, b: linear(a, b, dtype.f32, bias = True)
-    return struct(
-        given = embedder(_UNION_ROWS * _UNION_IDS, c.time_dim),
-        kinds = weight([_UNION_ROWS, ch], dtype.f32),
-        norm1 = layernorm(ch, dtype.f32),
-        v = one(ch, ch),
-        out = one(ch, ch),
-        norm2 = layernorm(ch, dtype.f32),
-        ff_in = one(ch, 4 * ch),
-        ff_out = one(4 * ch, ch),
-        shift = one(ch, ch),
-    )
-
-def _union_given(u, kind):
-    """Each lane's embedding of the one kind `kind` its picture is."""
-    kind = kind.cast(dtype.f32)
-    given = lambda at: kind.eq(float(at)).select(fill_like(kind, 1.0), fill_like(kind, 0.0))
-    rows = [sinusoid(given(at), _UNION_IDS, 10000.0, True, 1.0).cast(dtype.bf16) for at in range(_UNION_ROWS)]
-    return u.given(ops.gather.concat_cols(rows))
-
-def _union_shift(u, kind, mean):
-    """The shift of each lane's hint, of the hint's `mean`."""
-    x = mean + ops.gather.embed(kind, u.kinds, _UNION_ROWS)
-    x = x + u.out(u.v(u.norm1(x)))
-    x = x + u.ff_out(quick_gelu(u.ff_in(u.norm2(x))))
-    return u.shift(x)
-
-def control_net(c, head_dims, mid_depth, add_embed_in = None, union = False):
-    """A ControlNet of the U-Net of the dimensions `c` (Zhang et al., arXiv
-    2302.05543; diffusers' `ControlNetModel`): that U-Net's way down and middle
-    with weights of its own, the convolutions that read a control picture
-    (`hint_*`), and a projection of each value it hands over (`zero_*`). One
-    that may be a `union` has a part (`union`, `_union`) that the file of a
-    plain one leaves out."""
-    one = lambda ch: linear(ch, ch, group = "proj", bias = True)
-    cv = lambda a, b: conv3d(a, b, 9, dtype.bf16, bias = dtype.f32)
-    fields = dict(time_embed = embedder(c.channels[0], c.time_dim))
-    if add_embed_in != None:
-        fields["add_embed"] = embedder(add_embed_in, c.time_dim)
-    fields.update(
-        conv_in = cv(c.latent_ch, c.channels[0]),
-        hint_in = cv(3, _HINT[0]),
-        hint_keep = [cv(ch, ch) for ch in _HINT[:-1]],
-        hint_halve = [cv(a, b) for a, b in zip(_HINT[:-1], _HINT[1:])],
-        hint_out = cv(_HINT[-1], c.channels[0]),
-        zero_down = [one(ch) for ch in _skips(c)],
-        zero_mid = one(c.channels[-1]),
-        **_way_down(c, head_dims, mid_depth)
-    )
-    if union:
-        fields["union"] = _union(c)
-    return struct(**fields)
-
-def control_switch(n):
-    """The switch that says whether a lane is drawn under the control `n`."""
-    return "control_{}".format(n + 1)
-
-def control_slots(count, union = False):
-    """Where a program of `count` ControlNets keeps each (`s.control`), what
-    lays one there while the model is served, and, where each may be a
-    `union`, the part of it only a union's file holds."""
-    slots = ["control.{}".format(n) for n in range(count)]
-    return slots + ([slot + ".union" for slot in slots] if union else [])
-
-def control_meta(c, count, union = False):
-    """What a program of `count` ControlNets publishes of them
-    (`meta["control"]`): the slot each is laid in, one a picture of a drawing,
-    and what each makes of a picture's pixels (`hint`): how many channels, and
-    the pixels a side of one of its cells. Where each may be a `union`, the
-    `kinds` of picture one reads, by name, and the place of each, and how wide
-    what it is `given` beside its hint is (`control_N_given`)."""
-    stated = {"slots": control_slots(count), "hint": {"channels": c.channels[0], "compression": 1 << (len(_HINT) - 1)}}
-    if union:
-        stated["kinds"] = UNION_KINDS
-        stated["given"] = c.time_dim
-    return stated
-
-def control_hints(controls, arm, pixels = None):
-    """The reading `control`: what each control reads of its picture, the
-    `control_N_hint` a `denoise` lane under it is given at every step. A lane
-    names the control by its switch."""
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    # (the far pad is never read on an even side)
-    halve = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
-    silu = ops.elemwise.silu
-    for n, net in enumerate(controls):
-        at = arm.on(fact.switch(control_switch(n), "on"))
-        g = at.grid()
-        # (a picture comes in [-1, 1], and a control reads one in [0, 1])
-        x = at.input("pixels", dtype.bf16, "voxel", 3, rows = pixels)
-        x = (x.cast(dtype.f32) * 0.5 + 0.5).cast(x.dtype)
-        x = silu(net.hint_in(x, g, shape3)[0])
-        for keep, down in zip(net.hint_keep, net.hint_halve):
-            x = silu(keep(x, g, shape3)[0])
-            x, g = down(x, g, halve)
-            x = silu(x)
-        output(control_switch(n) + "_hint", net.hint_out(x, g, shape3)[0], grid = g)
-
-def control_unions(controls, arm):
-    """The reading `control_union`: what a union, told the kind of its picture
-    (`control_N_kind`, a place among `UNION_KINDS`), makes of the
-    `control_N_hint` it read of it, given its mean over the hint's cells
-    (`control_N_mean`): `control_N_shift`, added to each cell of the hint a
-    `denoise` lane under it is given; and `control_N_given`, what that lane
-    adds to its timestep's embedding. (A hint is large: whoever runs the lane
-    takes the mean and adds the shift, and no second one is held here.)"""
-    for n, net in enumerate(controls):
-        at = arm.on(fact.switch(control_switch(n), "on"))
-        # (the lane's one row)
-        kind = at.input(control_switch(n) + "_kind", dtype.i32, "row", 1)
-        kind = ops.gather.pack_rows(kind.cast(dtype.f32), at.row_permutation())
-        kind = ops.gather.segment_pool(kind, at.lane_indptr(), "last").cast(dtype.i32)
-        mean = at.input(control_switch(n) + "_mean", dtype.f32, "lane", net.union.kinds.shape[1])
-        output(control_switch(n) + "_shift", _union_shift(net.union, kind, mean).cast(dtype.bf16))
-        output(control_switch(n) + "_given", _union_given(net.union, kind))
-
-def _on_voxels(img_in, grid, columns):
-    """Each lane's row of `columns` (bf16) on each of its voxels, through its
-    unpatched token rows."""
-    lanes = img_in.request_of_token()
-    rows = ops.gather.concat_cols([ops.gather.rows(x, lanes).cast(dtype.bf16) for x in columns])
+def on_voxels(img_in, grid, columns):
+    """Each lane's row of `columns` on each of its voxels, through its unpatched
+    token rows."""
+    rows = ops.gather.concat_cols([x.expand_as(img_in).cast() for x in columns])
     return ops.conv.unpatchify(rows, img_in.token_grid([1, 1, 1]), [1, 1, 1], grid)
 
-def _controlled(net, n, ctx_in, img_in, ctx, t, sized, c, add_embed_in):
-    """The control `n` of the lanes its switch turns on, all of it that is
-    read once a pass; a function of the latents they denoise, adding to a list
-    of the values their way down made, the middle's last."""
-    on = fact.switch(control_switch(n), "on")
-    ctx_in, img_in, ctx = ctx_in.on(on), img_in.on(on), ctx.on(on)
-    perm, cg_csr = ctx_in.row_permutation(), ctx_in.group_indptr()
-
-    def kvs(st):
-        return [
-            [ops.gather.pack_rows(b.attn2_k(copy(ctx)), perm), ops.gather.pack_rows(b.attn2_v(copy(ctx)), perm)]
-            for b in st.blocks
-        ] if st != None else None
-
-    down_kvs = [[kvs(st) for st in stage] for stage in net.down_attn]
-    mid_kvs = kvs(net.mid_attn)
-    grid = img_in.grid()
-    temb, _ = _embedded(net, img_in, t.on(on), c.channels[0], add_embed_in, given = [x.on(on) for x in sized] if sized else None)
-    if hasattr(net, "union"):
-        # (zeros under a plain one)
-        temb = ops.elemwise.add(temb, img_in.input(control_switch(n) + "_given", dtype.bf16, "lane", c.time_dim))
-    strength = img_in.input(control_switch(n) + "_strength", dtype.f32, "lane", 1)
-    cells = _on_voxels(img_in, grid, [ops.elemwise.silu(temb), strength])
-
-    def add(lat, values):
-        emb, by = ops.gather.split_cols(cells, c.time_dim)
-        hint = img_in.input(control_switch(n) + "_hint", dtype.bf16, "voxel", c.channels[0])
-        x = net.conv_in(lat.on(on).cast(dtype.bf16), grid, conv([3, 3], [1, 1], [1, 1]))[0]
-        mid, _, skips, embs, _ = _walk_down(net, ops.elemwise.add(x, hint), grid, emb, img_in, down_kvs, mid_kvs, cg_csr, None)
-        # (how strongly, on the voxels of each stage's grid)
-        bys, g = [by], grid
-        for _ in embs[1:]:
-            by, g = ops.conv.avg_down(by, g, [1, 2, 2], 4)
-            bys.append(by)
-        stages = [i for i, _ in enumerate(c.channels) for _ in range(c.layers_per_block + 1)] + [len(c.channels) - 1]
-        out = []
-        for value, own, zero, stage in zip(values, skips + [mid], net.zero_down + [net.zero_mid], stages):
-            more = zero(own).cast(dtype.f32) * bys[stage].cast(dtype.f32)
-            out.append(merge([(value.on(on).cast(dtype.f32) + more).cast(value.dtype), value.on(~on)]))
-        return out
-
-    return add
-
-def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False, latents_default = None, look = None):
+def unet(c, head_dims, mid_depth, betas, add_embed_in = None, context = None, latents_default = None):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
     `context_dim`, `latent_ch`, `unet_groups`, `unet_eps`), its stages'
@@ -425,27 +234,20 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
     of that width is embedded (`s.add_embed`) and added to the timestep's
     embedding: SDXL's, each lane's `pooled` text embedding beside the
     256-wide sinusoids of its time ids, the `image_size` (`[height, width]`
-    pixels) it is made at, uncropped, at that size. Where `latents` is
-    given, it states what a lane reads (`most(n)`, `made_for(n)`), and
-    `latents_default` what it reads at the program's default size; where
-    `context`, its prompt is
-    that many rows (`rows = n`); a guided `pair` (the conditional beside the
-    unconditional) is denoised in one pass that is never cut, as two lanes
-    of each. Where `look` is given, a group may hold a lane of the stream
-    `look`: at most that many rows of what a picture looks like, as wide as
-    the text context, which every cross-attention reads beside the text, each
-    as strongly as its `look_strength` states for that block
-    (`look_blocks`). It is called with the ControlNets it may be told what to
-    draw by (`control_net`): a lane whose `control_1` is `on` is drawn under
-    the first, by the `control_1_hint` that made of its picture
-    (`control_hints`) and as strongly as `control_1_strength`."""
+    pixels) it is made at, uncropped, at that size. Where `latents_default` is
+    given, it is what a lane reads at the program's default size; where
+    `context`, its prompt is that many rows (`rows = n`). It is called with the
+    ControlNets it is drawn under (`./control.poem`), each of which adds to what
+    its way down hands over, and with the keys and values its cross-attentions
+    read of a picture's look (`./look.poem`), those of each block of each of its
+    `attention_blocks`."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     chs = c.channels
     depths = c.transformer_depths
     n_stages = len(chs)
 
-    down = _way_down(c, head_dims, mid_depth, look != None)
-    skip_chs = _skips(c)
+    down = way_down(c, head_dims, mid_depth)
+    skip_chs = skips(c)
     top = chs[-1]
     up_res, up_attn, up_conv = [], [], []
     c_prev = top
@@ -457,115 +259,83 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, co
             skip_c = skip_chs.pop()
             stage_r.append(unet_resnet(c_prev + skip_c, ch, c.time_dim, c.unet_groups, c.unet_eps))
             stage_a.append(
-                spatial_transformer(ch, depths[rev], head_dims[rev], c.context_dim, c.unet_groups, c.unet_eps, look != None)
+                spatial_transformer(ch, depths[rev], head_dims[rev], c.context_dim, c.unet_groups, c.unet_eps)
                 if depths[rev] > 0 else None,
             )
             c_prev = ch
         up_res.append(stage_r)
         up_attn.append(stage_a)
-        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < n_stages else None)
+        up_conv.append(conv3d(ch, ch, 9, bias = dtype.f32) if i + 1 < n_stages else None)
 
     fields = dict(time_embed = embedder(chs[0], c.time_dim))
     if add_embed_in != None:
         fields["add_embed"] = embedder(add_embed_in, c.time_dim)
     fields.update(
-        conv_in = conv3d(c.latent_ch, chs[0], 9, dtype.bf16, bias = dtype.f32),
-        **down,
+        conv_in = conv3d(c.latent_ch, chs[0], 9, bias = dtype.f32),
+        **down
     )
     fields.update(
         up_res = up_res,
         up_attn = up_attn,
         up_conv = up_conv,
         conv_norm_out = group_norm(chs[0], c.unet_groups, c.unet_eps),
-        conv_out = conv3d(chs[0], c.latent_ch, 9, dtype.bf16, bias = dtype.f32),
+        conv_out = conv3d(chs[0], c.latent_ch, 9, bias = dtype.f32),
     )
     s = struct(**fields)
 
-    def forward(s, arm, controls = []):
+    def forward(s, arm, controls = [], looks = None):
         ctx_in = arm.on(fact.switch("stream", "context"))
-        img_in = arm.on(~fact.switch("stream", "context"))
-        if look != None:
-            look_in = arm.on(fact.switch("stream", "look"))
-            img_in = img_in.on(~fact.switch("stream", "look"))
-
-        cg_perm = ctx_in.row_permutation()
-        cg_csr = ctx_in.group_indptr()
+        img_in = arm.on(fact.switch("stream", "latents"))
 
         # Project all text cross-attention K/V on the Tokens unit before entering the Voxel UNet.
-        # (a guided pair is denoised in one pass: its two lanes, each its
-        # picture's latents beside its prompt's `context` rows)
-        pass_lanes = 2 if pair else 1
-        ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim, rows = context, lanes = pass_lanes if context != None else None)
+        ctx = ctx_in.input("context", "row", c.context_dim, rows = context)
 
-        lg_csr = None
-        if look != None:
-            lg_perm = look_in.row_permutation()
-            lg_csr = look_in.group_indptr()
-            seen = look_in.input("look", dtype.bf16, "row", c.context_dim, rows = most(look))
-            n_blocks = len(look_blocks(c))
-            strengths = look_in.input("look_strength", dtype.f32, "row", n_blocks, rows = most(look))
-            strengths = list(ops.gather.split_cols(strengths, [1] * n_blocks))
+        seen = list(looks or [])
 
-        def project_kvs(st):
-            if st == None:
-                return None
-            out = []
-            strength = strengths.pop(0) if look != None else None
-            for b in st.blocks:
-                cb = copy(ctx)
-                kvs = [ops.gather.pack_rows(b.attn2_k(cb), cg_perm), ops.gather.pack_rows(b.attn2_v(cb), cg_perm)]
-                if look != None:
-                    # (what attention reads is linear in its values: they
-                    # carry how strongly each row counts)
-                    v = b.look_v(copy(seen))
-                    v = (v.cast(dtype.f32) * strength).cast(v.dtype)
-                    kvs += [ops.gather.pack_rows(b.look_k(copy(seen)), lg_perm), ops.gather.pack_rows(v, lg_perm)]
-                out.append(kvs)
-            return out
+        def read_by(st):
+            kvs = text_kvs(st, ctx)
+            if kvs == None or looks == None:
+                return kvs
+            return [text + look for text, look in zip(kvs, seen.pop(0))]
 
-        down_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.down_attn]
-        mid_kvs = project_kvs(s.mid_attn)
-        up_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.up_attn]
+        down_kvs = [[read_by(a) for a in stage_a] for stage_a in s.down_attn]
+        mid_kvs = read_by(s.mid_attn)
+        up_kvs = [[read_by(a) for a in stage_a] for stage_a in s.up_attn]
 
         grid = img_in.grid()
-        lanes = img_in.request_of_token()
-        t = img_in.input("timestep", dtype.f32, "lane", 1)
-        temb, sized = _embedded(s, img_in, t, chs[0], add_embed_in)
-        under = [_controlled(net, n, ctx_in, img_in, ctx, t, sized, c, add_embed_in) for n, net in enumerate(controls)]
+        t = img_in.input("timestep", "lane", 1, dtype.f32)
+        sized = sized_inputs(img_in, add_embed_in) if add_embed_in != None else None
+        temb = embedded(s, t, chs[0], sized)
+        under = [net(img_in, ctx, t, sized) for net in controls]
 
-        # (each lane's embedding and timestep on each of its voxels, through
-        # its unpatched token rows: the timestep as two bf16 columns, its
-        # bf16 and what that leaves, so a whole step's count lands exact)
-        cells = img_in.token_grid([1, 1, 1])
-        t = ops.gather.rows(t, lanes)
-        hi = t.cast(dtype.bf16)
-        lo = (t - hi.cast(dtype.f32)).cast(dtype.bf16)
-        rows = ops.gather.concat_cols([ops.gather.rows(ops.elemwise.silu(temb), lanes).cast(dtype.bf16), hi, lo])
-        emb_rows, t = ops.gather.split_cols(ops.conv.unpatchify(rows, cells, [1, 1, 1], grid), c.time_dim)
+        # (the timestep as two bf16 columns, its bf16 and what that leaves, so
+        # a whole step's count lands exact)
+        hi = t.cast()
+        lo = (t - hi.cast(dtype.f32)).cast()
+        emb_rows, t = ops.gather.split_cols(on_voxels(img_in, grid, [ops.elemwise.silu(temb), hi, lo]), c.time_dim)
         hi, lo = ops.gather.split_cols(t, 1)
         t = hi.cast(dtype.f32) + lo.cast(dtype.f32)
 
         def predict(lat):
-            x = s.conv_in(lat.cast(dtype.bf16), grid, shape3)[0]
-            x, g, skips, stage_embs, stage_csrs = _walk_down(s, x, grid, emb_rows, img_in, down_kvs, mid_kvs, cg_csr, lg_csr)
+            x = s.conv_in(lat.cast(), grid, shape3)[0]
+            x, g, handed, stage_embs, stage_grids = walk_down(s, x, grid, emb_rows, down_kvs, mid_kvs)
             for add in under:
-                told = add(lat, skips + [x])
-                skips, x = told[:-1], told[-1]
+                x, handed = add(lat, x, handed)
 
             for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
                 u_emb = stage_embs[n_stages - 1 - i]
                 for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
-                    x = ops.gather.concat_cols([x, skips.pop()])
+                    x = ops.gather.concat_cols([x, handed.pop()])
                     x = res(x, g, u_emb)
                     if attn != None:
-                        x = attn(x, g, kvs, stage_csrs[n_stages - 1 - i], cg_csr, lg_csr)
+                        x = attn(x, g, kvs, stage_grids[n_stages - 1 - i])
                 if upc != None:
                     x, g = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
                     x = upc(x, g, shape3)[0]
 
             return s.conv_out(s.conv_norm_out(x, g, True), g, shape3)[0]
 
-        z = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents, lanes = pass_lanes if latents != None else None, default = latents_default).cast(dtype.f32)
+        z = img_in.input("latents", "voxel", c.latent_ch, default = latents_default).cast(dtype.f32)
         velocity = epsilon_velocity(z, t, betas, predict)
         output("velocity", velocity, grid = grid)
         return velocity

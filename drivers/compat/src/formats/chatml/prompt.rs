@@ -3,9 +3,10 @@
 //! user turn's pictures stand where the client put them among its texts, each
 //! as the span its family spells.
 
+use crate::request::Still;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::media;
-use inferlet::pieces::{Pieces, Span};
+use inferlet::pieces::{Mark, Pieces, Span};
 
 use crate::hear::{Clip, Ear};
 
@@ -73,7 +74,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
 pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
-    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
+    see: impl Fn(&Still) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     write(req, t, see, |_| Err("no clip is heard here".into()))
 }
@@ -87,7 +88,7 @@ enum Held<P> {
 fn write<P>(
     req: &ChatRequest,
     t: &Template,
-    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
+    see: impl Fn(&Still) -> Result<(Span, P), String>,
     listen: impl Fn(&[u8]) -> Result<(Span, Clip), String>,
 ) -> Result<Prompt<P>, String> {
     let mut p = Pieces::new();
@@ -142,11 +143,14 @@ fn write<P>(
             match m.role {
                 Role::System if !t.variant.later_systems => {}
                 Role::System => t.system(&mut p, &m.content),
-                Role::User => super::turn(&mut p, "user", |p| {
+                Role::User => t.user(&mut p, |p| {
                     for run in runs(m, t.variant.trims) {
                         match run {
                             Run::Text(said) => {
                                 p.data(&said);
+                            }
+                            Run::Said(mark, said) => {
+                                p.push(mark, said);
                             }
                             Run::Picture(bytes) => {
                                 let (span, image) = see(bytes)?;
@@ -160,11 +164,12 @@ fn write<P>(
                             }
                         }
                     }
-                    Ok::<(), String>(())
+                    Ok(())
                 })?,
                 Role::Assistant => {
                     let current = last_query.is_some_and(|q| at > q);
-                    t.assistant(&mut p, m, current, req.preserve_thinking);
+                    let last = at + 1 == messages.len();
+                    t.assistant(&mut p, m, current, last, req.preserve_thinking);
                 }
                 Role::Tool => {
                     // The template writes consecutive results in one turn.
@@ -204,11 +209,31 @@ fn write<P>(
     })
 }
 
-/// What a user turn holds, in order: a picture's or a clip's bytes, or the
-/// text between two of them, joined as the template joins it.
+impl Template {
+    /// A user turn around its body.
+    pub fn user(
+        &self,
+        p: &mut Pieces,
+        body: impl FnOnce(&mut Pieces) -> Result<(), String>,
+    ) -> Result<(), String> {
+        super::turn(p, "user", body)
+    }
+
+    /// A plain user turn, with the variant's outer spaces removed where required.
+    pub fn text_user(&self, p: &mut Pieces, text: &str) {
+        super::turn(p, "user", |p| {
+            p.data(self.outer(text));
+        });
+    }
+}
+
+/// What a user turn holds, in order: a picture's or a clip's bytes, the
+/// text between two of them, joined as the template joins it, or what the
+/// release writes about a video's frames.
 enum Run<'a> {
     Text(String),
-    Picture(&'a [u8]),
+    Said(Mark, &'a str),
+    Picture(&'a Still),
     Clip(&'a [u8]),
 }
 
@@ -221,6 +246,8 @@ fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
             (Part::Text(text), Some(Run::Text(run))) => run.push_str(text),
             (Part::Text(text), _) => runs.push(Run::Text(text.clone())),
             (Part::Image(i), _) => runs.push(Run::Picture(&m.images[*i])),
+            (Part::Said(mark, text), _) => runs.push(Run::Said(*mark, text)),
+            (Part::Video(_), _) => {}
             (Part::Audio(i), _) => runs.push(Run::Clip(&m.clips[*i])),
         }
     }
@@ -304,7 +331,7 @@ mod tests {
     #[test]
     fn a_template_that_replays_no_loop_drops_its_reasoning() {
         let mut call = Message::text(Role::Assistant, "Look.");
-        call.reasoning = "hm".into();
+        call.reasoning = Some("hm".into());
         let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi"), call]);
         let written = |format, req: &ChatRequest| build(req, &of(format)).unwrap().tokens;
         let blocks = |tokens: &[u32]| tokens.iter().filter(|t| **t == 1003).count();
@@ -317,6 +344,21 @@ mod tests {
         assert_eq!(ours.len(), plain.len() + 2);
     }
 
+    /// A release may write a clip's times between tokens of its own; the
+    /// same words typed by the user stay words.
+    #[test]
+    fn what_a_release_says_of_a_video_holds_its_tokens() {
+        let starts = |part| {
+            let mut m = Message::text(Role::User, "hi");
+            m.parts = vec![part, Part::Text(" hi".into())];
+            let tokens = build(&ChatRequest::new(vec![m]), &of("qwen3_vl")).unwrap();
+            tokens.tokens.iter().filter(|t| **t == 1000).count()
+        };
+        let marker = "<|im_start|>".to_string();
+        let typed = starts(Part::Text(marker.clone()));
+        assert_eq!(starts(Part::Said(Mark::Control, marker)), typed + 1);
+    }
+
     #[test]
     fn a_template_that_always_thinks_refuses_a_request_not_to() {
         let t = of("qwen38_max");
@@ -324,12 +366,6 @@ mod tests {
         assert!(build(&req, &t).is_ok());
         req.thinking = Thinking::Disabled;
         assert!(build(&req, &t).is_err());
-        req.thinking = Thinking::ModelDefault;
-        req.messages[0].push_image(vec![7]);
-        assert_eq!(
-            build(&req, &t).err().unwrap(),
-            "this model reads no pictures"
-        );
     }
 
     /// Messages that say nothing of thinking are answered without by a model
@@ -391,7 +427,10 @@ mod tests {
         m.push_text(" b");
         m.push_image(vec![8]);
         let req = ChatRequest::new(vec![m]);
-        let see = |bytes: &[u8]| Ok((Span::from(vec![9000 + u32::from(bytes[0])]), bytes[0]));
+        let see = |still: &Still| {
+            let first = still.bytes()?[0];
+            Ok((Span::from(vec![9000 + u32::from(first)]), first))
+        };
         let prompt = build_with(&req, &t, see).unwrap();
         assert_eq!(prompt.images, [7, 8]);
         let text = spelled(&prompt.tokens);
@@ -418,5 +457,85 @@ mod tests {
         req.tools.clear();
         req.messages.push(Message::text(Role::Tool, "7"));
         assert!(build(&req, &t).is_err());
+    }
+
+    #[test]
+    fn whole_chat_and_shared_turns_agree() {
+        use crate::Splits;
+        use crate::formats::{gemma, lfm, muse, nemotron};
+        use serde_json::{Value, json};
+        let m = Message::text(Role::User, "  hello  ");
+        let mut req = ChatRequest::new(vec![m.clone()]);
+        req.thinking = Thinking::Enabled;
+        for format in [
+            "gemma4",
+            "gemma4_e",
+            "lfm25",
+            "lfm3",
+            "nano",
+            "glimmer",
+            "qwen35",
+            "nanbeige43",
+        ] {
+            let model = json!({"format":format});
+            let mut p = Pieces::new();
+            let whole = match format {
+                "gemma4" | "gemma4_e" => {
+                    let v = gemma::Variant::stated(&model, &Value::Null).unwrap();
+                    v.open(&mut p, None, &[], true).unwrap();
+                    v.start(&mut p, &m, false, true, None);
+                    v.content(&mut p, &m, &[], &[], Splits::Never);
+                    v.end(&mut p, false, false);
+                    v.cue(&mut p, true, false, false);
+                    v.write(&req, &[], &[]).unwrap().0
+                }
+                "lfm25" | "lfm3" => {
+                    let v = lfm::Variant::stated(&model, &Value::Null).unwrap();
+                    v.open(&mut p, "", &[]).unwrap();
+                    v.turn(&mut p, &m, true, Splits::Never).unwrap();
+                    v.cue(&mut p, true);
+                    v.write(&req).unwrap()
+                }
+                "nano" => {
+                    let v = nemotron::Variant::stated(&model, &Value::Null).unwrap();
+                    v.open(&mut p, "", &[]).unwrap();
+                    v.text(&mut p, &m, None);
+                    v.cue(&mut p, true);
+                    v.write(&req).unwrap()
+                }
+                "glimmer" => {
+                    let s = muse::first::System::of(&[], None, false, &crate::ResponseFormat::Text)
+                        .unwrap();
+                    let media = muse::Media::default();
+                    s.open(&mut p, true, 0);
+                    muse::first::user(&mut p, &m, &media, 0);
+                    muse::first::cue(&mut p);
+                    muse::first::write(&req, 0, &media).unwrap()
+                }
+                _ => {
+                    let t = of(format);
+                    t.open(&mut p, None, &[], Some(Effort::Xhigh));
+                    t.text_user(&mut p, &m.content);
+                    t.cue(&mut p, true);
+                    let whole =
+                        build_with(&req, &t, |_| -> Result<(_, ()), String> { unreachable!() })
+                            .unwrap();
+                    let written = t.encode(&p).unwrap();
+                    assert_eq!(
+                        (written.tokens, written.ends, written.media),
+                        (whole.tokens, whole.ends, whole.at),
+                        "{format}"
+                    );
+                    continue;
+                }
+            };
+            let a = p.try_encode(encode).unwrap();
+            let b = whole.try_encode(encode).unwrap();
+            assert_eq!(
+                (a.tokens, a.ends, a.media),
+                (b.tokens, b.ends, b.media),
+                "{format}"
+            );
+        }
     }
 }

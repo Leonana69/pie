@@ -8,11 +8,10 @@
 # Neither holds a tokenizer: ComfyUI ships the two it reads a prompt by, and
 # so does pie (`importers/tokenizers`).
 
-load("../models/anima.poem", "PATCH", "config")
+load("../models/anima.poem", "PATCH")
 load("./krea2.poem", "read_te", "read_vae")
-load("./lib/codec.poem", "told")
-load("./lib/staged.poem", "reads")
-load("./lib/upscale.poem", "read_upscaler")
+load("./lib/staged.poem", "via")
+load("./lib/upscale.poem", "upscalers")
 
 # What stands before the DiT's names: its trainer's `net.`, ComfyUI's, or
 # nothing.
@@ -21,14 +20,10 @@ PREFIXES = ["net.", "model.diffusion_model.", ""]
 # A tensor only an Anima has, among the DiT's.
 TOLD_BY = "llm_adapter.blocks.0.cross_attn.q_proj.weight"
 
-def prefix_of():
-    """What stands before the DiT's names in the checkpoint read, `None` in
-    one that holds no Anima."""
-    for p in PREFIXES:
-        for part in ["dit.", ""]:
-            if has(part + p + TOLD_BY):
-                return part + p
-    return None
+def prefixes():
+    """What stands before the DiT's names in the checkpoint read, by the
+    ways it may; none in one that holds no Anima."""
+    return [part + p for p in PREFIXES for part in ["dit.", ""] if has(part + p + TOLD_BY)]
 
 def read_attention(reads, a, n, out):
     for leg, name in [(a.q, "q_proj"), (a.k, "k_proj"), (a.v, "v_proj"), (a.out, out), (a.q_norm.w, "q_norm"), (a.k_norm.w, "k_norm")]:
@@ -84,46 +79,36 @@ def read_dit(reads, d, p, c):
     rows = [cell * c.latent_ch + ch for ch in range(c.latent_ch) for cell in range(PATCH * PATCH)]
     reads.read_over(d.proj_out, p + "final_layer.linear.weight", lambda e: e.gather(0, rows))
 
-def checkpoints_of(c):
-    def read(b, m):
-        staged = reads(b)
-        p = prefix_of()
-        read_dit(staged, m.dit, p, c)
-        read_adapter(staged, m.adapter, p + "llm_adapter.")
-        read_te(staged, m.te, "te.model.")
-        staged.read(m.te.final_norm.w, "te.model.norm.weight")
-        read_vae(staged, m.vae, c.latent_ch)
-
-    return [
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda chk: prefix_of() != None,
-            extra = read,
-        ),
-    ]
-
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
+def checkpoints(b, s, c):
+    """The format a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     b.read_tokenizer(s.tokenizer_2, ["t5_tokenizer/tokenizer.json", "shipped:t5/tokenizer.json"])
-    return checkpoints_of(config(**m.args))
 
-def upscalers(b, s, m):
-    """An upscaler in a file of its own, as what the model `m` holds in the
-    slot of its depth."""
-    read_upscaler(reads(b), s.upscaler)
+    def read(reads, m):
+        # (none is found where no checkpoint is at hand, as where a LoRA's
+        # layers are looked for)
+        p = (prefixes() or ["dit."])[0]
+        read_dit(reads, m.dit, p, c)
+        read_adapter(reads, m.adapter, p + "llm_adapter.")
+        read_te(reads, m.te)
+        reads.read(m.te.final_norm.w, "te.model.norm.weight")
+        read_vae(reads, m.vae, c.latent_ch)
 
-def loras(b, s, m):
-    """The names a LoRA of the family gives the weights it adds to: the
-    release's own, under what the tools that write LoRAs put before a part's
-    (kohya's `lora_unet_` and `lora_te_`, ComfyUI's `diffusion_model.`,
-    diffusers' `transformer.` and `text_encoder.`, the trainer's `net.`, and
-    none). A `.` in one stands for kohya's `_` too."""
-    r = reads(b)
-    for p in ["lora_unet_", "diffusion_model.", "transformer.", "net.", ""]:
-        read_blocks(r, s.dit, p)
-        read_adapter(r, s.adapter, p + "llm_adapter.")
-    for p in ["lora_te_", "lora_te1_", "text_encoder.", "text_encoder.model."]:
-        read_te(r, s.te, p)
+    return [checkpoint("hf", recognizes = lambda chk: prefixes() != [], extra = via(read))]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    # Its makers publish no quantized Anima. Its blocks' modulations, its
+    # embedders and its last layer stay wide, as Krea 2's do, and so does the
+    # adapter, easily degraded as its makers say.
+    wide = ["dit.x_embed.**", "dit.t_embed_*.**", "dit.blocks.*.*_mod.**", "dit.final_mod.**", "dit.proj_out.**", "adapter.**"]
+    return {path: compute(target) for path in wide} | {"te.**": compute(target)}
+
+# What is laid in its slots (`models/anima.poem`).
+slots = {"upscaler": upscalers}
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # (Krea 2's, the same VAE)
+    return ("latent.wasm", {"decode": {"tile": 256, "stride": 192, "blend": 64}})

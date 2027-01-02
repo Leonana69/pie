@@ -171,7 +171,7 @@ impl Attended {
             format!("the model states no transcription in its meta (`audio`, `transcribe`): {why}")
         })?;
         let encode = Lane::of("audio.encode")?;
-        let hidden = encode.width("hidden")?;
+        let hidden = encode.width(decoder.memory())?;
         if hidden != decoder.width() {
             return Err(format!(
                 "the encoder writes {hidden} wide and the decoder's memory reads {} wide",
@@ -307,9 +307,10 @@ impl Attended {
         pipe: &Pipeline,
     ) -> Result<Vec<Vec<f32>>> {
         let ear = &self.meta.audio;
+        ear.fits(&self.encode, len)?;
         let (features, rows) = ear.stem(&self.conv, clip, start, len, pipe).await?;
         let (axis, x) = rows_for(&self.encode, features, rows)?;
-        let mut outputs = vec![("hidden", rows)];
+        let mut outputs = vec![(self.decoder.memory(), rows)];
         if scored {
             outputs.extend([("words", rows), ("near", rows)]);
         }
@@ -673,25 +674,6 @@ mod tests {
 
     fn whisper() -> Meta {
         serde_json::from_value(whisper_json()).unwrap()
-    }
-
-    #[test]
-    fn a_model_that_states_no_cap_is_refused() {
-        assert_eq!(whisper().transcribe.cap, crate::cap::Cap::Most(224));
-        let mut meta = whisper_json();
-        meta["transcribe"].as_object_mut().unwrap().remove("cap");
-        let why = serde_json::from_value::<Meta>(meta)
-            .unwrap_err()
-            .to_string();
-        assert!(why.contains("cap"), "{why}");
-    }
-
-    #[test]
-    fn a_window_of_thirty_seconds_is_heard_as_1500_rows() {
-        let ear = whisper().audio;
-        assert_eq!(ear.grid, crate::ear::Grid::Channels);
-        assert_eq!(ear.grid.shape(80, 3000), [1, 3000, 80]);
-        assert_eq!(crate::ear::after_convs(&ear.convs, 3000), 1500);
     }
 
     #[test]

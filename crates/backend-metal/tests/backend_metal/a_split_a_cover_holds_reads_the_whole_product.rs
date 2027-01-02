@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! A projection whose two halves a latent attention reads through one fused
 //! launch (`fused.mla_latents`: the split, and its first half's norm) lands
 //! whole, as that launch reads it, where a split run on its own would have
@@ -20,7 +18,7 @@ def forward(s, inputs):
     pair = ops.linear.matmul(x, s.pair)
     latent, tail = ops.gather.split_cols(pair, 512)
     x = ops.gather.concat_cols([rmsnorm(latent, s.norm, 1e-5), tail, x])
-    output("logits", ops.linear.lm_head(ops.gather.rows(x, inputs.readout_rows()), s.head))
+    output("logits", ops.linear.lm_head(x.read(), s.head))
 
 def model():
     return program(struct(
@@ -33,10 +31,9 @@ def model():
 
 #[test]
 fn a_split_a_cover_holds_reads_the_whole_product() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let trace = Program::open(
         &Source::files([
             ("split.poem", PROGRAM),

@@ -22,7 +22,6 @@ use crate::experts::Plan;
 use crate::mapping::{self, Mapping};
 use crate::run::{WeightRow, WeightTable};
 use crate::weight_store::Store;
-use crate::windowed::Windows;
 
 pub(crate) const ALIGN: u64 = 256;
 
@@ -32,9 +31,31 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
-/// The adapter ids a bank's address table holds: one a landed adapter
-/// (an item of `Adapter` slots) at a time.
-pub const ADAPTER_IDS: u32 = 256;
+/// The adapter ids a bank's address table holds: one an adapter at a time.
+pub use engine::ADAPTER_IDS;
+
+/// Where one adapter's plane of a bank lies, an entry of the bank's address
+/// table (the kernels' `PlaneAt`): its GPU address, and the rows and columns it
+/// holds, fewer than the bank's where the adapter is of a lower rank than the
+/// bank has places for. An id no adapter holds has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaneAt {
+    pub address: u64,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+impl PlaneAt {
+    const BYTES: u64 = 16;
+
+    fn to_bytes(self) -> [u8; Self::BYTES as usize] {
+        let mut out = [0; Self::BYTES as usize];
+        out[..8].copy_from_slice(&self.address.to_le_bytes());
+        out[8..12].copy_from_slice(&self.rows.to_le_bytes());
+        out[12..].copy_from_slice(&self.cols.to_le_bytes());
+        out
+    }
+}
 
 #[derive(Debug)]
 pub struct Weights {
@@ -42,17 +63,16 @@ pub struct Weights {
     /// lands the same share.
     partition: (u32, u32),
     store: Store,
-    /// The windows the serving file's planes are read through (the warm
-    /// road); none where the load wrote every plane to memory.
-    pub(crate) mapped: Option<Windows>,
+    mapped: Vec<Buffer>,
     table: WeightTable,
     banks: BTreeMap<String, Bank>,
-    /// The registered banks' region of the pool's tables run: the zero
-    /// plane and each bank's address table, laid once the pool is
-    /// ([`Weights::lay_banks`]).
+    /// The registered banks' region of the pool's tables run: each bank's
+    /// address table, laid once the pool is ([`Weights::lay_banks`]).
     bank_region: Option<crate::inputs::Region>,
-    /// The zero plane's GPU address: what an id no adapter holds reads.
-    zero_plane: u64,
+    /// The adapters the load serves for its life.
+    served: Served,
+    /// Those registered since, by id.
+    brought: BTreeMap<u32, Hosted>,
     /// Weights the load derives from the stored ones, each with what it is
     /// (a ledger line of its own): fixed weights outside the pool.
     decoded: Vec<(&'static str, Buffer)>,
@@ -76,21 +96,44 @@ pub struct Weights {
     /// Of `filed`, the windows past the first of a weight read in place
     /// through more than one (`Weights::open_filed`).
     pieces: BTreeMap<usize, Vec<Buffer>>,
-    /// The bytes a window over a weight read in place spans at most, where
-    /// the plan states fewer than the device binds (`Plan::window_ceiling`).
-    window_ceiling: Option<u64>,
     places: Vec<Place>,
-    /// The LoRAs merged into the weights, and the weights that differ from
-    /// the checkpoint's for them.
-    pub(crate) overlay: crate::merged::Overlay,
     pub(crate) slots: crate::slots::Slots,
+}
+
+/// The adapters a load serves for its life: their ids are the first.
+#[derive(Debug, Default)]
+struct Served {
+    ids: u32,
+    /// Their planes, in one buffer kept resident.
+    buffer: Option<Buffer>,
+    /// Where each lies in it, by its bank and its adapter's id.
+    planes: Vec<Landed>,
+}
+
+/// A plane landed: its bank, the adapter it is of, and where it lies.
+type Landed = (String, u32, PlaneAt);
+
+/// An adapter registered after the load ([`Weights::host_adapter`]): its
+/// planes' buffers, and the banks they are of.
+#[derive(Debug, Default)]
+struct Hosted {
+    buffers: Vec<Buffer>,
+    banks: Vec<String>,
+}
+
+fn ids_past(need: u32) -> Fault {
+    Fault::Ceiling {
+        what: "adapter ids a bank's table holds",
+        need: u64::from(need),
+        have: u64::from(ADAPTER_IDS),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
     /// Index in `Trace::banks` (`Def::Bank(idx)`), declared via `adapter_weight`.
     bank_idx: usize,
-    /// Where its address table lies in the tables region: one GPU address
+    /// Where its address table lies in the tables region: one [`PlaneAt`]
     /// an adapter id ([`ADAPTER_IDS`]), what the correction reads through.
     table_at: u64,
     adapters: u32,
@@ -99,6 +142,40 @@ struct Bank {
     cols: u64,
     elem: u64,
     dtype: Dtype,
+}
+
+impl Bank {
+    fn whole(&self) -> PlaneAt {
+        PlaneAt {
+            address: 0,
+            rows: u32::try_from(self.rows).unwrap_or(u32::MAX),
+            cols: u32::try_from(self.cols).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The extents of `plane`, no larger than this bank's.
+    fn held(&self, plane: &engine::AdapterPlane) -> std::result::Result<PlaneAt, String> {
+        let whole = self.whole();
+        let [rows, cols] = plane.extents.unwrap_or([whole.rows, whole.cols]);
+        if rows > whole.rows || cols > whole.cols {
+            return Err(format!(
+                "is {rows} x {cols}, and the bank's {} x {}",
+                whole.rows, whole.cols
+            ));
+        }
+        let bytes = u64::from(rows) * u64::from(cols) * self.elem;
+        if plane.bytes.len() as u64 != bytes {
+            return Err(format!(
+                "is {} bytes, and {rows} x {cols} of them {bytes}",
+                plane.bytes.len()
+            ));
+        }
+        Ok(PlaneAt {
+            address: 0,
+            rows,
+            cols,
+        })
+    }
 }
 
 pub use poem_exec::adapter::BankSeat;
@@ -167,13 +244,9 @@ impl Weights {
         // windows, read out of the serving file through a window of its own
         // that only a miss opens: a held set seats it in the pool, a
         // streaming one reads a few atoms of it at a time.
-        let apart: std::collections::BTreeSet<usize> = if !plan.whole_weights() {
-            crate::store::streamed::streamed(trace)
-                .into_iter()
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        let apart: std::collections::BTreeSet<usize> = crate::store::streamed::streamed(trace)
+            .into_iter()
+            .collect();
 
         match warm(
             device,
@@ -188,10 +261,7 @@ impl Weights {
             &pairings,
             &apart,
         ) {
-            Ok(mut weights) => {
-                weights.window_ceiling = plan.window_ceiling();
-                return Ok(weights);
-            }
+            Ok(weights) => return Ok(weights),
             Err(Unwarmed::Refused(fault)) => return Err(fault),
             Err(Unwarmed::Cold(None)) => {}
             Err(Unwarmed::Cold(Some(why))) => {
@@ -262,45 +332,39 @@ impl Weights {
         Ok(Weights {
             partition: (rank, world),
             store,
-            mapped: None,
+            mapped: Vec::new(),
             table: WeightTable(weight_table, Vec::new(), vec![None; trace.banks.len()]),
             banks: banks(trace, &places),
             bank_region: None,
-            zero_plane: 0,
+            served: Served::default(),
+            brought: BTreeMap::new(),
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
             unchecked: None,
             shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
-            window_ceiling: None,
             places,
-            overlay: crate::merged::Overlay::default(),
             slots: crate::slots::Slots::default(),
         })
     }
 
     #[must_use]
     pub fn warm(&self) -> bool {
-        self.mapped.is_some()
+        !self.mapped.is_empty()
     }
 
     #[must_use]
     pub fn windows(&self) -> usize {
-        self.mapped.as_ref().map_or(0, Windows::count)
+        self.mapped.len()
     }
 
-    /// The tables run's bytes the registered banks take: one zero plane
-    /// (what an id no adapter holds reads) and each bank's address table,
-    /// each on the arena's boundary. The model text's seat count is no
+    /// The tables run's bytes the registered banks take: each bank's address
+    /// table, on the arena's boundary. The model text's seat count is no
     /// capacity: adapters land in `Adapter` slots.
     #[must_use]
     pub fn bank_bytes(&self) -> u64 {
-        if self.banks.is_empty() {
-            return 0;
-        }
-        crate::arena::room(self.widest_bank_plane())
-            + self.banks.len() as u64 * crate::arena::room(u64::from(ADAPTER_IDS) * 8)
+        self.banks.len() as u64 * crate::arena::room(u64::from(ADAPTER_IDS) * PlaneAt::BYTES)
     }
 
     /// Mints each registered bank's handle, a row of no bytes until
@@ -326,9 +390,110 @@ impl Weights {
         Ok(())
     }
 
-    /// Lays the zero plane and each bank's address table in one region
-    /// `table` hands out of the pool's tables run, every id pointing at the
-    /// zero plane, and points each bank's handle at its table.
+    /// Lands the planes of `adapters`, served for the load's life, in one
+    /// buffer kept resident: kernels reach it through the banks' tables alone
+    /// ([`Weights::lay_banks`]).
+    pub fn serve_adapters(
+        &mut self,
+        device: &Context,
+        adapters: &[engine::AdapterRegistration],
+    ) -> Result<()> {
+        let count = u32::try_from(adapters.len()).unwrap_or(u32::MAX);
+        if count > ADAPTER_IDS {
+            return Err(ids_past(count));
+        }
+        self.served.ids = count;
+        (self.served.buffer, self.served.planes) = self.landed(device, adapters)?;
+        Ok(())
+    }
+
+    /// The planes of `adapters` in one buffer kept resident, and where each
+    /// lies; no buffer where they hold none.
+    fn landed(
+        &self,
+        device: &Context,
+        adapters: &[engine::AdapterRegistration],
+    ) -> Result<(Option<Buffer>, Vec<Landed>)> {
+        let bytes = served_bytes(adapters);
+        if bytes == 0 {
+            return Ok((None, Vec::new()));
+        }
+        let mut buffer = Buffer::zeroed(device, bytes)?;
+        let mut planes = Vec::new();
+        let mut at = 0;
+        for adapter in adapters {
+            for plane in &adapter.planes {
+                let refused = |why: String| Fault::Adapter {
+                    bank: plane.bank.clone(),
+                    why,
+                };
+                let bank = (self.banks.get(&plane.bank))
+                    .ok_or_else(|| refused("not a bank this plan declares".to_string()))?;
+                let held = (bank.held(plane))
+                    .map_err(|why| refused(format!("adapter {}'s plane {why}", adapter.id)))?;
+                buffer.write(at, &plane.bytes)?;
+                let address = buffer.address_at(at).ok_or_else(|| Fault::Unbound {
+                    what: "a GPU address for the adapters the load serves".to_string(),
+                })?;
+                planes.push((plane.bank.clone(), adapter.id, PlaneAt { address, ..held }));
+                at += (plane.bytes.len() as u64).next_multiple_of(ALIGN);
+            }
+        }
+        device.hold_resident([buffer.slab()], true)?;
+        Ok((Some(buffer), planes))
+    }
+
+    /// Lands `adapter`'s planes beside those its id has, for lanes of the
+    /// fires from here on.
+    pub fn host_adapter(
+        &mut self,
+        device: &Context,
+        adapter: &engine::AdapterRegistration,
+    ) -> Result<()> {
+        if adapter.id >= ADAPTER_IDS {
+            return Err(ids_past(adapter.id.saturating_add(1)));
+        }
+        let (buffer, planes) = self.landed(device, std::slice::from_ref(adapter))?;
+        let hosted = self.brought.entry(adapter.id).or_default();
+        hosted.buffers.extend(buffer);
+        hosted
+            .banks
+            .extend(planes.iter().map(|(bank, ..)| bank.clone()));
+        for (bank, id, plane) in planes {
+            self.write_entry(&bank, id, plane)?;
+        }
+        Ok(())
+    }
+
+    /// Lets go of what adapter `id` holds: no lane of a fire in flight, nor
+    /// of one to come, is corrected by it.
+    pub fn forget_adapter(&mut self, device: &Context, id: u32) -> Result<()> {
+        let Some(hosted) = self.brought.remove(&id) else {
+            return Ok(());
+        };
+        for bank in &hosted.banks {
+            self.point(bank, id, None)?;
+        }
+        device.hold_resident(hosted.buffers.iter().map(Buffer::slab), false)?;
+        Ok(())
+    }
+
+    /// Whether adapter `id` was registered after the load.
+    #[must_use]
+    pub fn hosts(&self, id: u32) -> bool {
+        self.brought.contains_key(&id)
+    }
+
+    /// The adapters the load serves for its life: ids `0..` are theirs, those
+    /// past them the adapters' programs bring.
+    #[must_use]
+    pub fn served_ids(&self) -> u32 {
+        self.served.ids
+    }
+
+    /// Lays each bank's address table in one region `table` hands out of the
+    /// pool's tables run, every id but the served ones' pointing at nothing,
+    /// and points each bank's handle at its table.
     pub fn lay_banks(
         &mut self,
         handles: &Handles,
@@ -338,14 +503,8 @@ impl Weights {
             return Ok(());
         }
         let mut region = table(self.bank_bytes())?;
-        let zero = region
-            .view()
-            .address_at(region.at(0))
-            .ok_or_else(|| Fault::Unbound {
-                what: "a GPU address for the banks' zero plane".to_string(),
-            })?;
-        let mut table_at = crate::arena::room(self.widest_bank_plane());
-        let mut entries: Vec<(u64, u64)> = Vec::new();
+        let mut table_at = 0;
+        let mut entries: Vec<(u64, PlaneAt)> = Vec::new();
         for bank in self.banks.values_mut() {
             let idx = bank.bank_idx;
             let Some(Some(minted)) = self.table.2.get(idx).copied() else {
@@ -356,39 +515,45 @@ impl Weights {
             handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
             bank.table_at = table_at;
             for id in 0..u64::from(ADAPTER_IDS) {
-                entries.push((table_at + id * 8, zero));
+                entries.push((table_at + id * PlaneAt::BYTES, PlaneAt::default()));
             }
-            table_at += crate::arena::room(u64::from(ADAPTER_IDS) * 8);
+            table_at += crate::arena::room(u64::from(ADAPTER_IDS) * PlaneAt::BYTES);
         }
-        for (at, address) in entries {
-            region.write(at, &address.to_le_bytes())?;
+        for (name, id, plane) in &self.served.planes {
+            let at = self.banks[name].table_at + u64::from(*id) * PlaneAt::BYTES;
+            entries.push((at, *plane));
         }
-        self.zero_plane = zero;
+        for (at, plane) in entries {
+            region.write(at, &plane.to_bytes())?;
+        }
         self.bank_region = Some(region);
         Ok(())
     }
 
     /// Points adapter id `id` of bank `name` at `address` (where that
-    /// adapter's plane of the bank lies), or at the zero plane (`None`):
-    /// what the correction reads from the next fire on.
+    /// adapter's whole plane of the bank lies), or at nothing (`None`): what
+    /// the correction reads from the next fire on.
     pub fn point(&mut self, name: &str, id: u32, address: Option<u64>) -> Result<()> {
-        if id >= ADAPTER_IDS {
-            return Err(Fault::Ceiling {
-                what: "adapter ids a bank's table holds",
-                need: u64::from(id) + 1,
-                have: u64::from(ADAPTER_IDS),
-            });
-        }
         let bank = self.banks.get(name).ok_or_else(|| Fault::Adapter {
             bank: name.to_string(),
             why: "not a bank this plan declares".to_string(),
         })?;
-        let at = bank.table_at + u64::from(id) * 8;
-        let address = address.unwrap_or(self.zero_plane);
+        let plane = address.map_or(PlaneAt::default(), |address| PlaneAt {
+            address,
+            ..bank.whole()
+        });
+        self.write_entry(name, id, plane)
+    }
+
+    fn write_entry(&mut self, name: &str, id: u32, plane: PlaneAt) -> Result<()> {
+        if id >= ADAPTER_IDS {
+            return Err(ids_past(id.saturating_add(1)));
+        }
+        let at = self.banks[name].table_at + u64::from(id) * PlaneAt::BYTES;
         let region = self.bank_region.as_mut().ok_or_else(|| Fault::Unbound {
             what: "the registered banks' tables, laid at the load".to_string(),
         })?;
-        region.write(at, &address.to_le_bytes())
+        region.write(at, &plane.to_bytes())
     }
 
     /// The widest plane of a registered bank: an `Adapter` slot's bytes.
@@ -402,7 +567,7 @@ impl Weights {
     /// instead. `None` where every plane lies in the weight store.
     #[must_use]
     pub fn unreloadable(&self) -> Option<&'static str> {
-        if self.warm() {
+        if !self.mapped.is_empty() {
             Some(
                 "this load reads its planes in place from the imported artifact's file \
                  mapping, which a reload cannot write: restart the server on the new \
@@ -541,9 +706,7 @@ impl Weights {
             });
         }
         // A window spans whole pages around its bytes: a page either side.
-        let most = mapping::ceiling(device.max_buffer())
-            .min(self.window_ceiling.unwrap_or(u64::MAX))
-            .saturating_sub(2 * mapping::page() as u64);
+        let most = mapping::ceiling(device.max_buffer()).saturating_sub(2 * mapping::page() as u64);
         let span = window_span(bytes, grain, most)?;
         let mut opened = Vec::new();
         let mut pieces = Vec::new();
@@ -578,25 +741,6 @@ impl Weights {
             self.pieces.insert(param, pieces);
         }
         Ok(Some(opened))
-    }
-
-    /// Each weight read out of the serving file in place: its param, its
-    /// bytes and the windows it is read through (none until a miss opens
-    /// them).
-    #[cfg(feature = "test-limits")]
-    #[must_use]
-    pub fn read_in_place(&self) -> Vec<(usize, u64, usize)> {
-        self.filed
-            .iter()
-            .map(|(&param, &(_, _, bytes))| {
-                let opened = usize::from(self.hosted.contains_key(&param));
-                (
-                    param,
-                    bytes,
-                    opened + self.pieces.get(&param).map_or(0, Vec::len),
-                )
-            })
-            .collect()
     }
 
     /// Checks the weights kept apart against the serving file's digests, but
@@ -697,19 +841,6 @@ impl Weights {
             );
         }
         Ok(())
-    }
-
-    /// The ranks the model is spread over, each holding its share.
-    pub(crate) fn ranks(&self) -> u32 {
-        self.partition.1
-    }
-
-    /// Whether `param` is read by its rows or out of the serving file, through
-    /// more than its one handle.
-    pub(crate) fn streamed(&self, param: usize) -> bool {
-        self.hosted.contains_key(&param)
-            || self.filed.contains_key(&param)
-            || matches!(self.table.1.get(param), Some(Some(_)))
     }
 
     /// The bytes of the weights kept apart from the mapped windows (see
@@ -891,20 +1022,26 @@ impl Weights {
             let bits = bank.bits as usize;
             let group = bank.group as usize;
             let codes = handles.read(bank.codes.buf, (n * k * bits / 8) as u64)?;
-            let scales = handles.read(bank.scales.buf, (n * k / group * 2) as u64)?;
-            let biases = bank
-                .biases
-                .map(|b| handles.read(b.buf, (n * k / group * 2) as u64))
-                .transpose()?;
-            let plane = crate::decoded::decode_affine(
-                &codes,
-                &scales,
-                biases.as_deref(),
-                n,
-                k,
-                group,
-                bits,
-            )
+            let whole = |plane: Tensor| {
+                let bytes = u64::from(plane.rows) * u64::from(plane.width);
+                handles.read(plane.buf, bytes * plane.dtype.bits() / 8)
+            };
+            let scales = whole(bank.scales)?;
+            let beside = bank.biases.or(bank.gains).map(whole).transpose()?;
+            let plane = match bank.format() {
+                Some(format) if format.block().is_some() => {
+                    crate::decoded::decode_block(format, &codes, &scales, beside.as_deref(), n, k)
+                }
+                _ => crate::decoded::decode_affine(
+                    &codes,
+                    &scales,
+                    beside.as_deref(),
+                    n,
+                    k,
+                    group,
+                    bits,
+                ),
+            }
             .map_err(|why| Fault::Device {
                 call: "decode_absorbed",
                 why: format!("{}: {why}", param.name),
@@ -931,35 +1068,36 @@ impl Weights {
         Ok(())
     }
 
-    /// The bytes of the serving file held resident through its windows.
-    pub(crate) fn mapped_bytes(&self) -> u64 {
-        self.mapped.as_ref().map_or(0, Windows::bytes)
-    }
-
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        self.store_and_derived_bytes() + self.mapped_bytes() + self.hosted_bytes()
+        self.fixed_bytes()
+            + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
+            + self.hosted_bytes()
     }
 
-    pub(crate) fn private_bytes(&self) -> u64 {
-        self.store_and_derived_bytes()
-            + self
-                .hosted
-                .values()
-                .filter(|buffer| !buffer.is_mapped())
-                .map(Buffer::bytes)
-                .sum::<u64>()
-    }
-
-    fn store_and_derived_bytes(&self) -> u64 {
+    fn fixed_bytes(&self) -> u64 {
         self.store.bytes()
             + self
                 .decoded
                 .iter()
                 .map(|(_, buffer)| buffer.bytes())
                 .sum::<u64>()
-            + self.overlay.bytes()
+            + self.adapter_bytes()
+            + self.hosted_bytes()
             + self.slots.bytes()
+    }
+
+    /// [`Weights::bytes`] without the serving file's windows, among them
+    /// those `open_unclaimed` leaves in `hosted`.
+    pub(crate) fn private_bytes(&self) -> u64 {
+        self.fixed_bytes() + self.hosted.values().map(Buffer::private_bytes).sum::<u64>()
+    }
+
+    fn adapter_bytes(&self) -> u64 {
+        (self.served.buffer.iter())
+            .chain(self.brought.values().flat_map(|hosted| &hosted.buffers))
+            .map(Buffer::bytes)
+            .sum()
     }
 
     /// The weights by what they are, a ledger line each: the store, the
@@ -971,7 +1109,7 @@ impl Weights {
             ("weights: the store", self.store.bytes()),
             (
                 "weights: the serving file's mapped windows",
-                self.mapped_bytes(),
+                self.mapped.iter().map(Buffer::bytes).sum(),
             ),
         ];
         for kind in [
@@ -998,15 +1136,12 @@ impl Weights {
                 bytes,
             ));
         }
+        lines.push(("weights: the adapters served", self.adapter_bytes()));
         lines.push((
             "weights: row-streamed tables' own copies",
             self.hosted_bytes(),
         ));
-        lines.push((
-            "weights: with LoRAs merged, in the checkpoint's place",
-            self.overlay.bytes(),
-        ));
-        lines.push(("weights: ControlNets", self.slots.bytes()));
+        lines.push(("weights: laid in the slots", self.slots.bytes()));
         lines
     }
 }
@@ -1204,6 +1339,13 @@ fn decoded_at_load(trace: &Trace) -> std::collections::BTreeSet<usize> {
     wanted
 }
 
+/// The bytes the planes of `adapters` take ([`Weights::serve_adapters`]).
+pub(crate) fn served_bytes(adapters: &[engine::AdapterRegistration]) -> u64 {
+    (adapters.iter().flat_map(|adapter| &adapter.planes))
+        .map(|plane| (plane.bytes.len() as u64).next_multiple_of(ALIGN))
+        .sum()
+}
+
 /// The bytes a load of `trace` lays beside the weights it stores: those it
 /// decodes to bf16, and the convolutions it relabels.
 pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
@@ -1220,6 +1362,9 @@ pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
                 | Dtype::U2g32
                 | Dtype::U2g64
                 | Dtype::U2g128
+                | Dtype::Mxfp4
+                | Dtype::Nvfp4
+                | Dtype::E4m3
         )
     });
     (relabelled.chain(decoded))
@@ -1231,7 +1376,7 @@ pub(crate) fn derived_bytes(trace: &Trace) -> u64 {
 }
 
 /// The rows and columns of `param`, a quantized weight the load decodes to
-/// bf16: a two-axis affine bank, the only form `decode_affine` reads.
+/// bf16: two axes, of a format its decoders read.
 fn decodable(param: &poem_ir::Param, bank: &crate::kernels_metal::Bank) -> Result<(usize, usize)> {
     let refused = |why: &'static str| Fault::Param {
         name: param.name.clone(),
@@ -1242,9 +1387,9 @@ fn decodable(param: &poem_ir::Param, bank: &crate::kernels_metal::Bank) -> Resul
             "is not a two-axis plane, the only shape decoded at load",
         ));
     };
-    if bank.biases.is_none() {
+    if bank.format().is_none() {
         return Err(refused(
-            "is read by a kernel that takes it in bf16, and only an affine bank is decoded at load",
+            "is read by a kernel that takes it in bf16, and is of no format decoded at load",
         ));
     }
     Ok((n as usize, k as usize))
@@ -1904,7 +2049,6 @@ fn warm(
         let only = ModelContract {
             alignment: contract.alignment,
             tensors: landed,
-            groups: Vec::new(),
             factors: contract.factors.clone(),
         };
         let plan = compile_streaming(metadata, &only, target).map_err(|why| {
@@ -2048,11 +2192,12 @@ fn warm(
     Ok(Weights {
         partition,
         store,
-        mapped: Some(Windows::of(map, cuts, files, kept_apart)),
+        mapped: files,
         table: WeightTable(table, Vec::new(), vec![None; trace.banks.len()]),
         banks: banks(trace, places),
         bank_region: None,
-        zero_plane: 0,
+        served: Served::default(),
+        brought: BTreeMap::new(),
         decoded: Vec::new(),
         hosted,
         unchecked: (!filed.is_empty()).then_some(artifact),
@@ -2062,9 +2207,7 @@ fn warm(
             .map(|(index, (share, _))| (index, share))
             .collect(),
         pieces: BTreeMap::new(),
-        window_ceiling: None,
         places: Vec::new(),
-        overlay: crate::merged::Overlay::default(),
         slots: crate::slots::Slots::default(),
     })
 }
@@ -2206,56 +2349,6 @@ mod tests {
     fn weights_every_case() {
         the_residue_is_a_leaf_and_a_chain_is_not();
         the_store_is_laid_out_aligned_disjoint_and_in_plan_order();
-        #[cfg(target_vendor = "apple")]
-        mapped_weights_only_count_real_copies_as_private();
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn mapped_weights_only_count_real_copies_as_private() {
-        let device = Context::bind().expect("a Metal device");
-        let map = Mapping::of(std::env::current_exe().unwrap()).unwrap();
-        let page = mapping::page() as u64;
-        let view = mapping::Cut::around(&map, 0, page);
-        let window = Buffer::window(&device, map.clone(), view).unwrap();
-        let handles = Handles::new();
-        let handle = handles.bind(&window, 0, page).unwrap();
-        let mut weights = Weights {
-            partition: (0, 1),
-            store: Store::zeroed(&device, &[], page).unwrap(),
-            mapped: Some(Windows::of(
-                map.clone(),
-                vec![view],
-                vec![window],
-                Vec::new(),
-            )),
-            table: WeightTable::default(),
-            banks: BTreeMap::new(),
-            bank_region: None,
-            zero_plane: 0,
-            decoded: Vec::new(),
-            hosted: BTreeMap::new(),
-            filed: BTreeMap::from([(0, (map, page, page))]),
-            unchecked: None,
-            shares: BTreeMap::new(),
-            pieces: BTreeMap::new(),
-            window_ceiling: None,
-            places: Vec::new(),
-            overlay: crate::merged::Overlay::default(),
-            slots: crate::slots::Slots::default(),
-        };
-        weights
-            .open_filed(&device, &handles, 0, handle, None, true)
-            .unwrap()
-            .unwrap();
-        weights.filed.remove(&0);
-
-        assert_eq!(weights.bytes(), 2 * page);
-        assert_eq!(weights.private_bytes(), 0);
-
-        weights
-            .hosted
-            .insert(1, Buffer::zeroed(&device, page).unwrap());
-        assert_eq!(weights.private_bytes(), page);
     }
 
     fn the_residue_is_a_leaf_and_a_chain_is_not() {
@@ -2267,7 +2360,6 @@ mod tests {
             scales: None,
             zero_points: None,
             visibility: Default::default(),
-            composite_axis: None,
         };
         let contract = ModelContract {
             alignment: 256,
@@ -2289,7 +2381,6 @@ mod tests {
                     },
                 ),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
 
@@ -2498,7 +2589,6 @@ mod shares {
                 TensorContract::inferred("down", down.clone(), Encoding::Raw(DType::Bf16)),
                 TensorContract::inferred("gate_up", gate_up.clone(), Encoding::Raw(DType::Bf16)),
             ],
-            groups: Vec::new(),
             factors: Default::default(),
         };
         let metadata = zt::parse(&path).expect("the scratch file parses");

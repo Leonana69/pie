@@ -6,6 +6,8 @@ use checkpoint::contract::ModelContract;
 use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, FireRows, PatchLadder, compile_axes,
 };
+use poem_exec::fire::rings;
+use poem_exec::fire::rows::{Cell, Memory, Reads, RowPlan, Stated, Writes, indices, ints};
 use poem_exec::fire::{
     At, Composition, Cursor, Filter, FireDescriptor, Lane as FireLane, compose_axes, fallback, walk,
 };
@@ -62,13 +64,13 @@ pub struct Boot<'a> {
     pub allowance: engine::Allowance,
     pub runahead: Runahead,
     pub residency: Plan,
-    /// `$PIE_HOME/profiles`, where a user's device profiles live; `None`
+    /// `<cache_dir>/profiles`, where a user's device profiles live; `None`
     /// reads only the checked-in ones.
     pub profiles: Option<std::path::PathBuf>,
     /// How the top rung is chosen.
     pub top: Top,
     /// Whether the load times what no stored or committed profile states
-    /// under a matching key (`[engine] measure`, `pie serve --no-measure`):
+    /// under a matching key (`[engine] measure`, `pie-server --no-measure`):
     /// skipped, each rate and dense curve is served by the estimate and the
     /// profile's own ladder, named.
     pub measure: engine::rates::Measuring,
@@ -198,6 +200,11 @@ pub struct Seated<'a> {
     pub mask: Option<&'a Masking>,
     /// A lane with no KV of its own: its mask is over its attention group.
     pub kv_less: bool,
+    /// It names no record: it reads no recurrent state and no window.
+    pub recordless: bool,
+    /// It names no page: it reads no row of the kv list
+    /// (`engine::Lane::pageless`).
+    pub pageless: bool,
     pub adapter: Option<u32>,
     pub positions: &'a [u32],
     pub readout: Option<&'a [u32]>,
@@ -248,6 +255,8 @@ impl<'a> Seated<'a> {
             set: 0,
             mask: None,
             kv_less: false,
+            recordless: false,
+            pageless: false,
             adapter: None,
             positions: &[],
             readout: None,
@@ -329,7 +338,7 @@ pub struct Shell {
     /// the device's rates and the model's kernel.dense curves where it
     /// measured them; nothing where a stored or committed entry served each.
     measured_at_load: Vec<String>,
-    /// The load's pipeline walk is running ([`Shell::warm_pipelines`]): a
+    /// The load's pipeline walk is running ([`Shell::warm_pipelines_over`]): a
     /// seat-addressed fire backs only what the walk backed for it.
     warming: bool,
     /// Per record (its first fixed slot ref), the slot its last fold froze it
@@ -356,9 +365,8 @@ pub struct Shell {
     trace: Trace,
     /// Per value of `trace`, the nodes that read it.
     readers: crate::run::Readers,
-    /// Per value of `trace`: a selection's packing table, or made of them
-    /// alone ([`poem_ir::packing_rowed`]).
-    packing_rowed: Vec<bool>,
+    /// How `trace`'s values lie by row.
+    laid: poem_exec::fire::reach::Rows,
     compiled: CompiledModel,
     budgets: Budgets,
     /// The Neural Engine's share of the dense MLPs, when this load has one.
@@ -387,8 +395,6 @@ pub struct Shell {
     /// The widest row a lane reads back, in bytes.
     readout_row_bytes: u64,
     outputs: Vec<poem_exec::feeds::ClassOutput>,
-    /// Each voxel output's walk from the port grid to its own.
-    grid_chains: Vec<Option<Vec<poem_ir::GridRule>>>,
     /// What a fire's clips are laid in windows by.
     tilings: Vec<crate::voxels::Tiled>,
     /// Where a capturing lane's score rows lie ([`CaptureLayout`]), when the
@@ -399,7 +405,7 @@ pub struct Shell {
     arms: Arms,
     airborne: Airborne,
     inflight: VecDeque<Flight>,
-    grafted: Option<Pending>,
+    unsettled: residency::Copies,
     /// The windowed folds this fire's lanes make, `(window table, copies)`
     /// ([`Pools::fold_window_rows`]): planned as the fire is prepared,
     /// encoded after its forward in its own frame.
@@ -413,6 +419,9 @@ pub struct Shell {
     /// forward.
     #[allow(clippy::type_complexity)]
     window_fills: Vec<(usize, Vec<(u64, u64, u32, u32)>)>,
+    /// The fire's windowed lanes so far, by the record each writes: a debug
+    /// build's, held to one ring a record.
+    window_lanes: Vec<(u64, rings::Composed, u32)>,
     /// Own-row pages this fire's lanes took of `Shell::own_top`.
     own_used: u32,
     /// The own-row chunks this fire's pages lie in, from the first: what
@@ -754,7 +763,7 @@ impl Shell {
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
         let boot = Boot {
-            trace: poem_exec::metal::a16(boot.trace),
+            trace: poem_exec::a16(boot.trace),
             ..boot
         };
         crate::dispatch::admit(&boot.trace)?;
@@ -1050,7 +1059,9 @@ impl Classes {
             op.inputs(&mut ins);
             ins.iter()
                 .any(|v| match trace.values.get(v.0 as usize).map(|d| &d.def) {
-                    Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
+                    Some(Def::Input(RuntimeInput::AdapterRoutes | RuntimeInput::ClipAdapters)) => {
+                        true
+                    }
                     Some(Def::Bank(b)) => trace
                         .banks
                         .get(*b as usize)
@@ -1097,6 +1108,25 @@ fn classes_running(
     classes
 }
 
+/// The widest plane of an adapter a program brings to `boot`'s load: 0 where
+/// none comes. (Those the load serves lie in a buffer of their own.)
+fn brought_plane(boot: &Boot<'_>) -> u64 {
+    match boot.residency.brings_adapters() {
+        true => crate::chunks::widest_adapter_plane(&boot.trace),
+        false => 0,
+    }
+}
+
+/// The on-device Metal recipe `boot`'s load lays its pool by.
+fn recipe_of(boot: &Boot<'_>, budgets: &Budgets) -> Result<poem_compiler::chunk::ChunkRecipe> {
+    crate::chunks::recipe_near(
+        &boot.trace,
+        budgets,
+        boot.residency.chunk_bytes(),
+        brought_plane(boot),
+    )
+}
+
 /// The weights a load places once, whatever rung it lays: read, repacked
 /// for this chip, the Neural Engine's programs, the chunk recipe and the
 /// row caches of the weights streamed.
@@ -1116,7 +1146,6 @@ fn place_weights(
         boot.checkpoint,
         &boot.residency,
     )?;
-    weights.note_joins(&boot.trace, boot.contract, boot.checkpoint);
     weights.decode_absorbed(device, &handles, &boot.trace)?;
     weights.relabel_conv_weights(device, &handles, &boot.trace)?;
     weights.repack_mpp(
@@ -1133,12 +1162,8 @@ fn place_weights(
     // The compiler's on-device Metal recipe is the one layout source: the
     // chunk, the list slot (its tokens are the kv page size), where
     // every fixed row's pieces lie in a record, and the weight slots.
-    let recipe = crate::chunks::recipe_near(&boot.trace, budgets, boot.residency.chunk_bytes())?;
-    let weight_caches = if boot.residency.whole_weights() || boot.residency.unclaimed_weights() {
-        Vec::new()
-    } else {
-        Shell::weight_caches(device, &handles, &mut weights, &boot.trace, &recipe)?
-    };
+    let recipe = recipe_of(boot, budgets)?;
+    let weight_caches = Shell::weight_caches(device, &handles, &mut weights, &boot.trace, &recipe)?;
     // A weight kept apart that no cache takes is read whole, in place.
     let claimed: std::collections::BTreeSet<usize> = weight_caches
         .iter()
@@ -1148,6 +1173,7 @@ fn place_weights(
     // The banks' tables are laid with the pool; their handles are minted
     // here, among the ones every fire keeps.
     weights.mint_banks(device, &handles)?;
+    weights.serve_adapters(device, boot.residency.adapters())?;
     handles.seal();
     Ok(Placed {
         handles,
@@ -1183,7 +1209,7 @@ fn rs_rooms(
         .collect()
 }
 
-/// A windowed load's own-row pages (`store::windowed`): a fire's own rows
+/// A windowed load's own-row pages (`rings::compose`): a fire's own rows
 /// past what its ring keeps for its queries lie in window-slot pages at the
 /// range's very top, whole chunks every rung's carve holds, so the page grid
 /// runs from each chunk's start. As many as the chosen rung's rows take, two
@@ -1514,8 +1540,7 @@ impl PreparedLoad<'_> {
         // table's floor (and ring, and its share of the pool's loan) grows
         // with the fire's tokens.
         if ruled.is_some() {
-            let narrowed =
-                crate::chunks::recipe_near(&boot.trace, &budgets, boot.residency.chunk_bytes())?;
+            let narrowed = recipe_of(&boot, &budgets)?;
             refloor_caches(&mut weight_caches, &boot.trace, &narrowed);
         }
 
@@ -1589,10 +1614,22 @@ impl PreparedLoad<'_> {
                 .map(|band| u32::try_from(band.len()).unwrap_or(u32::MAX))
                 .collect()
         };
-        let window_pages_per_slot = rows
-            .windows
-            .iter()
-            .map(|w| seated_paging.context().div_ceil(w.tokens.max(1)).max(1))
+        // A table names a lane's pages of the context, or, of a set that
+        // outlives it, those its window and a fire reach, the pages of either
+        // list left out before them in the widest's steps.
+        let step = (rows.windows.iter()).fold(page_size, |step, w| step.max(w.tokens));
+        let outlived = (crate::store::kv::sliding(&boot.trace).filter(|window| window.outlives))
+            .map_or(0, |window| {
+                window.tokens + boot.budget.max_tokens + 2 * step
+            });
+        let window_pages_per_slot = (rows.windows.iter())
+            .map(|w| {
+                seated_paging
+                    .context()
+                    .max(outlived)
+                    .div_ceil(w.tokens.max(1))
+            })
+            .chain([outlived.div_ceil(page_size.max(1))])
             .max()
             .unwrap_or(0);
         let page_tables = rows.tables.len();
@@ -1666,7 +1703,9 @@ impl PreparedLoad<'_> {
         });
         let clip_rows = crate::voxels::clip_rows(&boot.trace, &compiled);
         let seated = crate::voxels::seats(&boot.trace, &compiled);
-        crate::voxels::state_seats(&mut boot.trace.inputs, &seated);
+        for told in poem_exec::feeds::state_seats(&mut boot.trace.inputs, &seated) {
+            tracing::info!("{told}");
+        }
         let selections = feeds.selections.len();
         // The activation span: the range's top, the kernel
         // scratch plane, under it each rung's staged regions (a frame in
@@ -1760,10 +1799,6 @@ impl PreparedLoad<'_> {
         let outputs =
             poem_exec::feeds::class_outputs(&boot.trace, &compiled, boot.context, page_size)
                 .map_err(Fault::Recipe)?;
-        let grid_chains = outputs
-            .iter()
-            .map(|out| out.grid.and_then(grid_chain))
-            .collect();
         let tilings = crate::voxels::tilings(&boot.trace, &compiled, &grid_chain);
         // A pipeline stage ahead of the last reads nothing out: its fire's
         // product is the hidden state its `Collective::Send` hands on.
@@ -1886,8 +1921,7 @@ impl PreparedLoad<'_> {
             .map(|&(tokens, chunks)| (tokens, chunks.saturating_add(own_chunks)))
             .collect();
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
-        let span_bytes = u64::from(span) * rows.chunk_bytes;
-        let fire_bytes = span_bytes + ane_fire;
+        let fire_bytes = u64::from(span) * rows.chunk_bytes + ane_fire;
         let accounting = |pool: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
@@ -1932,7 +1966,7 @@ impl PreparedLoad<'_> {
                         parts_bound,
                         addressing,
                         can_ring: false,
-                        adapter_plane: weights.widest_bank_plane(),
+                        adapter_plane: brought_plane(&boot),
                     }
                     .lay()
                     .ok()
@@ -2015,21 +2049,21 @@ impl PreparedLoad<'_> {
         // offers, the one the ruling picks by the estimate from the device's
         // rates, over the live range kv and activation share at load. A
         // rung whose span passes what one buffer binds is no rung of this
-        // device: the span lies in the pool's last buffer. With fewer tokens
-        // or lanes than asked, the axes are compiled again and the load laid
+        // device: the span lies in the pool's last buffer. Picked narrower
+        // than asked, the axes are compiled again at it and the load laid
         // again under them (the rung's own carve, scratch and staged rows),
         // the weights kept: they do not depend on the fire's size.
         // What the rungs weigh, the load's own top still to choose: under
-        // `Top::EveryRung` too, for `pie tune --check-estimate`, which times
+        // `Top::EveryRung` too, for `pie-tune --check-estimate`, which times
         // every rung against it.
-        let room = accounting(0).capacity.saturating_sub(model_bytes.get());
-        let live = boot.kv_budget.map_or(room, |budget| budget.min(room));
         let weighed = if ruled.is_none() {
             let counts = match boot.top {
                 Top::Ruled => Some(crate::top::counts(&boot.trace)?),
                 Top::EveryRung => crate::top::counts(&boot.trace).ok(),
             };
             counts.map(|counts| {
+                let room = accounting(0).capacity.saturating_sub(model_bytes.get());
+                let live = boot.kv_budget.map_or(room, |budget| budget.min(room));
                 // A recording dispatches each node of the plan's launching
                 // regions once, whatever the rung (the rungs share one plan).
                 let launches = u32::try_from(
@@ -2086,44 +2120,37 @@ impl PreparedLoad<'_> {
         };
         // A load that skips measuring (`[engine] measure = false`) with no
         // roofline stated serves by the estimate's static half: no rate
-        // weighs the rungs, so the fire top is the narrowest feasible rung a
-        // decode fire of the load's lanes takes (one row a lane), a prompt
-        // chunked to it; said by name.
+        // weighs the rungs, so the fire top is the widest one that leaves a
+        // working set (`engine::load::widest`); said by name.
         let unweighed = boot.measure == engine::rates::Measuring::Skip
             && !chip.rates().complete(&crate::rates::KEYS);
         let mut picked = ruled;
-        if let Some((counts, rungs, _, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled) {
-            let pick = if unweighed {
-                let lanes = budgets.tokens.max_lanes.max(1);
-                let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
-                let rung = feasible()
-                    .filter(|r| r.tokens >= lanes)
-                    .min_by_key(|r| r.tokens)
-                    .or_else(|| feasible().max_by_key(|r| r.tokens))
-                    .ok_or_else(|| Fault::Param {
-                        name: "rungs".to_string(),
-                        why: "no rung of this load is feasible on this device",
-                    })?;
+        if let Some((counts, rungs, live, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled)
+        {
+            let (live, rungs) = (*live, rungs.clone());
+            if unweighed {
                 tracing::info!(
-                    lanes,
-                    tokens = rung.tokens,
                     missing = ?chip.rates().missing(&crate::rates::KEYS),
                     "skipped: the roofline `[rates]` (`[engine] measure = false`, no layer states \
-                     them), served by the estimate: the fire top is the narrowest rung a decode \
-                     fire of the load's lanes takes, a prompt chunked to it (no rate weighs the \
-                     rungs)"
+                     them), served by the estimate: the fire top is the widest rung that leaves one \
+                     working set (no rate weighs the rungs)"
                 );
-                engine::load::TopRung {
-                    tokens: rung.tokens,
-                    lanes: rung.lanes,
-                    span_bytes: rung.span_bytes,
-                    why: engine::load::TopWhy::OnlyFeasible,
-                }
+            }
+            let pick = if unweighed && boot.voxels.is_none() {
+                let seated = Paging::of(page_size, boot.context, boot.slots, 1)?;
+                let least = match addressing {
+                    Addressing::Refs => rows.sequence_chunks(seated),
+                    Addressing::Seats => rows.least_chunks(seated.pages_per_slot, &[]),
+                };
+                let kept = (boot.kv_budget).unwrap_or(u64::from(least) * rows.chunk_bytes);
+                let room = accounting(0).capacity.saturating_sub(model_bytes.get());
+                engine::load::widest(&rungs, room, kept)
+                    .map_err(|refused| Fault::Residency(refused.to_string()))?
             } else if boot.voxels.is_some() {
-                crate::top::widest(rungs, u64::from(part_chunks) * rows.chunk_bytes)?
+                crate::top::widest(&rungs, u64::from(part_chunks) * rows.chunk_bytes)?
             } else {
                 crate::top::choose(
-                    rungs,
+                    &rungs,
                     live,
                     boot.context,
                     &chip.tuned().rates,
@@ -2131,17 +2158,16 @@ impl PreparedLoad<'_> {
                     counts,
                 )?
             };
-            let pick =
-                engine::load::holding_top(rungs, pick, &boot.trace.facts).map_err(|why| {
-                    Fault::Device {
-                        call: "the fire top",
-                        why,
-                    }
-                })?;
+            let pick = engine::load::holding_top(&rungs, pick, &boot.trace.facts);
             let asked = budgets.tokens.max_tokens;
-            tracing::info!(tokens = pick.tokens, lanes = pick.lanes, "the ruled top");
+            tracing::info!(
+                "{}: {}",
+                device.name(),
+                engine::load::line_of(&pick, pick.tokens, pick.span_bytes, live, chip.tuned())
+            );
             tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
             picked = Some(pick);
+            // (a rung taken for a still alone keeps the lanes chosen without it)
             if pick.tokens < asked || pick.lanes < budgets.tokens.max_lanes.min(asked) {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
                 budgets.tokens.max_lanes = budgets.tokens.max_lanes.min(pick.lanes);
@@ -2174,13 +2200,6 @@ impl PreparedLoad<'_> {
                 .load();
             }
         }
-        if let Some(pick) = picked {
-            tracing::info!(
-                "{}: {}",
-                device.name(),
-                engine::load::line_of(&pick, pick.tokens, span_bytes, live, chip.tuned())
-            );
-        }
         let room = |tables_chunks: u32| PoolRoom {
             rows: &rows,
             act: &act,
@@ -2196,7 +2215,7 @@ impl PreparedLoad<'_> {
             parts_bound,
             addressing,
             can_ring: weight_caches.iter().all(|cache| cache.fileless().is_none()),
-            adapter_plane: weights.widest_bank_plane(),
+            adapter_plane: brought_plane(&boot),
         };
         // What no file fills lies in the pool whole: a pool short of its
         // state is short of that too, told at once.
@@ -2406,7 +2425,7 @@ impl PreparedLoad<'_> {
         // evicted: the runtime refuses to stream a held set
         // (`Pools::weight_residency`), so no slot of theirs ever changes
         // hands. Each such bank is read whole, in place, out of its own
-        // window, as before the weight cache: the routed kernels then read
+        // window: the routed kernels then read
         // it with no slot table between them and its bytes and keep no
         // use record. Its window counts with the model's bytes, which the
         // seats it leaves the pool make room for; the load is laid again
@@ -2721,7 +2740,7 @@ impl PreparedLoad<'_> {
             },
             handles,
             readers: crate::run::Readers::new(&boot.trace),
-            packing_rowed: poem_ir::packing_rowed(&boot.trace),
+            laid: poem_exec::fire::reach::Rows::of(&boot.trace, &compiled.classes),
             vocab: engine::ports::token_rows(&boot.trace),
             trace: boot.trace,
             compiled,
@@ -2744,15 +2763,15 @@ impl PreparedLoad<'_> {
             capture,
             last_capture: CaptureRows::default(),
             outputs,
-            grid_chains,
             tilings,
             arms: Arms::of(arms),
             airborne: Airborne::new(),
             inflight: VecDeque::new(),
-            grafted: None,
+            unsettled: residency::Copies::default(),
             window_folds: Vec::new(),
             window_snapshots: Vec::new(),
             window_fills: Vec::new(),
+            window_lanes: Vec::new(),
             own_used: 0,
             own_reach: 0,
             ring_shared: std::collections::HashSet::new(),
@@ -2840,7 +2859,7 @@ impl PreparedLoad<'_> {
 }
 
 impl Shell {
-    /// Sets whether the next `enqueue` copies readout rows back to host memory.
+    /// Sets whether the next step, prepared and enqueued, copies readout rows back to host memory.
     pub fn set_rows_wanted(&mut self, wanted: bool) {
         self.rows_wanted = wanted;
     }
@@ -2874,12 +2893,6 @@ impl Shell {
     /// Sets the `ControlPlan::Overlay` root rank (last PP stage's `tp_rank == 0`).
     pub fn set_overlay_root(&mut self, root: u32) {
         self.overlay_root = root;
-    }
-
-    /// True when this shell has a live host-bridged `comm` channel attached.
-    #[must_use]
-    pub fn has_host_comm(&self) -> bool {
-        self.host_comm.is_some()
     }
 
     /// Resolves guest-driven tokens for `StepControl` broadcast across PP stages
@@ -3018,58 +3031,6 @@ impl Shell {
         &self.measured_at_load
     }
 
-    /// Tests only (`test-limits`): the bytes of the serving file held
-    /// resident through its windows.
-    #[cfg(feature = "test-limits")]
-    #[must_use]
-    pub fn mapped_weight_bytes(&self) -> u64 {
-        self.weights.mapped_bytes()
-    }
-
-    /// Tests only (`test-limits`): the bytes weight `name` holds as fires
-    /// read it now, LoRAs merged and in the order it is stored, one of codes'
-    /// scales and zero points after them; `None` for one streamed by its rows.
-    #[cfg(feature = "test-limits")]
-    pub fn weight_bytes(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let at = self
-            .trace
-            .params
-            .iter()
-            .position(|param| param.name == name);
-        let Some(at) = at.filter(|&at| !self.weights.streamed(at)) else {
-            return Ok(None);
-        };
-        let planes = match self.weights.table().0.get(at).copied().flatten() {
-            Some(crate::run::WeightRow::Dense(plane)) => vec![plane],
-            Some(crate::run::WeightRow::Planes(bank)) => {
-                let beside = [Some(bank.scales), bank.biases, bank.gains];
-                std::iter::once(bank.codes)
-                    .chain(beside.into_iter().flatten())
-                    .collect()
-            }
-            None => return Ok(None),
-        };
-        let mut held = Vec::new();
-        for plane in planes {
-            let elements = u64::from(plane.rows) * u64::from(plane.width);
-            let bytes = elements * plane.dtype.bits() / 8;
-            held.extend(self.handles.read(plane.buf, bytes)?);
-        }
-        Ok(Some(held))
-    }
-
-    /// Tests only (`test-limits`): each weight read out of the serving file
-    /// in place, by name, with its bytes and the windows it is read through.
-    #[cfg(feature = "test-limits")]
-    #[must_use]
-    pub fn read_in_place(&self) -> Vec<(String, u64, usize)> {
-        self.weights
-            .read_in_place()
-            .into_iter()
-            .map(|(param, bytes, windows)| (self.trace.params[param].name.clone(), bytes, windows))
-            .collect()
-    }
-
     /// The chunk pool as the runtime counts it.
     #[must_use]
     pub fn pool_chunk_facts(&self) -> engine::chunk::ChunkFacts {
@@ -3133,22 +3094,6 @@ impl Shell {
     #[must_use]
     pub fn pool_layout(&self) -> Layout {
         *self.pools.layout()
-    }
-
-    /// Each ring-filled weight cache's ring: its floor's slots and the
-    /// slots of pool chunks lent to it now.
-    #[must_use]
-    pub fn weight_rings(&self) -> Vec<(u32, u32)> {
-        self.pools
-            .weight_caches()
-            .iter()
-            .filter_map(crate::store::streamed::Cache::ring_size)
-            .collect()
-    }
-
-    /// The page ids kernels address kv list slot refs `refs` by.
-    pub fn kv_page_ids(&self, refs: &[u32]) -> Result<Vec<u32>> {
-        self.pools.kv_pages(refs, None)
     }
 
     /// How the pool's page ids name their slots, and the buffers it spans.
@@ -3233,7 +3178,9 @@ impl Shell {
     }
 
     pub(crate) fn private_weight_bytes(&self) -> u64 {
-        self.weights.private_bytes() + self.pools.private_weight_bytes()
+        self.weights.private_bytes()
+            + self.pools.private_weight_bytes()
+            + self.ane.as_ref().map_or(0, |ane| ane.bytes().0)
     }
 
     /// Puts the weights' own copies in the queue's residency set wherever a
@@ -3280,33 +3227,6 @@ impl Shell {
         Ok(())
     }
 
-    /// See `WeightCache::uses`: each atom's reads since the last call.
-    pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
-        // No drain: the counters only grow, and a read takes what landed so
-        // far (a fire still in flight counts toward the next read). The
-        // runtime asks every governor tick; draining here stalled the frame
-        // pipeline four times a second.
-        self.pools.weight_uses()
-    }
-
-    /// Whether every streamed weight's own copy was given back (a held set
-    /// naming every atom).
-    #[must_use]
-    pub fn weights_given_back(&self) -> bool {
-        let caches = self.pools.weight_caches();
-        !caches.is_empty() && caches.iter().all(crate::store::streamed::Cache::released)
-    }
-
-    /// The streamed weights' atoms named a slot, and all of them.
-    #[must_use]
-    pub fn weight_atoms(&self) -> (u64, u64) {
-        self.pools
-            .weight_caches()
-            .iter()
-            .map(crate::store::streamed::Cache::atoms)
-            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
-    }
-
     /// See `Engine::commit_span`: the top `segments` span segments are
     /// backed before the runtime opens state in them.
     pub fn commit_span(&mut self, segments: u32) -> Result<()> {
@@ -3341,7 +3261,7 @@ impl Shell {
         }
         let mut frame = self.device.frame()?;
         self.pools.copy_kv(&mut frame, moves)?;
-        self.grafted = Some(frame.commit_async(None)?);
+        self.unsettled.submitted(frame.commit_async(None)?);
         Ok(())
     }
 
@@ -3395,16 +3315,6 @@ impl Shell {
         self.pools.seat_disk(dir, budget)
     }
 
-    /// No rs buffer pages: the buffer's rows live in the records.
-    #[must_use]
-    pub fn buffer_pages(&self) -> u32 {
-        0
-    }
-
-    pub fn copy_state(&mut self, moves: &[(u32, u32)]) -> Result<()> {
-        self.copy_records(moves, &[])
-    }
-
     /// A fire's record forks before it (`cow != run`): the state pieces'
     /// slots and, on a windowed load, the rings' (`layout::RING`), copied
     /// whole run onto cow in one frame (copy on first fold:
@@ -3432,9 +3342,12 @@ impl Shell {
                 }
                 self.pools.copy_window_slots(&mut frame, k, &copies)?;
             }
+            if !self.pools.has_state() {
+                residency::carry_folds(&mut self.frozen_ahead, rings);
+            }
         }
         self.copy_fixed_slots(&mut frame, state)?;
-        self.grafted = Some(frame.commit_async(None)?);
+        self.unsettled.of_fire(frame.commit_async(None)?);
         Ok(())
     }
 
@@ -3461,7 +3374,14 @@ impl Shell {
 
     #[must_use]
     pub fn classes(&self) -> poem_ir::LaneClasses {
-        poem_exec::feeds::lane_classes(&self.trace, &self.compiled, &self.outputs)
+        let (trace, compiled) = (&self.trace, &self.compiled);
+        let mut classes = poem_exec::feeds::lane_classes(trace, compiled, &self.outputs);
+        // (the recipe lays every windowed row in a window's list, whatever the
+        // context)
+        let ringed = |paged: &_| matches!(paged, crate::store::TablePaging::Window(_));
+        let listed = !self.pools.tables().iter().any(ringed);
+        poem_exec::feeds::pageless(&mut classes, trace, compiled, listed);
+        classes
     }
 
     #[must_use]
@@ -3535,13 +3455,12 @@ impl Shell {
     }
 
     #[must_use]
-    pub fn device_name(&self) -> &str {
-        self.device.name()
-    }
-
-    #[must_use]
     pub fn cores(&self) -> Option<u32> {
         self.device.cores()
+    }
+
+    pub(crate) fn measured_on(&self) -> String {
+        crate::stored::measured_on(self.device.name(), self.device.cores())
     }
 
     #[must_use]
@@ -3726,6 +3645,43 @@ impl Shell {
         Ok(Some((out.decl.name.clone(), offset, rows, width, element)))
     }
 
+    /// Every lane the fire reads back, by its place in the step, and the
+    /// bytes their rows take.
+    fn readbacks(&self, p: &Prepared<'_>) -> Result<(Vec<(usize, ReadbackRows)>, u64)> {
+        let mut planned = Vec::new();
+        for row in p.composition.lanes() {
+            if let Some(read) = self.readback_row(p, row)? {
+                planned.push((row.source as usize, read));
+            }
+        }
+        let slots: u64 = planned.iter().map(|(_, read)| read.2.len() as u64).sum();
+        Ok((planned, slots.saturating_mul(self.readout_row_bytes)))
+    }
+
+    /// The buffer a fire that reads back more rows than its arm's seat holds
+    /// lands them in, asked for before the fire holds anything. Where the
+    /// device gives none, the lane that reads the most is refused.
+    fn readout_room(&self, p: &Prepared<'_>) -> Result<Option<Buffer>> {
+        if !(self.host_rows || self.rows_wanted) {
+            return Ok(None);
+        }
+        let (planned, needed) = self.readbacks(p)?;
+        if needed <= self.readout[self.arena.current()][p.arm].bytes() {
+            return Ok(None);
+        }
+        let most = (planned.iter())
+            .map(|(lane, read)| (read.2.len(), *lane))
+            .max_by_key(|&(rows, lane)| (rows, std::cmp::Reverse(lane)));
+        match (Buffer::zeroed(&self.device, needed), most) {
+            (Err(why), Some((rows, lane))) => Err(Fault::ReadoutRoom {
+                lane: lane as u32,
+                rows: rows as u64,
+                why: why.to_string(),
+            }),
+            (made, _) => made.map(Some),
+        }
+    }
+
     #[must_use]
     pub fn frames_in_flight(&self) -> usize {
         self.arms.depth()
@@ -3804,62 +3760,32 @@ impl Shell {
                     .into(),
             )));
         }
-        // (a reload refused leaves the LoRAs on the weights it left)
-        if self.weights.unreloadable().is_none() {
-            self.merge_loras(&engine::lora::Merge::default(), torn)?;
-        }
         self.drain()?;
         self.weights.reload(&self.trace, contract, path, torn)
     }
 
-    /// Adds `merge`'s LoRAs to the weights and lays its slots, once every fire
-    /// in flight landed ([`Weights::merge`], [`Weights::fill`]).
-    pub fn merge_loras(
-        &mut self,
-        merge: &engine::lora::Merge,
-        torn: &mut bool,
-    ) -> Result<engine::lora::Merged> {
-        if self.weights.ranks() > 1 && !merge.loras.is_empty() {
+    /// Lays the slots `fills` names and empties the others, once every fire in
+    /// flight landed ([`Weights::lay`]).
+    pub fn lay(&mut self, fills: &[engine::Fill]) -> Result<()> {
+        if self.tp.is_some() && !fills.is_empty() {
             return Err(Fault::Load(checkpoint::error::Error::Unsupported(
-                "each rank of this load holds a share of the weights: no LoRA is merged into them"
-                    .into(),
-            )));
-        }
-        if self.ane.is_some() && !merge.loras.is_empty() {
-            return Err(Fault::Load(checkpoint::error::Error::Unsupported(
-                "this load runs part of the model on the Neural Engine, which holds its own \
-                 copy of those weights: no LoRA is merged into them"
+                "each rank of this load holds a share of the weights: nothing is laid in a slot"
                     .into(),
             )));
         }
         self.drain()?;
         let began = std::time::Instant::now();
-        let filled = (self.weights).fill(&self.device, &self.handles, &self.trace, &merge.fills);
+        let laid = (self.weights).lay(&self.device, &self.handles, &self.trace, fills);
         self.vacant = vacant(&self.trace, &self.compiled, &self.weights);
-        let filled = filled?;
-        if filled {
+        if laid? {
             tracing::info!(
-                slots = merge.fills.len(),
+                slots = fills.len(),
                 bytes = self.weights.slots.bytes(),
                 seconds = began.elapsed().as_secs_f64(),
-                "backend-metal: ControlNets laid"
+                "backend-metal: slots laid"
             );
         }
-        let began = std::time::Instant::now();
-        let mut merged =
-            self.weights
-                .merge(&self.device, &self.handles, &self.trace, merge, torn)?;
-        if merged.computed {
-            tracing::info!(
-                loras = merge.loras.len(),
-                weights = merged.weights,
-                bytes = merged.bytes,
-                seconds = began.elapsed().as_secs_f64(),
-                "backend-metal: LoRAs merged into the weights"
-            );
-        }
-        merged.computed |= filled;
-        Ok(merged)
+        Ok(())
     }
 
     pub fn fire(&mut self, lanes: &[Lane<'_>]) -> Result<Vec<Vec<f32>>> {
@@ -3877,19 +3803,19 @@ impl Shell {
         attachments: &[Attached],
     ) -> Result<Vec<Vec<f32>>> {
         use engine::frame::Shell as FrameShell;
-        let prepared = FrameShell::prepare(
-            self,
-            StepView {
-                lanes,
-                attachments,
-                media: &[],
-                clips: &[],
-                done: None,
-            },
-            None,
-        )?;
         let asked = std::mem::replace(&mut self.rows_wanted, true);
         let answer = (|| {
+            let prepared = FrameShell::prepare(
+                self,
+                StepView {
+                    lanes,
+                    attachments,
+                    media: &[],
+                    clips: &[],
+                    done: None,
+                },
+                None,
+            )?;
             let enqueued = FrameShell::enqueue(self, prepared)?;
             let landed = FrameShell::settle(self, enqueued)?;
             Ok(self
@@ -3913,9 +3839,8 @@ impl Shell {
         while !self.inflight.is_empty() {
             self.harvest_one()?;
         }
-        if let Some(grafted) = self.grafted.take() {
-            grafted.wait()?;
-        }
+        // (their verdict is for who settles them, and the fires behind them)
+        self.unsettled.wait();
         Ok(())
     }
 
@@ -3932,12 +3857,6 @@ impl Shell {
     #[must_use]
     pub fn serves_rs_verbs(&self) -> bool {
         self.rs_layout.is_some()
-    }
-
-    /// An rs-list slot's bytes; none where nothing buffers.
-    #[must_use]
-    pub fn buffer_bytes(&self) -> u64 {
-        self.pools.layout().rs.map_or(0, |rs| rs.slot_bytes)
     }
 
     /// Seat `slot`'s state rows, one after another.
@@ -4057,7 +3976,7 @@ pub struct Prepared<'a> {
     beam: Option<crate::inputs::BeamStaged>,
     /// Its fault words' reader and, a word each, the lane and instance it
     /// faults.
-    beam_check: Option<(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>)>,
+    beam_check: Option<(crate::inputs::WordReader, Vec<(usize, engine::InstanceId)>)>,
     /// Where this fire's capturing lanes' score rows lie.
     capture_rows: CaptureRows,
     /// The fresh state records its lanes begin, zeroed at the head of its
@@ -4072,7 +3991,7 @@ pub struct Prepared<'a> {
     input_feeds: Vec<InputFeedPlan>,
     /// Token rows a pass in flight puts: the row, and its cell
     /// ([`Shell::feed_tokens`]).
-    token_feeds: Vec<(u32, crate::device::Buffer, u64)>,
+    token_feeds: Vec<TokenFeed>,
     /// Rotation rows copied from a positions cell before the forward.
     position_feeds: Vec<(u32, crate::device::Buffer, u64)>,
     merge_lands: Vec<MergeLand>,
@@ -4082,7 +4001,6 @@ pub struct Prepared<'a> {
     composition: Composition,
     readout_first: Vec<u32>,
     readout_count: Vec<u32>,
-    voxel_grid: Vec<i32>,
     descriptor: FireDescriptor,
     seats: Vec<Seat>,
     tables: Vec<std::borrow::Cow<'a, [u32]>>,
@@ -4094,6 +4012,8 @@ pub struct Prepared<'a> {
     /// What the fire touches on the device, in the span's view: mapped as
     /// it is enqueued ([`Pools::touch`]), so a dry fire maps none.
     touched: Vec<(u64, u64)>,
+    /// Where its read-back rows land, past what its arm's seat holds.
+    readout_overflow: Option<Buffer>,
 }
 
 impl PreparedPhase for Prepared<'_> {
@@ -4119,7 +4039,7 @@ pub struct Enqueued<'a> {
     /// inside submit.
     told: Option<Told>,
     /// The beam fault words the harvest reads, where it tells the sink.
-    beam_check: Option<(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>)>,
+    beam_check: Option<(crate::inputs::WordReader, Vec<(usize, engine::InstanceId)>)>,
     step: PhantomData<&'a ()>,
 }
 
@@ -4165,12 +4085,43 @@ struct Flight {
     readbacks: Vec<Option<Readback>>,
     readout_overflow: Option<Buffer>,
     told: Option<Told>,
-    beam_check: Option<(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>)>,
+    beam_check: Option<(crate::inputs::WordReader, Vec<(usize, engine::InstanceId)>)>,
+}
+
+/// A token row copied from a cell on the device before the forward: the
+/// pass of `instance` in flight puts it, so the host never read it.
+pub(crate) struct TokenFeed {
+    row: u32,
+    buffer: crate::device::Buffer,
+    cell: u64,
+    instance: engine::InstanceId,
+}
+
+/// The attachments whose device-fed id, now embedded, names no row of the
+/// token table's `vocab`: each faults its own lanes alone. The kernel lands
+/// row 0 for such an id, so nothing else would say so.
+fn fed_faulted(
+    fed: &[(
+        std::ops::Range<u32>,
+        engine::InstanceId,
+        crate::inputs::WordReader,
+    )],
+    vocab: u32,
+) -> Vec<Faulted> {
+    fed.iter()
+        .filter_map(|(lanes, instance, id)| {
+            let id = id.read().into_iter().find(|&id| id >= vocab)?;
+            let why = format!(
+                "instance {instance}: token {id} is out of range for a vocabulary of {vocab}"
+            );
+            Some((lanes.clone(), *instance, why))
+        })
+        .collect()
 }
 
 /// The lanes a fire's beam fault words fault.
 fn beam_faulted(
-    check: &(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>),
+    check: &(crate::inputs::WordReader, Vec<(usize, engine::InstanceId)>),
 ) -> Vec<Faulted> {
     let (reader, lanes) = check;
     reader
@@ -4245,7 +4196,10 @@ impl engine::frame::Shell for Shell {
         }
         // A step refused here carries no set's written end.
         let written = self.written.clone();
-        let staged = self.stage(step);
+        let staged = self.stage(step).and_then(|mut prepared| {
+            prepared.readout_overflow = self.readout_room(&prepared)?;
+            Ok(prepared)
+        });
         if let Err(fault) = &staged {
             self.written = written;
             // A lane refused after the prologues ran: the passes beside it,
@@ -4320,31 +4274,11 @@ impl engine::frame::Shell for Shell {
         let mut frame = walked.frame;
 
         let mut readbacks = vec![None; prepared.lanes.len()];
-        let mut readout_overflow: Option<Buffer> = None;
+        let readout_overflow = prepared.readout_overflow.take();
         if self.host_rows || self.rows_wanted {
-            let mut planned = Vec::new();
-            let mut total_slots = 0u64;
-            for row in prepared.composition.lanes() {
-                let Some((name, base_offset, indices, width, element)) =
-                    self.readback_row(&prepared, row)?
-                else {
-                    continue;
-                };
-                total_slots = total_slots.saturating_add(indices.len() as u64);
-                planned.push((
-                    row.source as usize,
-                    name,
-                    base_offset,
-                    indices,
-                    width,
-                    element,
-                ));
-            }
+            let (planned, needed) = self.readbacks(&prepared)?;
             let index = self.arena.current();
-            let needed = total_slots.saturating_mul(self.readout_row_bytes);
-            if needed > self.readout[index][prepared.arm].bytes() {
-                readout_overflow = Some(Buffer::zeroed(&self.device, needed)?);
-            } else if needed > 0 {
+            if needed > 0 && readout_overflow.is_none() {
                 // The rows the fire reads back, mapped and hosted before
                 // its copies land in them.
                 let at = self.readout[index][prepared.arm].at(0);
@@ -4355,7 +4289,7 @@ impl engine::frame::Shell for Shell {
             }
             let seat = &self.readout[index][prepared.arm];
             let mut next_slot = 0u32;
-            for (source, name, base_offset, indices, width, element) in planned {
+            for (source, (name, base_offset, indices, width, element)) in planned {
                 let row_bytes = u64::from(width) * element;
                 let slot_start = next_slot;
                 let count = u32::try_from(indices.len()).unwrap_or(u32::MAX);
@@ -4444,6 +4378,7 @@ impl engine::frame::Shell for Shell {
                         }
                         Some(why) => engine::StepOutcome::lost(
                             lanes,
+                            engine::LostBy::Device,
                             format!(
                                 "metal command buffer for frame {} step {}: {why}",
                                 done.at.frame, done.at.step
@@ -4478,6 +4413,24 @@ impl engine::frame::Shell for Shell {
                 })
                 .collect();
             (Some((tell, checks)), None, None, beam_check)
+        };
+        // The ids the device fed this fire, read where it lands: the host
+        // had none to check before. With one frame in flight it feeds none.
+        let fed = match self.vocab {
+            Some(vocab) if in_handler.is_some() => {
+                let inputs = &self.inputs[self.arena.current()][prepared.arm];
+                let mut fed = Vec::with_capacity(prepared.token_feeds.len());
+                for feed in &prepared.token_feeds {
+                    let of = (prepared.attachments.iter())
+                        .find(|a| a.instance == feed.instance && !a.adapter_only);
+                    if let Some(a) = of {
+                        let lanes = a.lane..a.lane + a.lanes.max(1);
+                        fed.push((lanes, feed.instance, inputs.token_reader(feed.row)?));
+                    }
+                }
+                Some((fed, vocab))
+            }
+            _ => None,
         };
         // A pipeline's last stage tells the next tokens each attached
         // instance's epilogue put with the step, from the completion handler:
@@ -4553,6 +4506,7 @@ impl engine::frame::Shell for Shell {
             frame.next_pass()?;
         }
         let post_sends = self.encode_host_comm_post(&mut frame, &prepared)?;
+        self.unsettled.ahead_of(&mut frame);
         #[cfg(target_vendor = "apple")]
         let tp_probe = self.tp.as_ref().map(crate::tp::TpGroup::probe);
         let host_probe = self.device.host_probe();
@@ -4589,6 +4543,11 @@ impl engine::frame::Shell for Shell {
                     && let Some(check) = beam_in_handler.as_ref()
                 {
                     faulted.extend(beam_faulted(check));
+                }
+                if refused.is_none()
+                    && let Some((fed, vocab)) = fed.as_ref()
+                {
+                    faulted.extend(fed_faulted(fed, *vocab));
                 }
                 let next_tokens = if refused.is_none() {
                     token_reads
@@ -4817,14 +4776,9 @@ impl Shell {
             at: "serve::mask",
             why,
         };
-        if self.feeds.ragged.is_empty() {
-            return Err(refused(
-                "a kv-less lane states an attention mask and this model states none on any \
-                 attention: only a group-packed `attention.ragged` its text spells \
-                 `stated_group_mask()` reads one"
-                    .to_string(),
-            ));
-        }
+        (self.feeds)
+            .check_group_masks(composition.lanes(), |lane| stated[lane as usize].is_some())
+            .map_err(poem_exec::Error::Fire)?;
         let fire = |fault| Fault::from(poem_exec::Error::Fire(fault));
         let mut guests = vec![poem_exec::fire::GuestRows::default(); lanes.len()];
         for row in composition.lanes() {
@@ -4904,15 +4858,14 @@ fn span_host(pools: &Pools, at: u64, bytes: u64) -> Result<Vec<(u64, u64, std::p
     pools.mapped_runs(pools.span().0 + (at - span_at), bytes)
 }
 
-/// An adapter landed in `Adapter` slots: its id, its slot refs, its clean host
-/// planes copy (for reloadable re-upload on unpark), and the instances holding it.
+/// An adapter landed in `Adapter` slots: its id, its slot refs, the
+/// bank each lies in, and the instances holding it.
 #[derive(Debug, Clone)]
 struct Landing {
     id: u32,
     refs: Vec<u32>,
-    planes: Vec<(String, Vec<u8>)>,
+    banks: Vec<String>,
     holders: std::collections::BTreeSet<engine::InstanceId>,
-    active_holders: std::collections::BTreeSet<engine::InstanceId>,
 }
 
 fn host_rung(
@@ -5066,6 +5019,17 @@ pub fn fail_next_repoint() {
 }
 
 impl Shell {
+    /// Where to say that the system takes no more of this process's work
+    /// ([`Context::on_loss`]).
+    pub fn on_device_loss(&self, sink: engine::DeviceFaultSink) {
+        self.device.on_loss(sink);
+    }
+
+    /// [`Context::ask`].
+    pub fn ask_device(&self, told: engine::DeviceAnswer) -> Result<()> {
+        self.device.ask(told)
+    }
+
     /// Whether the engine holds work in flight ([`crate::keepalive::KeepAlive::hold`]).
     pub fn hold_warm(&self, held: bool) {
         if let Some(keepalive) = &self.keepalive {

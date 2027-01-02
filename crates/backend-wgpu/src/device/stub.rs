@@ -61,17 +61,17 @@ impl Context {
     }
 
     #[must_use]
-    pub fn measures_outside(&self) -> bool {
-        match self.never {}
-    }
-
-    #[must_use]
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         match self.never {}
     }
 
     #[must_use]
     pub fn whose_memory(&self) -> engine::DeviceMemory {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn max_groups(&self) -> [u32; 3] {
         match self.never {}
     }
 
@@ -95,6 +95,10 @@ impl Context {
     }
 
     pub(crate) fn hold_resident(&self, _workgroups: u32) {
+        match self.never {}
+    }
+
+    pub(crate) fn hold_matmul_peak(&self, _flops_per_ns: f64) {
         match self.never {}
     }
 
@@ -179,6 +183,11 @@ impl Context {
 
     #[must_use]
     pub fn idle(&self) -> bool {
+        match self.never {}
+    }
+
+    #[must_use]
+    pub fn ended(&self) -> backend_gpu::ended::Ended {
         match self.never {}
     }
 
@@ -298,11 +307,6 @@ impl Buffer {
         _owner: backend_gpu::Owner,
     ) -> Result<Buffer> {
         Err(Fault::Deviceless)
-    }
-
-    #[must_use]
-    pub fn is_mapped(&self) -> bool {
-        match self.never {}
     }
 
     #[must_use]
@@ -483,9 +487,4 @@ impl Pipelines {
     pub fn hold(_device: &Context, _file: &'static str, _key: &'static str) -> Result<()> {
         Err(Fault::Deviceless)
     }
-}
-
-#[must_use]
-pub fn bind_traffic() -> (u64, u64) {
-    (0, 0)
 }

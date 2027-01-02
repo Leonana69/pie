@@ -8,6 +8,7 @@
 // a tile. Factors bf16 [band][group][16].
 
 #include "linear/affine.hip"
+#include "include/window.h"
 
 namespace pie::linear {
 
@@ -73,36 +74,40 @@ struct TiledStage {
 // y = act · Wᵀ over a tiled plane, BM activation rows a block (the GEMM of
 // linear/affine.hip).
 template <int kGroup, int BM>
-__global__ __launch_bounds__(kGemmThreads) void matmul_affine_tiled(const bf16* __restrict__ act,
-                                                                    const u8* __restrict__ codes,
-                                                                    const u8* __restrict__ scales,
-                                                                    const u8* __restrict__ biases,
-                                                                    bf16* __restrict__ out, float* __restrict__ part,
-                                                                    int per, int m, int n, int k,
-                                                                    const u32* __restrict__ win) {
+__device__ __forceinline__ void matmul_affine_tiled_rows(
+    Live live, const bf16* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, bf16* __restrict__ out,
+    float* __restrict__ part, int per, int m, int n, int k) {
     static_assert(kGroup % 16 == 0, "a k tile sits in one group");
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+    const int rows = static_cast<int>(live.rows(m));
     if (static_cast<int>(blockIdx.x) * BM >= rows) return;
     TiledStage<kGroup> stage(codes, scales, biases, n, k);
     affine_gemm<bf16, BM>(act, out, part, per, rows, n, k, stage);
+}
+
+template <int kGroup, int BM>
+__global__ __launch_bounds__(kGemmThreads) void matmul_affine_tiled(
+        const bf16* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, bf16* __restrict__ out, float* __restrict__ part, int per,
+        int m, int n, int k, FireWindow win) {
+    windowed<&matmul_affine_tiled_rows<kGroup, BM>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), part, per, m, n, k);
 }
 
 // The decode over a tiled plane (≤ 16 rows): SPLIT wavefronts a band, every
 // SPLIT-th K step each, a step one read a wavefront; raw codes (128 + c)
 // fold a group at a time, Σ x·w = s·Σ x·(c + 128) + (b − 128·s)·Σ x.
 template <int kGroup, int SPLIT>
-__global__ __launch_bounds__(kWave* SPLIT) void gemv_affine_tiled(const bf16* __restrict__ act,
-                                                                  const u8* __restrict__ codes,
-                                                                  const u8* __restrict__ scales,
-                                                                  const u8* __restrict__ biases,
-                                                                  bf16* __restrict__ out, int m, int n, int k,
-                                                                  const u32* __restrict__ win) {
+__device__ __forceinline__ void gemv_affine_tiled_rows(
+    Live live, const bf16* __restrict__ act, const u8* __restrict__ codes,
+    const u8* __restrict__ scales, const u8* __restrict__ biases, bf16* __restrict__ out, int m,
+    int n, int k) {
     using U = Unpack<bf16, 4>;
     static_assert(kWave == 64, "a 16 x 16 x 16 core of 64 lanes");
     static_assert(kGroup % 16 == 0, "a k tile sits in one group");
     constexpr int kTiles = kGroup < kTiledK ? kGroup / 16 : 4;  // k tiles a fold
 
-    const int rows = win == nullptr ? m : min(m, static_cast<int>(win[0]));
+    const int rows = static_cast<int>(live.rows(m));
     if (rows <= 0) return;
     const int l = lane(), wave = threadIdx.x / kWave;
     const int c = l % 16, g = l / 16;
@@ -157,55 +162,31 @@ __global__ __launch_bounds__(kWave* SPLIT) void gemv_affine_tiled(const bf16* __
     }
 }
 
-// ---------------------------------------------------------------- repack --
-
-// The row-major four-bit plane in tile order: one thread an output word.
-template <int kBits>
-__global__ void repack_affine_tiled(const u8* __restrict__ codes, u32* __restrict__ out, int n, int k) {
-    static_assert(kBits == 4, "this pass repacks the four-bit code plane only");
-    const int steps = k / kTiledK;
-    const int bands = (n + kTiledBand - 1) / kTiledBand;
-    const long long at = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (at >= static_cast<long long>(bands) * steps * 32 * 4) return;
-    const int kt = static_cast<int>(at % 4);
-    const int word = static_cast<int>(at / 4 % 32);
-    const long long tile = at / 128;
-    const int step = static_cast<int>(tile % steps), band = static_cast<int>(tile / steps);
-    const int col = word / 4, q = word % 4;
-    u32 res = 0u;
-#pragma unroll
-    for (int s = 0; s < 4; ++s)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int row = band * kTiledBand + col + (s >= 2 ? 8 : 0);
-            const int kk = step * kTiledK + kt * 16 + 2 * q + 8 * (s & 1) + h;
-            u32 code = 0u;
-            if (row < n) {
-                const u8 byte = codes[static_cast<long long>(row) * (k / 2) + kk / 2];
-                code = kk & 1 ? byte >> 4 : byte & 15u;
-            }
-            res |= code << (4 * (s + 4 * h));
-        }
-    out[at] = res;
+template <int kGroup, int SPLIT>
+__global__ __launch_bounds__(kWave* SPLIT) void gemv_affine_tiled(
+        const bf16* __restrict__ act, const u8* __restrict__ codes, const u8* __restrict__ scales,
+        const u8* __restrict__ biases, bf16* __restrict__ out, int m, int n, int k, FireWindow win) {
+    windowed<&gemv_affine_tiled_rows<kGroup, SPLIT>>(
+        win, by_rows(act, k), codes, scales, biases, by_rows(out, n), m, n, k);
 }
 
-// The factor planes in tile order, [band][group][16]; rows past n are zero.
-__global__ void repack_factors_tiled(const u8* __restrict__ scales, const u8* __restrict__ biases,
-                                     u8* __restrict__ out_scales, u8* __restrict__ out_biases, int n, int groups) {
-    const int bands = (n + kTiledBand - 1) / kTiledBand;
+// ---------------------------------------------------------------- decode --
+
+// A tiled plane as the row-major bf16 it codes: one thread an element.
+template <int kGroup>
+__global__ void dequant_affine_tiled(const u32* __restrict__ codes, const bf16* __restrict__ scales,
+                                     const bf16* __restrict__ biases, bf16* __restrict__ out, int n, int k) {
     const long long at = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (at >= static_cast<long long>(bands) * groups * kTiledBand) return;
-    const int j = static_cast<int>(at % kTiledBand);
-    const long long rest = at / kTiledBand;
-    const int g = static_cast<int>(rest % groups), band = static_cast<int>(rest / groups);
-    const int row = band * kTiledBand + j;
-    u16 s = 0, b = 0;
-    if (row < n) {
-        s = reinterpret_cast<const u16*>(scales)[static_cast<long long>(row) * groups + g];
-        b = reinterpret_cast<const u16*>(biases)[static_cast<long long>(row) * groups + g];
-    }
-    reinterpret_cast<u16*>(out_scales)[at] = s;
-    reinterpret_cast<u16*>(out_biases)[at] = b;
+    if (at >= static_cast<long long>(n) * k) return;
+    const int row = static_cast<int>(at / k), kk = static_cast<int>(at % k);
+    const int band = row / kTiledBand, in_band = row % kTiledBand;
+    const int in_step = kk % kTiledK, r = in_step % 16;
+    const long long tile = static_cast<long long>(band) * (k / kTiledK) + kk / kTiledK;
+    const int word = in_band % 8 * 4 + r % 8 / 2;
+    const int nibble = r / 8 + 2 * (in_band / 8) + 4 * (r % 2);
+    const u32 code = (codes[(tile * 32 + word) * 4 + in_step / 16] >> (4 * nibble)) & 15u;
+    const long long f = (static_cast<long long>(band) * (k / kGroup) + kk / kGroup) * kTiledBand + in_band;
+    out[at] = from_f32<bf16>(dequant<kOffPost>(static_cast<float>(code), {to_f32(scales[f]), to_f32(biases[f])}));
 }
 
 }  // namespace pie::linear

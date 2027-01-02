@@ -8,12 +8,15 @@ use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::plan::Device;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, reads, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
 
 const RAGGED: &str = "attn/ragged.cu";
+
+/// The threads the plain kernel, of f32 rows, scores keys on.
+const PLAIN_THREADS: u32 = 128;
 
 const OP: &str = "attn.ragged";
 
@@ -157,9 +160,9 @@ pub fn ragged(
     mask: RaggedMask,
     o: &mut Tensor,
 ) -> Result<(), Error> {
-    let half = dtype_dispatch!(OP, q.dtype, { Bf16 => false, F16 => true });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
-    debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
+    let half = dtype_dispatch!(OP, q.dtype, { Bf16 => false, F16 => true, F32 => false });
+    reads(OP, "`k`", k.dtype, q.dtype)?;
+    reads(OP, "`v`", v.dtype, q.dtype)?;
     if head_dim == 0 || head_dim > MAX_GENERAL_HEAD_DIM {
         return Err(refuse(
             OP,
@@ -210,7 +213,10 @@ pub fn ragged(
         q_indptr
     };
     let groups = kv::lanes_of(OP, shorter)?;
-    let Some(tile_dim) = tile_dim(head_dim) else {
+    let tile_dim = (q.dtype != Dtype::F32)
+        .then(|| tile_dim(head_dim))
+        .flatten();
+    let Some(tile_dim) = tile_dim else {
         if half {
             return Err(refuse(
                 OP,
@@ -525,12 +531,23 @@ fn ragged_general(
             )
         }
     };
-    let smem = (head_dim + GENERAL_WARPS * head_dim + 2 * GENERAL_WARPS) * 4;
-    let sym = format!("::pie::attn::ragged_general<{head_dim_max}, {GENERAL_WARPS}, {mask_mode}>");
+    let (sym, threads, smem) = if q.dtype == Dtype::F32 {
+        (
+            "::pie::attn::ragged_plain<float>".to_string(),
+            PLAIN_THREADS,
+            (2 * head_dim + PLAIN_THREADS) * 4,
+        )
+    } else {
+        (
+            format!("::pie::attn::ragged_general<{head_dim_max}, {GENERAL_WARPS}, {mask_mode}>"),
+            GENERAL_WARPS * 32,
+            (head_dim + GENERAL_WARPS * head_dim + 2 * GENERAL_WARPS) * 4,
+        )
+    };
     ctx.fire(
         OP,
         Fire::at(kernel(RAGGED, &sym))
-            .apply(Launch::grid([q.rows, num_q_heads, 1], [GENERAL_WARPS * 32, 1, 1]).smem(smem)),
+            .apply(Launch::grid([q.rows, num_q_heads, 1], [threads, 1, 1]).smem(smem)),
         &[
             q.arg(),
             k.arg(),

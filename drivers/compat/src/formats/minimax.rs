@@ -6,9 +6,11 @@
 //! elements under a marker ([`Format`], a route's `args`).
 
 use crate::args::Args;
-use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use crate::tools::schema::{admits, arguments, followed, parameters, read, tojson};
+use crate::vision::Vision;
+use crate::{ChatRequest, Effort, Message, Part, Role, Splits, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
 
 /// The literals of the tokens that end the model's turn (each release's
@@ -36,7 +38,7 @@ const DEVELOPER: &str = "You are a helpful assistant.";
 /// A release's form of the template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// MiniMax-M2, M2.5 and M2.7: a cue that always opens the thinking block.
+    /// MiniMax-M2, M2.1, M2.5 and M2.7: a cue that always opens the thinking block.
     M2,
     /// MiniMax-M3: its own system turn, every past turn's reasoning kept, and
     /// a cue by what the request says of thinking.
@@ -54,6 +56,8 @@ pub struct Variant {
     /// What the release tells the model it is: M2's where the conversation
     /// has no system message of its own, M3's always.
     pub identity: String,
+    /// How it reads a picture, where it takes any (M3's).
+    pub vision: Option<Vision>,
 }
 
 /// A format's name, and what it reads as.
@@ -61,6 +65,14 @@ type Named = (&'static str, fn() -> Variant);
 
 /// What a model's `format` names.
 const FORMATS: &[Named] = &[
+    ("m2", || Variant {
+        format: Format::M2,
+        identity: "You are MiniMax-M2, a helpful AI assistant built by MiniMax. \
+                   Knowledge cutoff: 2025-06."
+            .into(),
+        vision: None,
+    }),
+    ("m21", || m2("MiniMax-M2.1")),
     ("m25", || m2("MiniMax-M2.5")),
     ("m27", || m2("MiniMax-M2.7")),
     ("m3", || m3(Format::M3, "MiniMax-M3")),
@@ -73,6 +85,7 @@ fn m2(name: &str) -> Variant {
         identity: format!(
             "You are a helpful assistant. Your name is {name} and is built by MiniMax."
         ),
+        vision: None,
     }
 }
 
@@ -84,6 +97,7 @@ fn m3(format: Format, name: &str) -> Variant {
              Founded in early 2022, MiniMax is a global AI foundation model company committed to \
              advancing the frontiers of AI towards AGI."
         ),
+        vision: None,
     }
 }
 
@@ -93,6 +107,7 @@ impl Variant {
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let mut args = Args::of("MiniMax", model, args)?;
         let mut variant = args.format(FORMATS)?();
+        variant.vision = args.vision()?;
         if let Some(identity) = args.text("identity")? {
             variant.identity = identity;
         }
@@ -117,11 +132,8 @@ impl Variant {
         }
     }
 
-    /// The conversation and the cue.
-    pub fn write(&self, req: &ChatRequest) -> Result<Pieces, String> {
-        if req.messages.iter().any(|m| !m.images.is_empty()) {
-            return Err("the MiniMax driver serves language models, which take no pictures".into());
-        }
+    /// The conversation and the cue, `spans` each message's pictures.
+    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Pieces, String> {
         let mut p = Pieces::new();
         let (system, rest) = match req.messages.split_first() {
             Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
@@ -157,6 +169,7 @@ impl Variant {
         }
         p.control(TURN_END).close();
 
+        let skipped = req.messages.len() - rest.len();
         let last_user = rest.iter().rposition(|m| m.role == Role::User);
         // Whether the assistant turn last written made calls.
         let mut called = false;
@@ -171,7 +184,18 @@ impl Variant {
                 }
                 Role::User => {
                     turn(&mut p, "user");
-                    p.data(&m.content);
+                    for part in &m.parts {
+                        match part {
+                            Part::Text(text) => p.data(text),
+                            Part::Image(i) => p.span(
+                                (spans.get(skipped + at))
+                                    .and_then(|spans| spans.get(*i).cloned())
+                                    .unwrap_or_default(),
+                            ),
+                            Part::Said(mark, text) => p.push(*mark, text),
+                            Part::Audio(_) | Part::Video(_) => &mut p,
+                        };
+                    }
                 }
                 Role::Assistant => {
                     turn(&mut p, "ai");
@@ -236,10 +260,11 @@ impl Variant {
     /// An assistant turn; `current` is whether no user turn follows it.
     fn assistant(&self, p: &mut Pieces, m: &Message, current: bool) -> Result<(), String> {
         let (open, close) = self.think();
-        let (reasoning, content) = if m.reasoning.is_empty() {
-            inline(&m.content, open, close).unwrap_or(("", &m.content))
-        } else {
-            (m.reasoning.as_str(), m.content.as_str())
+        let (reasoning, content) = match m.inline(Splits::Unstated, open, close) {
+            Some((reasoning, content)) => {
+                (reasoning.trim_matches('\n'), content.trim_matches('\n'))
+            }
+            None => (m.thought(), m.content.as_str()),
         };
         match self.format {
             Format::M2 if current && !reasoning.is_empty() => {
@@ -305,10 +330,10 @@ impl Variant {
     pub fn turn_calls(&self) -> TurnCalls {
         TurnCalls {
             opens: Opens::Marker(self.calls_open().into()),
-            parse: match self.format {
+            parse: std::rc::Rc::new(match self.format {
                 Format::M2 => parse_m2,
                 Format::M3 | Format::M3p1 => parse_m3,
-            },
+            }),
         }
     }
 
@@ -368,36 +393,12 @@ fn developer(p: &mut Pieces, message: &str) {
     }
 }
 
-/// Reasoning spelled inside the content, and what follows it.
-fn inline<'a>(content: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
-    let (reasoning, _) = content.split_once(close)?;
-    let (_, rest) = content.rsplit_once(close)?;
-    let reasoning = reasoning.trim_matches('\n');
-    let reasoning = reasoning
-        .rsplit_once(open)
-        .map_or(reasoning, |(_, after)| after);
-    Some((reasoning.trim_matches('\n'), rest.trim_matches('\n')))
-}
-
 /// A tool's line: its function as JSON.
 fn function(tool: &str) -> String {
     serde_json::from_str::<Value>(tool).map_or_else(
         |_| tool.to_string(),
         |tool| tojson(tool.get("function").unwrap_or(&tool)),
     )
-}
-
-/// A past call's arguments, in order.
-fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str(arguments) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(format!(
-            "the arguments of the call to `{name}` are not a JSON object"
-        )),
-    }
 }
 
 /// A value as M2 writes it: a string as it is, else JSON.
@@ -498,34 +499,30 @@ fn elements(mut text: &str) -> Option<(Vec<(String, Value)>, &str)> {
 }
 
 /// The arguments of a call to `name`, each text read as what its tool's
-/// schema says it is: a string where the schema says string, else JSON where
-/// it reads as JSON.
+/// schema says it is ([`read`]), in an object's or a list's parts too.
 pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
     let Ok(mut arguments) = serde_json::from_str::<Value>(arguments) else {
         return arguments.to_string();
     };
-    let schema = tools.iter().find_map(|tool| {
-        let tool: Value = serde_json::from_str(tool).ok()?;
-        let function = tool.get("function").unwrap_or(&tool);
-        (function["name"] == name).then(|| function["parameters"].clone())
-    });
-    read(&mut arguments, &schema.unwrap_or_default());
+    let schema = parameters(name, tools);
+    typed_in(&mut arguments, &schema, &schema);
     arguments.to_string()
 }
 
-fn read(value: &mut Value, schema: &Value) {
+fn typed_in(value: &mut Value, schema: &Value, root: &Value) {
+    let schema = &followed(schema, root);
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                read(value, &schema["properties"][key]);
+                typed_in(value, &schema["properties"][key], root);
             }
         }
         Value::Array(items) => {
             for item in items {
-                read(item, &schema["items"]);
+                typed_in(item, &schema["items"], root);
             }
         }
-        Value::String(text) if is_string(text, schema) => {}
+        Value::String(text) if text.is_empty() && admits(schema, "string") => {}
         // An empty element is how M3 writes one that holds nothing.
         Value::String(text) if text.is_empty() && admits(schema, "object") => {
             *value = Value::Object(Map::new());
@@ -534,50 +531,11 @@ fn read(value: &mut Value, schema: &Value) {
             *value = Value::Array(Vec::new());
         }
         Value::String(text) => {
-            if let Ok(json) = serde_json::from_str(text) {
+            if let Some(json) = read(text, schema) {
                 *value = json;
             }
         }
         _ => {}
-    }
-}
-
-/// Whether a schema allows a value of `kind`, by its type, its types, or any
-/// of its alternatives.
-fn admits(schema: &Value, kind: &str) -> bool {
-    match &schema["type"] {
-        Value::String(one) => one == kind,
-        Value::Array(several) => several.iter().any(|one| one == kind),
-        _ => ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|of| schema[of].as_array())
-            .flatten()
-            .any(|one| admits(one, kind)),
-    }
-}
-
-/// Whether `text` is a string to its schema: one that allows strings, and
-/// not the `null` of one that allows that too.
-fn is_string(text: &str, schema: &Value) -> bool {
-    admits(schema, "string") && !(text == "null" && admits(schema, "null"))
-}
-
-/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
-/// and `": "` between items and non-ASCII text as it is.
-fn tojson(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(tojson).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-        scalar => scalar.to_string(),
     }
 }
 
@@ -600,9 +558,10 @@ impl crate::tagged::Family for Variant {
     fn write(
         &self,
         req: &ChatRequest,
-        _images: &mut Vec<inferlet::media::Picture>,
+        images: &mut Vec<inferlet::media::Picture>,
     ) -> Result<Pieces, String> {
-        Variant::write(self, req)
+        let spans = crate::prompt::pictures(self.vision.as_ref(), req, images)?;
+        Variant::write(self, req, &spans)
     }
 
     fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {

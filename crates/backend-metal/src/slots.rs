@@ -1,6 +1,6 @@
 //! The slots a program states (`program(..., slots = ...)`), each laid while
-//! the model is served from a file of its own ([`engine::lora::Fill`]): a
-//! diffusion model's ControlNets. One not laid binds no memory, and a fire
+//! the model is served from a file of its own ([`engine::Fill`]): a diffusion
+//! model's ControlNets. One not laid binds no memory, and a fire
 //! that would read it is refused. A file is read into one buffer, a
 //! convolution's taps first as the load lays the model's own, and let go of
 //! once no slot is laid from it. One that leaves out a part of its slot
@@ -8,17 +8,37 @@
 //! fire that would read that part is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use checkpoint::file::serve::{Artifact, CONTROL_KEY, is_artifact};
-use engine::lora::Fill;
+use checkpoint::file::serve::{Artifact, Pointers, is_artifact};
+use engine::Fill;
 use poem_ir::{ParamLayout, ParamPlacement, Trace};
 
-use crate::device::{Binding, Buffer, Context, Handles};
+use crate::device::{Buffer, Context, Handles};
 use crate::error::{Fault, Result};
-use crate::merged::Stamp;
 use crate::run::WeightRow;
 use crate::weights::{ALIGN, Weights, plane_len};
+
+/// A file as it was when read: one written over since is another.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    path: PathBuf,
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Result<Stamp> {
+        let stated = std::fs::metadata(path)
+            .map_err(|why| refused(path, format!("cannot be read ({why})")))?;
+        Ok(Stamp {
+            path: path.to_path_buf(),
+            bytes: stated.len(),
+            modified: stated.modified().ok(),
+        })
+    }
+}
 
 /// A weight of a file read: its shape and element as the program declares
 /// them, and where it lies in the buffer.
@@ -112,11 +132,18 @@ fn open(path: &Path, seats: &BTreeMap<String, Laid>, checked: bool) -> Result<Ar
     let artifact = Artifact::open(path)?;
     let source = ztensor::Source::open(path)
         .map_err(|why| refused(path, format!("cannot be read ({why})")))?;
-    let another = match checkpoint::file::zt::read_attributes(path) {
-        Ok(stated) if stated.contains_key(CONTROL_KEY) => format!(
-            "it was imported for `{}`, or by another version of pie",
-            stated[CONTROL_KEY]
-        ),
+    let another = match Pointers::of(path) {
+        Ok(Pointers {
+            slot: Some(_),
+            poem,
+            ..
+        }) => match poem {
+            Some(of) => format!(
+                "it was imported for `{}`, or by another version of pie",
+                of.file
+            ),
+            None => "it was imported by another version of pie".to_string(),
+        },
         _ => "it was made for another model".to_string(),
     };
     for (name, laid) in seats {
@@ -183,7 +210,7 @@ fn read(
     weights: BTreeMap<String, Laid>,
 ) -> Result<Net> {
     let bytes = extent(&weights);
-    let mut buffer = Buffer::unwritten(device, bytes)?;
+    let mut buffer = Buffer::zeroed(device, bytes)?;
     let cores = usize::try_from(crate::chip::perf_cores())
         .unwrap_or(1)
         .max(1);
@@ -254,7 +281,7 @@ impl Weights {
     /// file was read. No fire is in flight: the caller waited for them. One
     /// refused for what it names leaves the slots as they were; one that fails
     /// on the device or the file leaves those it lays empty.
-    pub fn fill(
+    pub fn lay(
         &mut self,
         device: &Context,
         handles: &Handles,
@@ -276,7 +303,7 @@ impl Weights {
         // All that can be refused is, before a slot changes.
         let mut opened: BTreeMap<Stamp, (Artifact, BTreeMap<String, Laid>)> = BTreeMap::new();
         for (slot, stamp) in &laid {
-            let path = stamp.path();
+            let path = &stamp.path;
             let seats = seats(trace, slot, holds_part(trace, slot, path))?;
             if seats.is_empty() {
                 let why = format!("is asked for in `{slot}`, which this model has no slot of");
@@ -311,7 +338,7 @@ impl Weights {
             return Err(Fault::DoesNotFit {
                 needed: need,
                 room: have,
-                why: "the ControlNets asked for".into(),
+                why: "the files asked for in the model's slots".into(),
             });
         }
 
@@ -333,21 +360,18 @@ impl Weights {
         }
         let computed = !opened.is_empty();
         for (stamp, (artifact, seats)) in opened {
-            let net = read(device, stamp.path(), &artifact, seats)?;
+            let net = read(device, &stamp.path, &artifact, seats)?;
             device.hold_resident([net.buffer.slab()], true)?;
             self.slots.nets.insert(stamp, net);
         }
         for (slot, stamp) in laid {
             let net = &self.slots.nets[&stamp];
             for (name, param) in of_slot(trace, &slot) {
-                let Some(&Laid { at, bytes, .. }) = net.weights.get(name) else {
+                let Some(&Laid { at, .. }) = net.weights.get(name) else {
                     (self.slots.left_out).insert(trace.params[param].name.clone());
                     continue;
                 };
-                handles.point(
-                    self.handle(trace, param)?,
-                    Binding::cut(&net.buffer, at, bytes),
-                )?;
+                handles.rebind_at(self.handle(trace, param)?, &net.buffer, at)?;
             }
             self.slots.laid.insert(slot, stamp);
         }

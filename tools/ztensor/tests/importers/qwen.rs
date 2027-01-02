@@ -69,9 +69,9 @@ fn qwen(c: &Qwen) -> Tensors {
     t
 }
 
-#[test]
-fn qwen3_reads_a_release_whole() {
-    let c = Qwen {
+/// Qwen 3 0.6B, two layers deep.
+fn qwen3() -> Tensors {
+    qwen(&Qwen {
         vocab: 151936,
         hidden: 1024,
         layers: 2,
@@ -83,15 +83,41 @@ fn qwen3_reads_a_release_whole() {
         biased: false,
         qk_norm: true,
         experts: None,
-    };
-    reads_whole(
-        "qwen3.poem",
-        &["size=0p6b", "layers=2"],
-        &qwen(&c).release(),
-    );
+    })
 }
 
-/// Ternary-Bonsai's MLX pack, a packed token table beside bf16 weights:
+#[test]
+fn qwen3_reads_a_release_whole() {
+    let args = ["size=0p6b", "layers=2"];
+    reads_whole("qwen3.poem", &args, &qwen3().release());
+}
+
+/// A check of a release judges what an import lands of it: a table in codes
+/// Metal's gather does not read is widened as it is loaded, and refuses none.
+#[test]
+fn a_check_judges_a_release_as_its_import_lands_it() {
+    let mut tensors = qwen3();
+    tensors
+        .held
+        .retain(|(name, ..)| !name.contains("embed_tokens"));
+    tensors.under("model.embed_tokens.");
+    tensors.put_as("weight", &[151936, 1024 * 2 / 32], Dtype::U32);
+    tensors.put("scales", &[151936, 1024 / 128]);
+    tensors.put("biases", &[151936, 1024 / 128]);
+    let release = tensors.release();
+    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_ztensor"))
+        .arg("--models-dir")
+        .arg(crate::common::models())
+        .args(["check", "--platform", "metal", "--arch", "qwen3.poem"])
+        .args(["-a", "size=0p6b", "-a", "layers=2"])
+        .arg(release.path())
+        .output()
+        .expect("it runs");
+    let said = String::from_utf8_lossy(&checked.stdout);
+    assert!(checked.status.success(), "{said}");
+}
+
+/// Ternary-Bonsai's MLX pack (the vendor runtime's loaded weights, bf16):
 /// the trunk under `language_model.model.`, each rotation's signs beside
 /// the first layer's projections it turns. Qwen 3.6 27B's widths, `layers`
 /// deep.
@@ -101,9 +127,7 @@ fn bonsai_mlx(layers: usize) -> Tensors {
     let qkv = 2 * k_heads * k_dim + v_heads * v_dim;
     let v_w = v_heads * v_dim;
     let mut t = Tensors::new("language_model.model.");
-    t.put_as("embed_tokens.weight", &[vocab, hidden / 16], Dtype::U32);
-    t.put("embed_tokens.scales", &[vocab, hidden / 128]);
-    t.put("embed_tokens.biases", &[vocab, hidden / 128]);
+    t.put("embed_tokens.weight", &[vocab, hidden]);
     t.put("norm.weight", &[hidden]);
     t.put("layers.0.linear_attn.in_proj_qkv.signs", &[hidden]);
     t.put("layers.0.linear_attn.out_proj.signs", &[v_w]);
@@ -142,15 +166,10 @@ fn bonsai_mlx(layers: usize) -> Tensors {
 
 #[test]
 fn qwen36_bonsai_reads_a_release_whole() {
-    let arch = "qwen36_bonsai.poem";
-    let args = ["size=27b_2p5", "layers=4"];
-    let release = bonsai_mlx(4).release();
-    reads_whole(arch, &args, &release);
-    let program = crate::common::program(arch, &args);
-    let source = checkpoint::file::snapshot::open(release.path()).unwrap();
-    assert_eq!(
-        program.stored_precisions(&source).unwrap()["embed"].dtype,
-        poem::Dtype::Bf16
+    reads_whole(
+        "qwen36_bonsai.poem",
+        &["size=27b_2p5", "layers=4"],
+        &bonsai_mlx(4).release(),
     );
 }
 
@@ -375,14 +394,4 @@ fn qwen4_refuses_a_wider_release_no_cut_names() {
         reads_cut("qwen4.poem", &["layers=4", "size=35b_a3b"], &release)
     });
     assert!(read.is_err(), "a 512-expert release read as 35b_a3b's 256");
-}
-
-/// Ornith 1.5's 9B and 35B-A3B are sizes of their own, in its chat format.
-#[test]
-fn ornith1p5_s_small_sizes_state_its_chat_format() {
-    for size in ["ornith1p5_9b", "ornith1p5_35b_a3b"] {
-        let meta = crate::common::program("qwen35.poem", &[&format!("size={size}")]).meta();
-        assert_eq!(meta.contains("\"ornith15_python\""), size == "ornith1p5_9b");
-        assert_eq!(meta.contains("\"ornith15\""), size == "ornith1p5_35b_a3b");
-    }
 }

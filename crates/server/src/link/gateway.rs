@@ -15,7 +15,7 @@ use tarpc::serde_transport::tcp;
 #[cfg(unix)]
 use tarpc::serde_transport::unix;
 use tarpc::server::{BaseChannel, Channel};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 /// The room a pushed message's envelope (its request id, the chunk wrapper,
 /// the codec's framing) takes beside its payload in one link frame: a
@@ -314,13 +314,6 @@ impl WorkerControl for WorkerControlServer {
         _: tarpc::context::Context,
         directives: fabric::control::BudgetDirectives,
     ) {
-        let to_scope = |s: fabric::control::BudgetScope| match s {
-            fabric::control::BudgetScope::All => runtime::policy::budgets::BudgetScope::All,
-            fabric::control::BudgetScope::Shard(id) => {
-                runtime::policy::budgets::BudgetScope::Shard(id)
-            }
-            fabric::control::BudgetScope::Node(n) => runtime::policy::budgets::BudgetScope::Node(n),
-        };
         let to_dir =
             |d: fabric::control::BudgetDirective| runtime::policy::budgets::BudgetDirective {
                 device_bytes: d.device_bytes,
@@ -330,15 +323,7 @@ impl WorkerControl for WorkerControlServer {
         let rows = directives
             .rows
             .into_iter()
-            .map(|(t, d)| {
-                (
-                    runtime::policy::budgets::BudgetTarget {
-                        worker: t.worker,
-                        scope: to_scope(t.scope),
-                    },
-                    to_dir(d),
-                )
-            })
+            .map(|(worker, d)| (worker, to_dir(d)))
             .collect();
         runtime::policy::budgets::install(directives.version, rows, directives.default.map(to_dir));
     }
@@ -358,19 +343,6 @@ impl WorkerControl for WorkerControlServer {
                 }
             },
         }
-    }
-
-    async fn replicate(
-        self,
-        _: tarpc::context::Context,
-        keys: Vec<[u8; 32]>,
-        from: String,
-    ) -> Result<u32, String> {
-        let pages = runtime::offload::prefill::replicate(keys, from.clone())
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        tracing::info!(target: "pie::offload", pages, %from, "kept a run another worker holds");
-        Ok(u32::try_from(pages).unwrap_or(u32::MAX))
     }
 
     async fn feed(
@@ -533,6 +505,16 @@ enum TurnEnd {
     LinkGone,
 }
 
+/// Has a receiver for each turn under way: until its gateway has taken its
+/// last message, or its link is gone.
+pub(crate) static TURNS: std::sync::LazyLock<watch::Sender<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Returns once no turn is under way, `within` at most.
+pub async fn answered(within: std::time::Duration) {
+    let _ = tokio::time::timeout(within, TURNS.closed()).await;
+}
+
 #[derive(Default)]
 struct TurnRoutes {
     by_corr: HashMap<u32, ReqId>,
@@ -657,7 +639,9 @@ async fn session_driver(
         let cancels = cancels.clone();
         let registry = registry.clone();
         let link_gone_tx = link_gone_tx.clone();
+        let under_way = TURNS.subscribe();
         running.spawn(async move {
+            let _under_way = under_way;
             let outcome = run_turn(
                 client_id, &gateway, &cancel, req_id, fed, corr, binding, inbox,
             )

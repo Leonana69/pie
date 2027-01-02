@@ -76,7 +76,6 @@ impl RuntimeShutdown {
                 stuck_settles = stuck.0,
                 forced_passes = stuck.1,
                 oldest_wait_ms = stuck.2,
-                refusal_repeats = planner.refusal_repeats(),
                 "planner census at shutdown"
             );
         }
@@ -125,6 +124,7 @@ pub fn reset() {
     model::reset();
     let _ = crate::catalog::set_overlay_dir(None);
     crate::catalog::clear_program();
+    crate::inferlet::passes::reset();
     engine::backend::reset();
     RUNTIME_ACTIVE.store(false, Ordering::Release);
 }
@@ -189,9 +189,6 @@ pub struct RuntimeConfig {
     /// Optional directory where `<language>.wasm` language components live;
     /// `None` searches `<exe_dir>/../share/pie/languages` and `<exe_dir>/languages`.
     pub languages_dir: Option<PathBuf>,
-    /// The folder a request's LoRAs are read from ([`crate::model::loras`]);
-    /// `None` reads none.
-    pub loras_dir: Option<PathBuf>,
     /// Where wasmtime caches compiled code across boots; `None` compiles
     /// every component on every boot.
     pub compile_cache_dir: Option<PathBuf>,
@@ -275,6 +272,7 @@ fn guest_budget(engines: &[EngineConfig]) -> Result<eta_ir::validate::Budget> {
     if engines.is_empty() {
         return Ok(eta_ir::validate::Budget {
             room_bytes: 0,
+            stages_whole: true,
             submit: None,
         });
     }
@@ -296,7 +294,11 @@ fn guest_budget(engines: &[EngineConfig]) -> Result<eta_ir::validate::Budget> {
         });
     let budget = budgets
         .iter()
-        .map(|budget| eta_ir::validate::Budget { submit, ..*budget })
+        .map(|budget| eta_ir::validate::Budget {
+            submit,
+            stages_whole: budgets.iter().any(|budget| budget.stages_whole),
+            ..*budget
+        })
         .min_by_key(|budget| budget.room_bytes)
         .ok_or_else(|| anyhow::anyhow!("a model served by no engine has no guest budget"))?;
     if budget.room_bytes == 0 {
@@ -394,14 +396,13 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     verify_config(&config)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dir, budget)) = &config.snapshots {
-        crate::handle::snapshot::configure(dir.clone(), *budget)?;
+        crate::handle::snapshot::configure(dir.clone(), *budget);
     }
 
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
     crate::policy::share::set_prefix_caching(config.runtime.prefix_caching);
-    crate::model::loras::set_dir(config.runtime.loras_dir.clone());
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
@@ -566,6 +567,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             state_size: d0.map_or(0, |d| d.chunks.record_bytes),
             buffer_page_size: 0,
             window_state,
+            folds_as_run: d0.is_some_and(|d| {
+                let buffers =
+                    |shape: &::engine::SlotShape| shape.role == ::engine::SlotRole::RsBuffer;
+                d.chunks.record_bytes > d.chunks.ring_bytes()
+                    && !d.chunks.shapes.iter().any(buffers)
+            }),
             ring_cut: d0.and_then(|d| d.chunks.ring_cut()),
         };
         if caps.has_state() {
@@ -597,6 +604,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 .unwrap_or(0)
         },
         budget: guest_budget(&engine_configs)?,
+        pass_room: (engine_configs.iter())
+            .filter_map(|engine| engine.chunks.pass_room)
+            .min_by_key(|room| u64::from(room.run_chunks.min(room.chunks)) * room.chunk_bytes),
     };
     let facts = engine_configs
         .first()
@@ -619,11 +629,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             "the engines of one model read different guest inputs; they run different traces"
         );
     }
-    // A class that reads no kv is a float lane's (an encoder's, an
-    // embedding's): it reads out every row through the readout landing.
-    let float_lanes = engine_configs
-        .first()
-        .is_some_and(|engine| engine.classes.classes.iter().any(|class| !class.reads_kv));
     let mut classes = engine_configs
         .first()
         .map(|engine| engine.classes.clone())
@@ -634,6 +639,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         let mut classes = classes.clone();
         for class in &mut classes.classes {
             class.voxel_rows = None;
+            class.fire_rows = None;
         }
         classes
     };
@@ -648,6 +654,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            class.fire_rows = (class.fire_rows.into_iter().chain(theirs.fire_rows)).min();
         }
     }
     model::register(
@@ -690,7 +697,10 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // The inferlet sandbox, laid after the engines load and the standard
     // samplers' guest code is built: the pool takes the commit left
     // (`sandbox_pool`), so what those hold is already out of it.
-    let wasm_engine = init_wasmtime(&config.runtime)?;
+    let wasm_engine = match crate::inferlet::passes::take_engine() {
+        Some(engine) => engine,
+        None => init_wasmtime(&config.runtime)?,
+    };
 
     crate::inferlet::routes::mount(config.routes.clone());
     program::spawn(
@@ -748,54 +758,29 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             let pools = crate::store::chunks::StorePools::of(&d.chunks)
                 .map_err(|error| anyhow::anyhow!("engine pools: {error}"))?;
             // An engine that states a shared pool: the stores draw from one
-            // pool built of its facts, a copy-on-write record kept back for
-            // each lane a fire runs.
+            // pool built of its facts.
             let shared = if pools.shared {
                 anyhow::ensure!(
                     pools.page_size == 0 || pools.page_size as usize == kv_page_size,
                     "engine pools: the shared pool's slots hold {} tokens, the kv pages {kv_page_size}",
                     pools.page_size
                 );
-                let pool = crate::store::shared::SharedPool::new(
-                    &d.chunks,
-                    u32::try_from(d.limits.max_context).unwrap_or(u32::MAX),
-                )
-                .map_err(|error| anyhow::anyhow!("engine pools: {error}"))?;
-                let mut pool = pool;
-                // What the engine holds back of the range it stated is no
-                // sequence's from the first page on: a load fact, seeded
-                // here. An engine that arms at the weight residency it
-                // starts with says there what it still holds
-                // (`Shared::<Steered>::boot`), before the load returns.
-                pool.hold_back(d.chunks.held_bytes);
-                // A rung of `r` tokens carries `min(r, max_lanes)` lanes, as
-                // the engine counts them: what a program's fire term takes.
-                pool.set_max_lanes(u32::try_from(d.limits.max_forward_requests).unwrap_or(u32::MAX));
-                // The rows a fire reads out: counted beside the guest term
-                // where they land beside the activation, a lane reading
-                // more than a fixed store holds refused at its bind.
-                pool.set_readouts(
-                    readouts,
-                    u32::try_from(d.limits.max_readouts).unwrap_or(u32::MAX),
-                    float_lanes,
-                );
+                let mut pool = crate::store::shared::SharedPool::new(&d.chunks)
+                    .map_err(|error| anyhow::anyhow!("engine pools: {error}"))?;
+                if d.engine_backend.vm_packs_records() {
+                    pool.shard_packs_records();
+                }
+                // A lane reading more rows than a fixed readout store holds is
+                // refused at its bind.
+                pool.set_readout_store(readouts.store_rows);
                 Some(std::sync::Arc::new(std::sync::Mutex::new(pool)))
             } else {
                 None
-            };
-            // Below a shared pool: the host chunks and the kv list's disk
-            // slots the engine states (CONTRACT-BC 22).
-            let tiers = if pools.shared {
-                crate::store::shared::Tiers::of(&d.chunks)
-                    .map_err(|error| anyhow::anyhow!("engine tiers: {error}"))?
-            } else {
-                crate::store::shared::Tiers::default()
             };
             Ok(crate::store::registry::EngineStores {
                 pools,
                 max_context: d.limits.max_context,
                 shared,
-                tiers,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -811,32 +796,23 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             }
         })
         .collect();
-    let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0
-        || engine_configs.first().is_some_and(|d| {
-            if crate::store::shared::SharedPool::states_shared(&d.chunks) {
-                d.chunks.host_chunks > 0 || d.chunks.disk_chunks > 0
-            } else {
-                d.chunks.kv_host_pages() > 0 || d.chunks.kv_disk_pages() > 0
-            }
-        });
+    let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0;
     if let Some(d) = engine_configs.first() {
         // What the planner admits against on a shared pool (its total,
         // `SharedPool::room`), beside the facts' count: the two count the
-        // same pages, the span a lowered rung lends in neither; said once
+        // same pages; said once
         // here so they cannot part silently.
-        let (planner_pages, lent_chunks) = arena_stores
+        let planner_pages = arena_stores
             .first()
             .and_then(|stores| stores.shared.as_ref())
-            .map_or((d.chunks.kv_device_pages(), 0), |shared| {
-                let room = shared.lock().unwrap().room();
-                (u64::from(room.list_slots), room.lent_chunks)
+            .map_or(d.chunks.kv_device_pages(), |shared| {
+                u64::from(shared.lock().unwrap().room().list_slots)
             });
         if planner_pages != d.chunks.kv_device_pages() {
             tracing::warn!(
                 facts_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                "the planner's kv total is not the engine's: the pinned weights or the \
-                 pool's ceiling take the difference"
+                "the planner's kv total is not the engine's"
             );
         }
         let unified = d
@@ -857,7 +833,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             tracing::info!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                lent_chunks,
                 host = "none",
                 disk_chunks = eff_disk_chunks,
                 chunk_bytes = d.chunks.chunk_bytes,
@@ -871,7 +846,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             tracing::info!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                lent_chunks,
                 host_chunks = eff_host_chunks,
                 disk_chunks = eff_disk_chunks,
                 vm_swap_pages = vm_swap_pages.first().copied().unwrap_or(0),
@@ -892,7 +866,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             tracing::warn!(
                 device_pages = d.chunks.kv_device_pages(),
                 planner_pages,
-                lent_chunks,
                 "no host or disk kv tier: pie cannot compute kv again, so kv \
                  pressure restarts processes"
             );
@@ -946,7 +919,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // run switches nothing): a model whose default lanes read out no
     // `logits` (a diffusion model's, or a speech model's whose first reading
     // hears audio), or read them over rows they keep nowhere (an encoder's
-    // masked-LM head), has none to time.
+    // masked-LM head), or read out more than its tokens (a speech model's
+    // codes), has none to time.
     let cover_decodes = engine_configs
         .iter()
         .any(|d| decodes_at_defaults(&d.facts, &d.classes));
@@ -957,6 +931,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         measured.extend(d.engine_backend.measured_at_load());
     }
     let mut vm_trackers: Vec<Option<std::sync::Arc<crate::store::vm::VmTracker>>> = Vec::new();
+    let mut still_held = true;
     let engines: Vec<usize> = engine_configs
         .into_iter()
         .map(|mut d| {
@@ -989,6 +964,13 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             if let Some(why) = pictures_unserved(&d.facts, d.picture_ceilings) {
                 tracing::warn!("{why}");
             }
+            let patches = (crate::model::model().image())
+                .map_or(0, |spec| (spec.most * spec.block * spec.block) as usize);
+            let held = (d.limits.max_forward_tokens, d.limits.max_patch_rows);
+            if let Some(why) = still_unheld(&d.facts, patches, d.picture_row_cuts, held) {
+                tracing::warn!("{why}");
+                still_held = false;
+            }
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -1008,12 +990,21 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 crate::store::vm::register_tracker(engine, std::sync::Arc::clone(tracker));
             }
             vm_trackers.push(vm_tracker);
-            // What the driver holds outside the engine's span is a load
-            // fact: the policy's ledger takes it once.
-            crate::policy::pressure::set_outside(engine, d.chunks.outside_bytes);
             engine
         })
         .collect();
+    if still_held
+        && let (Some(spec), Ok(blocks @ 1..)) = (
+            crate::model::model().image(),
+            crate::inferlet::host::media::picture_blocks(),
+        )
+    {
+        let side = u64::from(spec.patch) * u64::from(spec.block);
+        tracing::info!(
+            "a picture is read as it is up to {} pixels; a larger one is scaled to them",
+            u64::from(blocks) * side * side,
+        );
+    }
 
     let _ = engine_count;
     let arena_model_idx =
@@ -1084,6 +1075,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     }
 
     let scheduler_shutdown = crate::scheduler::spawn(&engines, kv_page_size as u32).await?;
+    for &engine in &engines {
+        crate::store::vm::watch_budget(engine);
+    }
     let builtins = match builtins_ready.await {
         Ok(prepared) => prepared,
         Err(_) => Err(anyhow::anyhow!(
@@ -1137,9 +1131,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         }
     }
     active_guard.disarm();
-    // Ready: what an engine left to measure behind serving runs from here,
-    // where its lane idles.
-    crate::scheduler::open_behind();
     Ok(BootstrapHandle {
         port: bound_port,
         shutdown: Some(RuntimeShutdown {
@@ -1187,8 +1178,8 @@ async fn host_cover(
     if !decodes {
         return Ok((
             cover_estimate(
-                "the model's default lanes decode nothing (no `logits` over a kv cache or a \
-                 recurrent state), which the warm decode that times it needs",
+                "the model's default lanes decode nothing (no `logits` of its tokens over a kv \
+                 cache or a recurrent state), which the warm decode that times it needs",
             ),
             false,
         ));
@@ -1394,6 +1385,32 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
         })
 }
 
+/// What a load says whose fires, of `held` token and patch rows (0: no
+/// bound), do not hold the model's largest still: its token rows, which they
+/// may not cut (`cuts`), or its `patches`. Its text is served.
+fn still_unheld(
+    facts: &poem_ir::Facts,
+    patches: usize,
+    cuts: bool,
+    held: (usize, usize),
+) -> Option<String> {
+    let rows = facts.picture_rows? as usize;
+    let cut = cuts && facts.split_picture_rows;
+    let (still, held, of) = if !cut && held.0 > 0 && rows > held.0 {
+        (rows, held.0, "token")
+    } else if held.1 > 0 && patches > held.1 {
+        (patches, held.1, "patch")
+    } else {
+        return None;
+    };
+    Some(format!(
+        "this load does not read the model's largest picture: it takes {still} {of} rows in one \
+         fire, and this load's hold {held}. A larger picture is scaled to them, or refused where \
+         the model reads one size. To read it, {}",
+        ::engine::load::PICTURE_ROOM
+    ))
+}
+
 /// The line a load says where the model's pictures read their own rows ahead
 /// ([`poem_ir::Facts::picture_ceilings`]) and the engine's attention does not
 /// (`reads_ahead`, [`::engine::Capabilities::picture_ceilings`]): its text is
@@ -1409,7 +1426,8 @@ fn pictures_unserved(facts: &poem_ir::Facts, reads_ahead: bool) -> Option<String
 
 /// Whether the warm run's lanes decode: its prompt's and its decode's, each
 /// at the model's defaults (the `warm` inferlet switches nothing), read out
-/// `logits` and keep what a decode extends, a kv cache or a recurrent state.
+/// `logits` of its tokens, none past the table they are fed to, and keep what
+/// a decode extends, a kv cache or a recurrent state.
 fn decodes_at_defaults(facts: &poem_ir::Facts, classes: &poem_ir::LaneClasses) -> bool {
     [
         poem_ir::Request::new(2, false),
@@ -1419,7 +1437,9 @@ fn decodes_at_defaults(facts: &poem_ir::Facts, classes: &poem_ir::LaneClasses) -
     .all(|request| {
         classes.of(facts.word(request)).is_some_and(|class| {
             (class.reads_kv || class.reads_state)
-                && class.outputs.iter().any(|output| output.name == "logits")
+                && class.outputs.iter().any(|output| {
+                    output.name == "logits" && class.tokens.is_none_or(|rows| output.width <= rows)
+                })
         })
     })
 }
@@ -1771,6 +1791,17 @@ pub(crate) fn sandbox_refusal(error: &impl std::fmt::Display) -> String {
     }
 }
 
+/// Has the load to come ask `drivers` what passes they make of its model
+/// ([`crate::inferlet::passes`]), on the engine the bootstrap after it then
+/// runs on.
+pub fn ask_drivers(
+    drivers: Vec<crate::inferlet::passes::Asked>,
+    runtime: &RuntimeConfig,
+) -> Result<()> {
+    crate::inferlet::passes::ask_at_load(drivers, init_wasmtime(runtime)?);
+    Ok(())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn init_wasmtime(_runtime: &RuntimeConfig) -> Result<wasmtime::Engine> {
     Ok(browser_wasm_engine())
@@ -2021,6 +2052,18 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn a_load_says_which_rows_of_its_largest_still_it_lacks() {
+        let facts = poem_ir::Facts {
+            picture_rows: Some(256),
+            ..poem_ir::Facts::default()
+        };
+        let said = |held| super::still_unheld(&facts, 4096, false, held);
+        assert_eq!(said((256, 4096)), None);
+        assert!(said((128, 4096)).is_some_and(|why| why.contains("256 token rows")));
+        assert!(said((256, 512)).is_some_and(|why| why.contains("4096 patch rows")));
+    }
+
     /// A model whose pictures read their own rows ahead, on an engine whose
     /// attention does not: the load says its pictures are not served, and
     /// why. On an engine that reads them, or for a model whose pictures do
@@ -2044,8 +2087,9 @@ mod tests {
 
     /// A speech model's first reading hears audio: its default lanes read
     /// out no `logits`, though its decode reading does; an encoder's
-    /// masked-LM head reads them out over no kv cache. No warm decode times
-    /// either's cover.
+    /// masked-LM head reads them out over no kv cache; a speech model's are
+    /// of codes, more than its table of tokens has rows. No warm decode times
+    /// the cover of any.
     #[test]
     fn the_cover_is_timed_only_where_the_default_lanes_decode() {
         use poem_ir::trace::{LaneClass, LaneClasses, OutputDecl};
@@ -2054,12 +2098,20 @@ mod tests {
             words: vec![word],
             reads_kv,
             reads_state: false,
+            recordless: false,
+            pageless: false,
+            frames: None,
             embeds: false,
             wide: false,
             voxel_rows: None,
             positions: None,
             positions_less: None,
-            whole: None,
+            tokens: Some(8),
+            most: None,
+            whole: false,
+            reads_out_whole: false,
+            reaches: Vec::new(),
+            fire_rows: None,
             outputs: outputs
                 .iter()
                 .map(|name| OutputDecl {
@@ -2091,6 +2143,9 @@ mod tests {
             classes: vec![class(0, true, &["logits"]), class(1, true, &["hidden"])],
         };
         assert!(super::decodes_at_defaults(&facts, &decodes));
+        let mut codes = decodes;
+        codes.classes[0].tokens = Some(7);
+        assert!(!super::decodes_at_defaults(&facts, &codes));
     }
 
     /// The covers the warm runs' differences gave on boots of ours, in

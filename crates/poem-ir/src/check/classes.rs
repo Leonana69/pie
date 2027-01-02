@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::V;
 use crate::ops::{Attn, Conv, Gather, Ssm};
-use crate::{Def, Guard, Operands, Operation, Trace, ValueId};
+use crate::{CacheRow, Def, Guard, Operands, Operation, Trace, ValueId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Class {
@@ -120,20 +120,30 @@ pub enum Fault {
         word: u64,
         arms: (u8, u8),
     },
+    /// Node `reader` runs in a class where the op that makes `value` does not.
+    Unmade {
+        value: ValueId,
+        reader: usize,
+        word: u64,
+    },
 }
 
 impl Fault {
+    /// The value whose rows are at fault.
     #[must_use]
-    pub fn merge(&self) -> ValueId {
+    pub fn value(&self) -> ValueId {
         match self {
             Fault::Uncovered { merge, .. } | Fault::Ambiguous { merge, .. } => *merge,
+            Fault::Unmade { value, .. } => *value,
         }
     }
 
     #[must_use]
     pub fn word(&self) -> u64 {
         match self {
-            Fault::Uncovered { word, .. } | Fault::Ambiguous { word, .. } => *word,
+            Fault::Uncovered { word, .. }
+            | Fault::Ambiguous { word, .. }
+            | Fault::Unmade { word, .. } => *word,
         }
     }
 
@@ -154,6 +164,18 @@ impl Fault {
                 arms.0,
                 arms.1,
             ),
+            Fault::Unmade { value, reader, .. } => {
+                let made = match trace.values[value.0 as usize].def {
+                    Def::Op(node) => op_named(trace, node as usize),
+                    _ => V(*value).to_string(),
+                };
+                format!(
+                    "{} reads what {made} makes, and a lane of {} makes none: \
+                     its rows are never written",
+                    op_named(trace, *reader),
+                    lane_named(trace, self.word()),
+                )
+            }
         }
     }
 }
@@ -175,11 +197,78 @@ impl Display for Fault {
                 arms.0,
                 arms.1,
             ),
+            Fault::Unmade {
+                value,
+                reader,
+                word,
+            } => write!(
+                f,
+                "node {reader} reads {} for fact word {word:#b}, where the op that \
+                 makes it does not run — those rows are never written",
+                V(*value),
+            ),
         }
     }
 }
 
 impl std::error::Error for Fault {}
+
+/// The op of `node` and the weights and caches it reads, by name.
+fn op_named(trace: &Trace, node: usize) -> String {
+    let op = &trace.nodes[node].op;
+    let mut ins = Vec::new();
+    op.inputs(&mut ins);
+    let of: Vec<String> = (ins.iter())
+        .filter_map(|id| match trace.values.get(id.0 as usize)?.def {
+            Def::Weight(k) => Some(format!("`{}`", trace.params.get(k as usize)?.name)),
+            Def::Cache(k) => match trace.caches.get(k as usize)? {
+                CacheRow::Kv { name, .. } | CacheRow::State { name, .. } => {
+                    Some(format!("`{name}`"))
+                }
+            },
+            _ => None,
+        })
+        .collect();
+    let of = if of.is_empty() {
+        String::new()
+    } else {
+        format!(" of {}", of.join(", "))
+    };
+    format!("`{}`{of} (node {node})", op.name())
+}
+
+/// The facts that hold for a lane of `word`, as a program spells them: of a
+/// switch at none of the values the program asks for, those it may be at.
+fn lane_named(trace: &Trace, word: u64) -> String {
+    let facts = &trace.facts;
+    let mut holds: Vec<String> = (facts.table.iter().enumerate())
+        .filter(|(bit, _)| word & (1 << bit) != 0)
+        .map(|(_, fact)| match fact {
+            crate::Fact::Builtin(fact) => format!("{fact:?}"),
+            crate::Fact::Switch { name, value } => format!("{name}={value}"),
+            crate::Fact::ScalarInterval { field, index } => format!("{field:?} interval {index}"),
+        })
+        .collect();
+    for switch in &facts.switches {
+        let bit = |value: &String| {
+            let (name, value) = (switch.name.clone(), value.clone());
+            let fact = crate::Fact::Switch { name, value };
+            facts.table.iter().position(|held| *held == fact)
+        };
+        let (asked, rest): (Vec<&String>, Vec<&String>) =
+            (switch.values.iter()).partition(|value| bit(value).is_some());
+        let none = (asked.iter()).all(|value| bit(value).is_none_or(|k| word & (1 << k) == 0));
+        if none && !asked.is_empty() && !rest.is_empty() {
+            let rest: Vec<&str> = rest.into_iter().map(String::as_str).collect();
+            holds.push(format!("{}={}", switch.name, rest.join(" or ")));
+        }
+    }
+    if holds.is_empty() {
+        "no fact".to_string()
+    } else {
+        holds.join(", ")
+    }
+}
 
 #[must_use]
 pub fn fact_width(trace: &Trace) -> usize {
@@ -200,36 +289,22 @@ pub fn fact_width(trace: &Trace) -> usize {
         .map_or(0, |top| usize::from(top) + 1)
 }
 
-#[must_use = "the classes are P1's output; dropping them re-runs the sweep"]
-pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
+/// The most fact words a plan's classes are swept over.
+pub const MAX_FACT_WORDS: usize = 1 << 20;
+
+/// How many fact words `trace`'s classes are swept over: of a switch a lane
+/// holds one value, so its facts multiply them by its values and not by two
+/// each.
+#[must_use]
+pub fn fact_word_count(trace: &Trace) -> usize {
     let facts = fact_width(trace);
-    assert!(facts <= 20, "a plan over {facts} facts");
+    let choices = choices(facts, &switch_masks(trace, facts));
+    (choices.iter()).fold(1, |count, choices| count.saturating_mul(choices.len()))
+}
 
-    let mut guards: Vec<&Guard> = Vec::new();
-    let node_guard: Vec<usize> = trace
-        .nodes
-        .iter()
-        .map(|node| intern(&mut guards, &node.guard))
-        .collect();
-
-    let mut merges: Vec<ValueId> = Vec::new();
-    let mut merge_row: Vec<Option<usize>> = vec![None; trace.values.len()];
-    for (idx, decl) in trace.values.iter().enumerate() {
-        let Def::Merge(arms) = &decl.def else {
-            continue;
-        };
-        assert!(
-            arms.len() <= u8::MAX as usize + 1,
-            "merge v{idx} has {} arms; an arm is named by a u8",
-            arms.len(),
-        );
-        merge_row[idx] = Some(merges.len());
-        merges.push(ValueId(idx as u32));
-        for (_, cond) in arms {
-            intern(&mut guards, cond);
-        }
-    }
-
+/// Of each switch and partitioned axis `trace` guards on, its bits among the
+/// first `facts`, and whether they are all its values.
+fn switch_masks(trace: &Trace, facts: usize) -> Vec<(u64, bool)> {
     let mut switch_masks: Vec<(u64, bool)> = trace
         .facts
         .switches
@@ -262,16 +337,74 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             switch_masks.push((mask, present == axis.intervals()));
         }
     }
+    switch_masks
+}
+
+/// What a lane may hold of each fact that is no switch's, and of each switch.
+fn choices(facts: usize, switches: &[(u64, bool)]) -> Vec<Vec<u64>> {
+    let bits = |mask: u64| {
+        (0..64)
+            .map(|bit| 1u64 << bit)
+            .filter(move |bit| mask & bit != 0)
+    };
+    let held = switches.iter().fold(0, |held, (mask, _)| held | mask);
+    let all = u64::MAX.checked_shr(64 - facts as u32).unwrap_or(0);
+    let alone = bits(all & !held).map(|bit| vec![0, bit]);
+    let switched = switches.iter().map(|&(mask, asks_all)| {
+        let none = (!asks_all).then_some(0);
+        none.into_iter().chain(bits(mask)).collect()
+    });
+    alone.chain(switched).collect()
+}
+
+/// The words of `facts` bits a lane may hold, from the least up. Each of
+/// `switches` is the bits of one switch, of which a lane holds one, or none
+/// where the program does not ask for every value (`false`).
+fn fact_words(facts: usize, switches: &[(u64, bool)]) -> Vec<u64> {
+    let mut words = vec![0u64];
+    for choices in choices(facts, switches) {
+        let count = words.len() * choices.len();
+        assert!(count <= MAX_FACT_WORDS, "a plan over {count} fact words");
+        words = (words.iter())
+            .flat_map(|word| choices.iter().map(move |choice| word | choice))
+            .collect();
+    }
+    words.sort_unstable();
+    words
+}
+
+#[must_use = "the classes are P1's output; dropping them re-runs the sweep"]
+pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
+    let facts = fact_width(trace);
+
+    let mut guards: Vec<&Guard> = Vec::new();
+    let node_guard: Vec<usize> = trace
+        .nodes
+        .iter()
+        .map(|node| intern(&mut guards, &node.guard))
+        .collect();
+
+    let mut merges: Vec<ValueId> = Vec::new();
+    let mut merge_row: Vec<Option<usize>> = vec![None; trace.values.len()];
+    for (idx, decl) in trace.values.iter().enumerate() {
+        let Def::Merge(arms) = &decl.def else {
+            continue;
+        };
+        assert!(
+            arms.len() <= u8::MAX as usize + 1,
+            "merge v{idx} has {} arms; an arm is named by a u8",
+            arms.len(),
+        );
+        merge_row[idx] = Some(merges.len());
+        merges.push(ValueId(idx as u32));
+        for (_, cond) in arms {
+            intern(&mut guards, cond);
+        }
+    }
 
     let mut classes: Vec<Class> = Vec::new();
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
-    for word in 0..1u64 << facts {
-        if switch_masks.iter().any(|&(mask, all_declared)| {
-            let count = (word & mask).count_ones();
-            if all_declared { count != 1 } else { count > 1 }
-        }) {
-            continue;
-        }
+    for word in fact_words(facts, &switch_masks(trace, facts)) {
         let mut signature = vec![0u64; guards.len().div_ceil(64)];
         for (g, cond) in guards.iter().enumerate() {
             if cond.holds(word) {
@@ -328,8 +461,10 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
         let mut walk = Walk {
             trace,
             class: c,
+            word,
             node: vec![false; trace.nodes.len()],
             value: vec![false; trace.values.len()],
+            read: vec![false; trace.values.len()],
             stack: Vec::new(),
             ins: &mut ins,
             uniform_cover_span: &uniform_cover_span,
@@ -345,18 +480,23 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             walk.stack.extend(
                 output
                     .values()
-                    .filter(|id| written_in_class(trace, *id, word)),
+                    .filter(|id| written_in_class(trace, *id, word))
+                    .map(|id| (id, None)),
             );
         }
 
-        while let Some(id) = walk.stack.pop() {
+        while let Some((id, reader)) = walk.stack.pop() {
             let Some(decl) = trace.values.get(id.0 as usize) else {
                 continue;
             };
-            if walk.value[id.0 as usize] {
+            // (once as it is demanded, and once as it is read: a value an
+            // output names may be read by an op beside)
+            let at = id.0 as usize;
+            if walk.read[at] || (reader.is_none() && walk.value[at]) {
                 continue;
             }
-            walk.value[id.0 as usize] = true;
+            walk.value[at] = true;
+            walk.read[at] = reader.is_some();
             match &decl.def {
                 Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => {}
                 Def::Op(i) => {
@@ -364,7 +504,13 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
                     if trace.nodes.get(i).is_some_and(|n| n.guard.holds(word)) {
                         walk.demand(i, &mut node_mask);
                     } else if let Some(through) = passes_through(trace, i, id) {
-                        walk.stack.push(through);
+                        walk.stack.push((through, reader));
+                    } else if let Some(reader) = reader {
+                        faults.push(Fault::Unmade {
+                            value: id,
+                            reader,
+                            word,
+                        });
                     }
                 }
                 Def::Merge(arms) => {
@@ -379,7 +525,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
                             if let Some(row) = merge_row[id.0 as usize] {
                                 merge_arm[row][c] = Some(k);
                             }
-                            walk.stack.push(arm);
+                            walk.stack.push((arm, reader));
                         }
                         (Some((a, _)), Some((b, _))) => faults.push(Fault::Ambiguous {
                             merge: id,
@@ -393,7 +539,8 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
     }
 
     if !faults.is_empty() {
-        faults.sort_by_key(|f| (f.merge().0, f.word()));
+        faults.sort_by_key(|f| (f.value().0, f.word()));
+        faults.dedup();
         return Err(faults);
     }
 
@@ -417,9 +564,14 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
 struct Walk<'a> {
     trace: &'a Trace,
     class: usize,
+    word: u64,
     node: Vec<bool>,
     value: Vec<bool>,
-    stack: Vec<ValueId>,
+    /// The values an op reads in its own rows.
+    read: Vec<bool>,
+    /// Each value demanded, and the node that reads it in its own rows (none:
+    /// an output, or an operand of other lanes' rows).
+    stack: Vec<(ValueId, Option<usize>)>,
     ins: &'a mut Vec<ValueId>,
     uniform_cover_span: &'a [Option<(usize, usize)>],
 }
@@ -442,8 +594,17 @@ impl Walk<'_> {
             self.node[k] = true;
             node_mask[k].insert(self.class);
             self.ins.clear();
-            self.trace.nodes[k].op.inputs(self.ins);
-            self.stack.extend(self.ins.iter().copied());
+            let op = &self.trace.nodes[k].op;
+            op.inputs(self.ins);
+            let own = !spans_classes(op);
+            let packed = packed_beside(op);
+            let read = |&id: &ValueId| (id, (own && packed != Some(id)).then_some(k));
+            // (other lanes' rows of a merge no lane of this class writes)
+            let written = |(id, reader): &(ValueId, Option<usize>)| {
+                reader.is_some() || written_in_class(self.trace, *id, self.word)
+            };
+            let reads = self.ins.iter().map(read).filter(written);
+            self.stack.extend(reads);
         }
     }
 }
@@ -472,6 +633,15 @@ fn spans_classes(op: &Operation) -> bool {
     )
 }
 
+/// The operand of `op` that holds the rows its request's other lanes packed,
+/// zeros where they packed none.
+fn packed_beside(op: &Operation) -> Option<ValueId> {
+    match op {
+        Operation::Gather(Gather::GroupFirst { x, .. }) => Some(*x),
+        _ => None,
+    }
+}
+
 fn writes_cache(op: &Operation) -> bool {
     match op {
         Operation::Attn(op) => match op {
@@ -485,6 +655,7 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::Dense { .. }
             | Attn::Ragged { .. }
             | Attn::Voxel { .. }
+            | Attn::VoxelWindow { .. }
             | Attn::RelPos { .. }
             | Attn::Channel { .. }
             | Attn::ScoreCapture { .. }
@@ -522,8 +693,7 @@ fn writes_cache(op: &Operation) -> bool {
         | Operation::Elemwise(_)
         | Operation::Gather(_)
         | Operation::Collective(_)
-        | Operation::Sampling(_)
-        | Operation::Extern(_) => false,
+        | Operation::Sampling(_) => false,
         Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. }),
     }
 }
@@ -629,10 +799,9 @@ mod tests {
                     drafter: None,
                     inputs: Vec::new(),
                     covers: Vec::new(),
-                    cover_hints: Vec::new(),
                     banks: Vec::new(),
                     drafting: Default::default(),
-                    whole_tokens: Vec::new(),
+                    token_rows: Vec::new(),
                     patches: None,
                     ragged_axes: Vec::new(),
                 },
@@ -656,9 +825,9 @@ mod tests {
             self.trace.inputs.push(crate::GuestInput {
                 name: format!("in{}", self.inputs - 1),
                 rows: None,
-                lanes: None,
                 default: None,
                 grid: None,
+                behind: false,
             });
             self.value(Def::Input(which))
         }
@@ -718,6 +887,60 @@ mod tests {
         two_arms_holding_at_once_are_ambiguous();
         a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds();
         a_bound_every_arm_implies_holds_though_one_arm_drops_it();
+        a_read_where_its_value_is_not_made_names_both_ops();
+        a_merge_other_lanes_pack_may_have_no_arm_here();
+        the_words_swept_are_those_a_lane_may_hold();
+    }
+
+    fn the_words_swept_are_those_a_lane_may_hold() {
+        // Bit 2 is of no switch; the program asks for each value of the first
+        // switch and not for each of the second.
+        let switches = [(0b11, true), (0b11000, false)];
+        let held = |word: &u64| {
+            let of = |mask: u64| (word & mask).count_ones();
+            of(0b11) == 1 && of(0b11000) <= 1
+        };
+        let each: Vec<u64> = (0..1 << 5).filter(held).collect();
+        assert_eq!(fact_words(5, &switches), each);
+        assert_eq!(fact_words(0, &[]), [0]);
+
+        // Forty facts of four switches are ten thousand words, not 2^40.
+        let wide: Vec<(u64, bool)> = (0..4).map(|n| (0x3ff << (10 * n), true)).collect();
+        assert_eq!(fact_words(40, &wide).len(), 10_000);
+    }
+
+    /// Keys one stream's lanes make are packed with another's rows: a class of
+    /// the other writes none, whichever of two arms the first's lanes take.
+    fn a_merge_other_lanes_pack_may_have_no_arm_here() {
+        let mut b = Build::new();
+        let q = b.input();
+        let (plain, corrected) = (Guard::and(fact(0), !fact(1)), Guard::and(fact(0), fact(1)));
+        let arms = [plain, corrected].map(|arm| (b.op(q, arm.clone()), arm));
+        let keys = b.merge(&arms);
+        let node = b.trace.nodes.len() as u32;
+        let packed = b.value(Def::Op(node));
+        let pack = Gather::PackRows {
+            x: keys,
+            perm: q,
+            y: packed,
+        };
+        b.trace.nodes.push(Node {
+            op: pack.into(),
+            guard: Guard::Always,
+        });
+        b.out(packed);
+        b.resolve().expect("a lane that writes no key packs none");
+
+        // A gap among the arms its own lanes take is one still.
+        let gapped = Guard::and(arms[1].1.clone(), fact(2));
+        b.trace.values[keys.0 as usize].def =
+            Def::Merge(vec![arms[0].clone(), (arms[1].0, gapped)]);
+        let faults = b.resolve().expect_err("lanes of both facts have no arm");
+        let missed = Fault::Uncovered {
+            merge: keys,
+            word: 0b11,
+        };
+        assert_eq!(faults, vec![missed]);
     }
 
     fn a_bound_every_arm_implies_holds_though_one_arm_drops_it() {
@@ -738,6 +961,49 @@ mod tests {
 
         b.resolve()
             .expect("the merge is bounded by what every arm implies");
+    }
+
+    fn a_read_where_its_value_is_not_made_names_both_ops() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["text", "seen"])
+            .expect("valid switch");
+        let seen = b.trace.facts.switch("mode", "seen");
+        let q = b.input();
+        let row = b.op(q, seen.clone());
+        let kept = b.op(row, seen);
+        b.out(kept);
+        b.resolve().expect("read where it is made");
+
+        b.trace.nodes[1].guard = Guard::Always;
+        let faults = b.resolve().expect_err("a lane of text makes no such row");
+        assert_eq!(faults.len(), 1);
+        assert_eq!(
+            faults[0].say(&b.trace),
+            "`elemwise.unary` (node 1) reads what `elemwise.unary` (node 0) makes, and a \
+             lane of mode=text makes none: its rows are never written",
+        );
+
+        // Made for lanes of `seen`, read by those of text alone for their output.
+        b.trace.nodes[1].guard = !b.trace.facts.switch("mode", "seen");
+        let faults = b.resolve().expect_err("text needs a row made for `seen`");
+        let read = |fault: &Fault| matches!(fault, Fault::Unmade { value, reader: 1, .. } if *value == row);
+        assert!(faults.len() == 1 && read(&faults[0]), "{faults:?}");
+
+        // So it is where an output names that row too.
+        b.out(row);
+        let faults = b.resolve().expect_err("text still needs the row");
+        assert!(faults.len() == 1 && read(&faults[0]), "{faults:?}");
+
+        // Read by an op whose result no lane needs, it is no fault.
+        let mut b = Build::new();
+        let q = b.input();
+        let row = b.op(q, fact(0));
+        b.op(row, Guard::Always);
+        let out = b.op(q, Guard::Always);
+        b.out(out);
+        b.resolve().expect("no lane needs what is read");
     }
 
     fn a_gap_in_the_arms_is_uncovered_and_names_the_word() {

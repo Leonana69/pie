@@ -1,7 +1,8 @@
 //! The pictures a request is drawn in the look of (`look`): an IP-Adapter's.
 //!
-//! A model that holds one states it (its meta's `look`): how a picture is
-//! sized for its image encoder (`image`, as [`compat::look`] reads it), the
+//! A model that reads one states it (its meta's `look`): the `slot` the adapter
+//! is laid in, one of the files the deployment keeps for its slots (`[slots]
+//! folder`), how a picture is sized for its image encoder (`image`, as [`compat::look`] reads it), the
 //! `rows` it makes of one, `width` wide, the `most` pictures it reads at
 //! once, and the ways it `reads` one, each how strongly every attention block
 //! of the denoiser reads its rows. Its `look` reading turns a picture into
@@ -14,11 +15,12 @@
 use std::collections::BTreeMap;
 
 use compat::ApiError;
-use compat::images::{ImageRequest, Reads};
+use compat::images::ImageRequest;
 use inferlet::latent::prelude::*;
 use inferlet::media::Frames;
 use serde_json::Value;
 
+use crate::slots::Fill;
 use crate::{Failed, lane, on, reference, sampler};
 
 /// The reading that sees a picture, the stream its rows are read in, and
@@ -32,6 +34,7 @@ fn refused(why: impl Into<String>) -> ApiError {
 /// What a model states of the pictures it is drawn in the look of.
 #[derive(Debug, PartialEq)]
 struct Stated {
+    slot: String,
     rows: u32,
     width: u32,
     most: usize,
@@ -63,7 +66,10 @@ impl Stated {
                 Ok((name.clone(), blocks))
             })
             .collect::<std::result::Result<_, String>>()?;
+        let slot = (look.get("slot").and_then(Value::as_str))
+            .ok_or("the model's `look` states no `slot`")?;
         Ok(Some(Stated {
+            slot: slot.to_string(),
             rows: count("rows")?,
             width: count("width")?,
             most: count("most")? as usize,
@@ -84,6 +90,8 @@ fn strengths(asked: &[(&[f32], f32)], rows: u32) -> Vec<f32> {
 
 /// The pictures a request is drawn in the look of, sized for the encoder.
 pub struct Opened {
+    /// The adapter that reads them.
+    name: String,
     frames: Vec<Frames>,
     stated: Stated,
     strengths: Vec<f32>,
@@ -94,15 +102,15 @@ pub struct Opened {
 pub async fn open(
     req: &ImageRequest,
     body: &inferlet::serve::Blob,
+    meta: &Value,
 ) -> std::result::Result<Option<Opened>, Failed> {
-    if req.looks.is_empty() {
+    let Some(first) = req.looks.first() else {
         return Ok(None);
-    }
-    let meta = inferlet::meta::meta_value()?;
-    let stated = Stated::of(&meta)?.ok_or_else(|| {
+    };
+    let stated = Stated::of(meta)?.ok_or_else(|| {
         refused(
-            "this model reads no picture's look: it holds no IP-Adapter (`ztensor import --look` \
-             lays one beside it)",
+            "this model reads no picture's look: it is served for no IP-Adapter (`-a look=...`, \
+             the image encoder of one)",
         )
     })?;
     if req.looks.len() > stated.most {
@@ -113,10 +121,7 @@ pub async fn open(
     let sized = compat::look::Look::of_meta(&meta[LOOK])?;
     let (mut frames, mut asked) = (Vec::new(), Vec::new());
     for look in &req.looks {
-        let reads = match look.reads {
-            Reads::All => "all",
-            Reads::Style => "style",
-        };
+        let reads = look.reads.as_str();
         let blocks = (stated.reads.get(reads))
             .ok_or_else(|| refused(format!("this model reads no picture's `{reads}`")))?;
         asked.push((blocks.as_slice(), look.strength));
@@ -127,6 +132,7 @@ pub async fn open(
     }
     let strengths = strengths(&asked, stated.rows);
     Ok(Some(Opened {
+        name: first.name.clone(),
         frames,
         stated,
         strengths,
@@ -136,6 +142,16 @@ pub async fn open(
 impl Opened {
     pub fn pictures(&self) -> usize {
         self.frames.len()
+    }
+
+    /// What lays the adapter that reads them.
+    pub fn fill(&self) -> Fill<'_> {
+        Fill {
+            key: LOOK,
+            slot: &self.stated.slot,
+            name: &self.name,
+            reads: None,
+        }
     }
 
     /// Adds the pictures' rows to what each group's prompt made (`made`: a
@@ -187,11 +203,10 @@ async fn seen(
     let pass = ForwardPass::new();
     on(&pass, 0, LOOK, "latents")?;
     pass.input(0, "pixels", &pixels)?;
-    pass.readout(&Channel::from([0u32]))?;
-    let out = ["look", "unseen"].map(|name| (name, Channel::new([1, wide], dtype::f32)));
+    let out = ["look", "unseen"].map(|name| (name, Channel::new([wide], dtype::f32)));
     pass.epilogue(move || {
         for (name, ch) in out {
-            ch.put(intrinsics::output_rows(0, name, 1));
+            ch.put(reshape(intrinsics::output(0, name), [wide]));
         }
     });
     pass.submit(pipe)?;
@@ -221,7 +236,7 @@ mod tests {
     fn a_model_states_the_ways_it_reads_a_picture() {
         assert_eq!(Stated::of(&json!({})), Ok(None));
         let mut meta = json!({"look": {
-            "rows": 4, "width": 2048, "most": 4, "reads": {"all": [1, 1], "style": [0, 1]},
+            "slot": "look", "rows": 4, "width": 2048, "most": 4, "reads": {"all": [1, 1], "style": [0, 1]},
         }});
         let stated = Stated::of(&meta).unwrap().unwrap();
         assert_eq!((stated.rows, stated.width, stated.most), (4, 2048, 4));

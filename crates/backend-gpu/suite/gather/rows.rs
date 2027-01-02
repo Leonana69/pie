@@ -1,7 +1,6 @@
 //! Row movement on the first device: gather, scatter (live rows
 //! skipping a negative route), permutation packing, the pool and merge
-//! folds, a layer's slice, the splits, and a flat word copy. The movers are
-//! exact, so the reference is the moved values themselves.
+//! folds, a layer's slice and the splits. The movers are exact, so the reference is the moved values themselves.
 
 use crate::gpu::{Gpu, landed, noise};
 use backend_gpu::kernels_slang::Tensor;
@@ -147,9 +146,9 @@ fn the_row_movers_answer_the_reference() {
             g.run(|c| {
                 backend_gpu::kernels_slang::gather::rows::pool_rows(
                     c,
-                    t(sb, 8, W, Dtype::Bf16),
+                    t(sb, 8, W, Dtype::Bf16).into(),
                     2,
-                    t(o[0].0, 2, W, Dtype::Bf16),
+                    t(o[0].0, 2, W, Dtype::Bf16).into(),
                 )
             })
         },
@@ -275,75 +274,6 @@ fn the_row_movers_answer_the_reference() {
             })
         },
     );
-
-    // a flat copy of the f32 rows
-    landed(
-        &mut gpu,
-        "copy words",
-        &|g| vec![(g.zeros(2 * rows * W), rows * W, true)],
-        std::slice::from_ref(&xf64),
-        &|g, o| {
-            g.run(|c| {
-                backend_gpu::kernels_slang::gather::rows::copy_words(
-                    c,
-                    t(xf, rows * W, 1, Dtype::U32),
-                    0,
-                    t(o[0].0, 2 * rows * W, 1, Dtype::U32),
-                    0,
-                    (rows * W * 4) as u64,
-                )
-            })
-        },
-    );
-}
-
-/// A run copied from a word offset of one whole buffer to a word offset of
-/// another lands there and nowhere else, and a run past either buffer's
-/// words is refused before it fires.
-#[test]
-fn a_copy_lands_its_run_at_its_offsets_and_no_further() {
-    let Some(mut gpu) = Gpu::open() else {
-        eprintln!("not asked: no device");
-        return;
-    };
-    const N: usize = 4096;
-    let src: Vec<u32> = (0..N as u32)
-        .map(|w| w.wrapping_mul(2_654_435_761) | 1)
-        .collect();
-    let (s, d) = (gpu.up_u32(&src), gpu.up_u32(&vec![0; N]));
-    let t = |b: u32, words: usize| Tensor::new(b, words as u32, 1, Dtype::U32);
-    let (src_at, dst_at, words) = (37u32, 1001u32, 523usize);
-    gpu.run(|c| {
-        backend_gpu::kernels_slang::gather::rows::copy_words(
-            c,
-            t(s, N),
-            src_at,
-            t(d, N),
-            dst_at,
-            (words * 4) as u64,
-        )
-    });
-    let got: Vec<u32> = gpu.down_f32(d, N).iter().map(|v| v.to_bits()).collect();
-    let mut want = vec![0u32; N];
-    want[dst_at as usize..][..words].copy_from_slice(&src[src_at as usize..][..words]);
-    assert!(got == want, "the run did not land at word {dst_at} alone");
-    gpu.run(|c| {
-        for (from, into) in [(N as u32 - 4, 0), (0, N as u32 - 4)] {
-            let refused = backend_gpu::kernels_slang::gather::rows::copy_words(
-                c,
-                t(s, N),
-                from,
-                t(d, N),
-                into,
-                32,
-            );
-            assert!(
-                refused.is_err(),
-                "a run of 8 words at {from} -> {into} of {N} was not refused"
-            );
-        }
-        Ok(())
-    });
 }
 
 /// Rows of an odd count of bf16 values start or end mid-word: each named row
@@ -368,4 +298,53 @@ fn rows_of_an_odd_width_are_gathered() {
         want.push(was[3 * width]);
         assert_eq!(gpu.down(y, 3 * width + 1), want, "rows of {width}");
     }
+}
+
+/// Runs of rows of an odd count of 16-bit values, two of them ending and
+/// starting in one word: each lands its values and keeps its neighbours'.
+#[test]
+fn runs_that_end_inside_a_word_land_their_values_alone() {
+    use backend_gpu::kernels_slang::gather::rows::{CopyRun, Laid, Space, copy_runs};
+    use backend_gpu::kernels_slang::{ABSENT, Segments};
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    const HALVES: usize = 4096;
+    let (arena, from) = gpu.up(&noise(61, HALVES));
+    let (pool, mut into) = gpu.up(&noise(62, HALVES));
+    let whole = |buf| Tensor::new(buf, HALVES as u32 / 2, 1, Dtype::U32);
+    let runs: Vec<CopyRun> = [
+        (9, 27, 27),
+        (100, 54, 9),
+        (201, 63, 1),
+        (300, 64, 1),
+        (401, 101, 2050),
+        (0, 3000, 18),
+        (7, 3019, 0),
+    ]
+    .map(|(at, to, halves)| CopyRun {
+        from: (Space::ArenaA, at),
+        to: (Space::Segment(0), to),
+        halves,
+    })
+    .to_vec();
+    for run in &runs {
+        let (at, to, halves) = (run.from.1 as usize, run.to.1 as usize, run.halves as usize);
+        into[to..][..halves].copy_from_slice(&from[at..][..halves]);
+    }
+    let none = Tensor::new(ABSENT, 1, 1, Dtype::U32);
+    let segments = Segments::one(pool, HALVES as u32 / 2);
+    gpu.run(|c| {
+        copy_runs(
+            c,
+            whole(arena),
+            none,
+            segments,
+            &runs,
+            Laid::Most(runs.len()),
+            true,
+        )
+    });
+    assert_eq!(gpu.down(pool, HALVES), into);
 }

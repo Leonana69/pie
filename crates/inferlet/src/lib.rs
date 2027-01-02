@@ -51,21 +51,20 @@ pub mod driver_world {
         export_macro_name: "export_driver",
         default_bindings_module: "::inferlet::driver_world",
         with: {
-            "pie:inferlet/types@0.3.0": crate::pie::inferlet::types,
-            "pie:inferlet/model@0.3.0": crate::pie::inferlet::model,
-            "pie:inferlet/loras@0.3.0": crate::pie::inferlet::loras,
-            "pie:inferlet/tokenizer@0.3.0": crate::pie::inferlet::tokenizer,
-            "pie:inferlet/pipeline@0.3.0": crate::pie::inferlet::pipeline,
-            "pie:inferlet/working-set@0.3.0": crate::pie::inferlet::working_set,
-            "pie:inferlet/channel@0.3.0": crate::pie::inferlet::channel,
-            "pie:inferlet/forward@0.3.0": crate::pie::inferlet::forward,
-            "pie:inferlet/grammar@0.3.0": crate::pie::inferlet::grammar,
-            "pie:inferlet/media@0.3.0": crate::pie::inferlet::media,
-            "pie:inferlet/frames@0.3.0": crate::pie::inferlet::frames,
-            "pie:inferlet/session@0.3.0": crate::pie::inferlet::session,
-            "pie:inferlet/system@0.3.0": crate::pie::inferlet::system,
-            "pie:inferlet/blob@0.3.0": crate::pie::inferlet::blob,
-            "pie:inferlet/serve@0.3.0": crate::pie::inferlet::serve,
+            "pie:inferlet/types@0.7.0": crate::pie::inferlet::types,
+            "pie:inferlet/model@0.7.0": crate::pie::inferlet::model,
+            "pie:inferlet/tokenizer@0.7.0": crate::pie::inferlet::tokenizer,
+            "pie:inferlet/pipeline@0.7.0": crate::pie::inferlet::pipeline,
+            "pie:inferlet/working-set@0.7.0": crate::pie::inferlet::working_set,
+            "pie:inferlet/channel@0.7.0": crate::pie::inferlet::channel,
+            "pie:inferlet/forward@0.7.0": crate::pie::inferlet::forward,
+            "pie:inferlet/grammar@0.7.0": crate::pie::inferlet::grammar,
+            "pie:inferlet/media@0.7.0": crate::pie::inferlet::media,
+            "pie:inferlet/frames@0.7.0": crate::pie::inferlet::frames,
+            "pie:inferlet/session@0.7.0": crate::pie::inferlet::session,
+            "pie:inferlet/system@0.7.0": crate::pie::inferlet::system,
+            "pie:inferlet/blob@0.7.0": crate::pie::inferlet::blob,
+            "pie:inferlet/serve@0.7.0": crate::pie::inferlet::serve,
             "wasi:http/types@0.3.0": crate::wasi::http::types,
             "wasi:http/client@0.3.0": crate::wasi::http::client,
             "wasi:clocks/types@0.3.0": crate::wasi::clocks::types,
@@ -79,6 +78,13 @@ pub mod driver_world {
 
 pub mod serve;
 pub use serve::{Request, Response};
+
+/// What a driver tells before its model is loaded: the pass it asks of each
+/// input (`#[inferlet::driver(passes = ...)]`, a function of the route's
+/// args and the model's meta, each JSON, and its voxel inputs).
+pub mod passes {
+    pub use crate::driver_world::exports::pie::inferlet::passes::{Input, Pass};
+}
 
 pub use pie::inferlet::types;
 
@@ -110,13 +116,14 @@ pub mod model {
         AudioSpace, BlockDrafter, ClipSkip, Condition, CutSpan, Encoding, Guidance, LatentSpace,
         Sampler, ScheduleFact, ScheduleKind, Solver, Start, StreamShift, TextCut, TextPad, audio,
         conditions, draft_block, draft_depth, latent, meta_value, schedule, solver, start,
-        text_cut, text_pad, text_tokenizer, text_tokenizer_of,
+        text_cut, text_pad, text_reading, text_tokenizer, text_tokenizer_of,
     };
     pub use crate::pie::inferlet::model::{
-        InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl, RowCount, SwitchDecl,
-        channel_capacity, frame_size, frames_in_flight, kv_page_size, lane, max_pass_clips,
-        max_pass_rows, max_pass_voxels, max_picture_blocks, max_sequence_tokens, meta, name,
-        output_vocab_size, rs_state_size, run_ahead_window, switches, takes_rows_back,
+        Cells, ClipCut, ClipPiece, InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl,
+        RowCount, SwitchDecl, adapters, channel_capacity, cut_clip, frame_size, frames_in_flight,
+        holds_pass, kv_page_size, lane, max_pass_clips, max_pass_rows, max_pass_voxels,
+        max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size, rs_state_size,
+        run_ahead_window, switches, takes_rows_back,
     };
 
     impl RowCount {
@@ -143,6 +150,49 @@ pub mod model {
         lane(&pairs)
     }
 
+    /// Every working set this program makes from here on, and every pass
+    /// that binds none, is computed with the served adapter `name`
+    /// ([`adapters`]); with none, by the model alone.
+    pub fn adapter(name: Option<&str>) -> Result<(), String> {
+        crate::pie::inferlet::forward::adapter(name)
+    }
+
+    /// As [`adapter`], with `picks` of the folder the server names, `(name,
+    /// strength)` each, together: refused where one is not there or does not
+    /// fit the model.
+    pub fn pick_adapters<'a>(
+        picks: impl IntoIterator<Item = (&'a str, f32)>,
+    ) -> Result<(), String> {
+        let picks: Vec<_> = (picks.into_iter())
+            .map(
+                |(name, strength)| crate::pie::inferlet::forward::AdapterPick {
+                    name: name.to_string(),
+                    strength,
+                },
+            )
+            .collect();
+        crate::pie::inferlet::forward::adapters(&picks)
+    }
+
+    /// Has the model's slots laid from here on, `(slot, file, reads)` each: the
+    /// slot by its name, its file by its name in the folder the server names,
+    /// and the kind of input it is given where the file reads several. It waits
+    /// while other programs hold other files there.
+    pub fn lay<'a>(
+        fills: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+    ) -> Result<(), String> {
+        let fills: Vec<_> = (fills.into_iter())
+            .map(
+                |(slot, name, reads)| crate::pie::inferlet::forward::SlotFill {
+                    slot: slot.to_string(),
+                    name: name.to_string(),
+                    reads: reads.map(str::to_string),
+                },
+            )
+            .collect();
+        crate::pie::inferlet::forward::lay(&fills)
+    }
+
     /// The switch `name` the model declares.
     #[must_use]
     pub fn switch(name: &str) -> Option<SwitchDecl> {
@@ -156,10 +206,6 @@ pub mod model {
 
 pub mod runtime {
     pub use crate::pie::inferlet::system::*;
-}
-
-pub mod loras {
-    pub use crate::pie::inferlet::loras::{Fill, Lora, hold, merge};
 }
 
 pub async fn sleep(duration: std::time::Duration) {
@@ -190,7 +236,7 @@ pub(crate) fn handle_marker<'de, D: serde::Deserializer<'de>>(
 pub mod frames {
     pub use crate::pie::inferlet::blob::Blob;
     pub use crate::pie::inferlet::frames::{
-        AudioFormat, Encodes, FrameBounds, Frames, ImageFormat, Pcm, encode_bounds,
+        AudioFormat, Clip, Encodes, FrameBounds, Frames, ImageFormat, Pcm, encode_bounds,
     };
     use crate::pie::inferlet::session::{self, Handle, HandleKind};
 
@@ -278,7 +324,7 @@ pub mod grammar {
 
 pub mod media {
     pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
-    pub use crate::pie::inferlet::frames::{Filter, Frames, MirrorEdge};
+    pub use crate::pie::inferlet::frames::{Clip, Filter, Frames, MirrorEdge};
     pub use crate::pie::inferlet::media::{
         Audio, Image, LaidStill, Lay, Place, StillsRun, Strided,
     };
@@ -291,12 +337,15 @@ pub mod media {
     }
 
     /// A run several stills fill (`stills-run`), its stills held: each with
-    /// where it goes, and the run's rows each mark is at.
+    /// where it goes, the times of a clip's (none, all 0), the run's rows
+    /// each mark is at, and those that are text.
     pub struct Stills {
         pub rows: u32,
         pub stills: Vec<(Image, Lay)>,
+        pub times: Vec<u32>,
         pub row_ends: Vec<u32>,
         pub ends: Vec<u32>,
+        pub text: Vec<u32>,
     }
 
     impl Stills {
@@ -305,12 +354,44 @@ pub mod media {
         pub fn run(&self) -> StillsRun<'_> {
             StillsRun {
                 rows: self.rows,
-                stills: (self.stills.iter())
-                    .map(|(still, laid)| LaidStill { still, laid: *laid })
+                stills: (self.stills.iter().enumerate())
+                    .map(|(i, (still, laid))| LaidStill {
+                        still,
+                        laid: *laid,
+                        time: self.times.get(i).copied().unwrap_or(0),
+                    })
                     .collect(),
                 row_ends: self.row_ends.clone(),
                 ends: self.ends.clone(),
+                text: self.text.clone(),
             }
+        }
+    }
+
+    impl Stills {
+        /// This run gone on by `next`, whose first row is this one's row
+        /// `at`: the rows between them are the prompt's own text.
+        pub fn go_on(&mut self, next: Stills, at: u32) {
+            let past = |rows: Vec<u32>| rows.into_iter().map(move |row| at + row);
+            self.times.resize(self.stills.len(), 0);
+            self.times.extend(next.times);
+            self.stills
+                .extend(next.stills.into_iter().map(|(still, lay)| {
+                    let lay = match lay {
+                        Lay::At(laid) => Lay::At(Strided {
+                            offset: at + laid.offset,
+                            ..laid
+                        }),
+                        placed @ Lay::Placed(_) => placed,
+                    };
+                    (still, lay)
+                }));
+            self.times.resize(self.stills.len(), 0);
+            self.text.extend(self.rows..at);
+            self.text.extend(past(next.text));
+            self.row_ends.extend(past(next.row_ends));
+            self.ends.extend(past(next.ends));
+            self.rows = at + next.rows;
         }
     }
 

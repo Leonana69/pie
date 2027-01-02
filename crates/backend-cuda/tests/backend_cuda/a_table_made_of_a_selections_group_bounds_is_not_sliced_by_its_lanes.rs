@@ -1,15 +1,12 @@
 #![cfg(feature = "device")]
 
+use crate::common::{Weights, contract_for};
 use std::path::Path;
 
 use crate::common::bf16_bits;
-use crate::common_encoder::{Weights, contract_for};
 use backend_cuda::serve::{Clips, Seated};
 use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, RaggedMask, Request, StateRows, Trace, Weight, fact,
-    ops, trace_hybrid,
-};
+use poem::{Dtype, Input, RaggedMask, Request, Trace, Weight, fact, ops};
 use poem_compiler::testing;
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
@@ -32,11 +29,7 @@ struct Micro {
     made: bool,
 }
 
-impl ForwardHybrid for Micro {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-
+impl Micro {
     fn forward(&self, inputs: Input) {
         inputs
             .recorder()
@@ -53,7 +46,9 @@ impl ForwardHybrid for Micro {
         let k = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("k", HEAD_DIM, WIDTH)), &perm);
         let v = ops::gather::pack_rows(&ops::linear::matmul(&c, &w("v", HEAD_DIM, WIDTH)), &perm);
         let kv_bounds = context.group_indptr();
-        let bounds = latents.group_indptr();
+        let grid = latents.grid();
+        // (voxel rows lie by their clips, no token's row among them)
+        let bounds = latents.group_indptr_at(&grid);
         let bounds = if self.made {
             let mut f = ops::elemwise::cast(&bounds, Dtype::F32);
             for at in 0..12 {
@@ -68,7 +63,6 @@ impl ForwardHybrid for Micro {
             bounds
         };
 
-        let grid = latents.grid();
         let cells = latents.token_grid([1, 1, 1]);
         let rows = ops::gather::embed(&latents.tokens(), &table, VOCAB);
         let x = ops::elemwise::add(
@@ -151,8 +145,12 @@ fn a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes() {
     if !crate::common::require_device() {
         return;
     }
-    let stood = trace_hybrid("bounds-micro", &Micro { made: false }, Platform::Cuda);
-    let made = trace_hybrid("bounds-micro", &Micro { made: true }, Platform::Cuda);
+    let stood = crate::common::recorded("bounds-micro", |inputs| {
+        (Micro { made: false }).forward(inputs)
+    });
+    let made = crate::common::recorded("bounds-micro", |inputs| {
+        (Micro { made: true }).forward(inputs)
+    });
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = Weights::random(&stood, 1109).write(dir.path());
 

@@ -35,7 +35,7 @@ def forward(s, inputs):
         y = residual_add(ops.elemwise.scale(1.0, y), y)
     came = merge([ops.elemwise.scale(0.0, text), audio])
     both = ops.gather.concat_cols([y, came])
-    output("rows", ops.gather.rows(both, inputs.readout_rows()))
+    output("rows", both.read())
 
 def model():
     return program(struct(embed = embed(64, 128)), forward)
@@ -80,13 +80,14 @@ fn uncopied(mut trace: Trace) -> (Trace, usize) {
     (trace, undone)
 }
 
-const PLATFORMS: [Platform; 6] = [
+/// The platforms whose kernels write a residual add in place (Cerebras has no
+/// launch kernels, so nothing of its plan is).
+const PLATFORMS: [Platform; 5] = [
     Platform::Cuda,
     Platform::Metal,
     Platform::Wgpu,
     Platform::Vulkan,
     Platform::Xla,
-    Platform::Cerebras,
 ];
 
 #[test]

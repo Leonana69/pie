@@ -182,8 +182,8 @@ impl Catalog {
         })
     }
 
-    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        self.entries.retain(|name, _| keep(name));
+    pub(crate) fn retain(&mut self, keeps: impl Fn(&str) -> bool) {
+        self.entries.retain(|name, _| keeps(name));
     }
 
     pub(crate) fn rebase(&mut self, f: impl Fn(StoreId) -> StoreId) {

@@ -25,7 +25,8 @@ public final class PieServer: Sendable {
         /// recommended working set.
         public var budgetDevice: String? = nil
         /// The longest sequence (prompt + output) one lane holds, in tokens.
-        public var maxContext = 4096
+        /// nil serves 4096 at most, or the model's own where that is shorter.
+        public var maxContext: Int? = nil
         /// The cap on each inferlet's linear memory.
         public var sandboxMemoryMB = 256
         public var maxConcurrentProcesses: Int? = 4
@@ -39,7 +40,7 @@ public final class PieServer: Sendable {
         public var args: [String: Arg]? = nil
         /// The drivers that answer the HTTP API, each at a path prefix
         /// (`["/": Route(driver: "chatml.wasm", args: ["thinks": false])]`),
-        /// as `pie serve`'s `[routes]`. nil mounts none: only `/_pie/*` answers.
+        /// as `pie-server`'s `[routes]`. nil mounts none: only `/_pie/*` answers.
         public var routes: [String: Route]? = nil
         /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.
         var shareDirectory: URL? = nil
@@ -61,7 +62,7 @@ public final class PieServer: Sendable {
         public func encode(to encoder: any Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encodeIfPresent(budgetDevice, forKey: .budgetDevice)
-            try c.encode(maxContext, forKey: .maxContext)
+            try c.encodeIfPresent(maxContext, forKey: .maxContext)
             try c.encode(sandboxMemoryMB, forKey: .sandboxMemoryMB)
             try c.encodeIfPresent(maxConcurrentProcesses, forKey: .maxConcurrentProcesses)
             try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)

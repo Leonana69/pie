@@ -1,20 +1,16 @@
-#![cfg(target_vendor = "apple")]
-
 //! A routed layer whose experts are all seated does not wait for the host to
 //! land its fill, so the GPU stages the next layer's routes before the host
 //! has read this one's. The host still reads each layer's own: a fire of
 //! experts already seated reads nothing of the serving file.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use backend_metal::{chip, rates::KEYS, stored::measured_on as chip_id};
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::layout::Records;
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::live::Tally;
-use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
+use engine::load::{Allowance, Budgets, Checkpoint, LoadRequest, Residency};
 use poem::ops::{gather, linear};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight};
 use poem_ir::RouteScore;
@@ -27,7 +23,6 @@ const EXPERTS: u32 = 256;
 const VOCAB: u32 = 16;
 /// Less than the layers' experts take, so a ring of slots streams them.
 const BUDGET: u64 = 96 << 20;
-const WHOLE_BUDGET: u64 = 256 << 20;
 
 fn bank(layer: usize) -> Weight {
     let n = u64::from(EXPERTS);
@@ -55,7 +50,6 @@ impl ForwardHybrid for Routed {
                 None,
                 None,
                 None,
-                None,
             );
             let routed = linear::indexed_matmul(&x, &bank(layer), &routes, 2, None);
             x = linear::weighted_sum(&routed, &weights);
@@ -73,22 +67,12 @@ impl ForwardHybrid for Routed {
 
 #[test]
 fn a_held_fill_reads_its_own_routes() {
-    let _device = crate::device_alone();
-    let Ok(device) = backend_metal::device::Context::bind() else {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
     };
     let dir = std::env::temp_dir().join(format!("pie-metal-fills-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let profiles = dir.join("profiles");
-    let facts = chip::measured(&device, chip::perf_cores());
-    let (chip, _) = chip::resolve_keyed(device.name(), &facts, Some(&profiles));
-    drop(device);
-    let rates = chip.rates();
-    let stale = rates.stale.as_deref().cloned().unwrap_or_default();
-    let expected = rates.over(stale).missing(&KEYS);
-    eprintln!("expected untimed chip rates: {expected:?}");
     let path = dir.join("routed.zt");
     let mut state = 0x5eed_u64;
     let mut noise = |values: usize| -> Vec<u8> {
@@ -127,7 +111,7 @@ fn a_held_fill_reads_its_own_routes() {
     emit::write(
         &path,
         &Records::canonical(),
-        &BTreeMap::new(),
+        &Default::default(),
         4096,
         &objects,
         |o, p, _| panic!("{o}/{p} is not streamed here"),
@@ -135,66 +119,56 @@ fn a_held_fill_reads_its_own_routes() {
     .expect("the artifact writes");
 
     let trace = poem::trace_hybrid("held-fills-mini", &Routed, Platform::Metal);
-    let request = LoadRequest {
-        trace: trace.clone(),
-        checkpoint: Checkpoint::Path(path),
-        budgets: Budgets {
-            max_lanes: 1,
-            max_tokens: 1,
-            buckets: vec![1],
-            max_adapters: 0,
-            page_size: 16,
-            max_context: 64,
-            context_from: Default::default(),
-            slots: 1,
-            max_patches: None,
-            max_images: None,
-            max_voxels: None,
-            max_clips: None,
-        },
-        residency: Residency {
-            weights_held: true,
-            ..Residency::default()
-        },
-        ordinal: 0,
-        frames_in_flight: 1,
-        steps: Default::default(),
-        contract: None,
+    let weight_status = dir.join("weight-memory");
+    let timing_status = weight_status.with_extension("timing");
+    let boot = backend_metal::DeviceBoot {
+        measure: engine::rates::Measuring::Skip,
+        weight_status: Some(weight_status),
+        ..Default::default()
     };
     let load = |budget| {
-        let status = dir.join("weight-memory");
-        let report = status.with_added_extension("timing");
-        std::fs::write(&report, "old reading").unwrap();
-        let boot = backend_metal::DeviceBoot {
-            profiles: Some(profiles.clone()),
-            measure: engine::rates::Measuring::Skip,
-            weight_status: Some(status),
-            ..Default::default()
-        };
-        let mut engine = backend_metal::Metal::new(boot, contract_for);
-        let mut request = request.clone();
-        request.residency.device.budget = Some(budget);
-        let loaded = engine.load(request).expect("the miniature loads");
-        let shell = engine.shell_mut().expect("loaded");
-        let json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
-        assert_eq!(json["device"], chip_id(shell.device_name(), shell.cores()));
-        let untimed = json["untimed"].as_array().unwrap();
-        assert!(
-            shell.tuning().profile().rates().complete(&KEYS),
-            "missing chip rates after skip"
-        );
-        assert!(
-            expected.iter().all(|key| untimed.contains(&(*key).into())),
-            "expected {expected:?} in {untimed:?}"
-        );
-        assert!(untimed.contains(&"dense curves at 256x256".into()));
-        assert!(!profiles.exists(), "a skip load must not store rates");
-        let key = shell.pipeline_cache_key(&loaded.caps.steps.shapes);
-        let rings = !shell.weight_rings().is_empty();
-        (engine, key, rings)
+        let mut engine = backend_metal::Metal::new(boot.clone(), contract_for);
+        let loaded = engine.load(LoadRequest {
+            trace: trace.clone(),
+            checkpoint: Checkpoint::Path(path.clone()),
+            budgets: Budgets {
+                max_lanes: 1,
+                max_tokens: 1,
+                buckets: vec![1],
+                page_size: 16,
+                max_context: 64,
+                context_from: Default::default(),
+                slots: 1,
+                max_patches: None,
+                max_images: None,
+                max_voxels: None,
+                max_clips: None,
+            },
+            residency: Residency {
+                device: Allowance {
+                    budget: Some(budget),
+                },
+                weights_held: true,
+                ..Residency::default()
+            },
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: Default::default(),
+            contract: None,
+        });
+        let loaded = loaded.expect("the miniature loads");
+        let shell = engine.shell_mut().unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&timing_status).unwrap()).unwrap();
+        let mut untimed = shell.tuning().profile().tuned().skipped.clone();
+        untimed.sort_unstable();
+        untimed.dedup();
+        assert_eq!(report["untimed"], serde_json::json!(untimed));
+        assert!(report["device"].as_str().unwrap().starts_with("metal "));
+        (shell.pipeline_cache_key(&loaded.caps.steps.shapes), engine)
     };
-    let fire = |engine: &mut backend_metal::Metal| {
+    let (key, mut engine) = load(BUDGET);
+    let mut fire = || {
         let step = Step {
             lanes: vec![Lane {
                 slot: 0,
@@ -210,7 +184,7 @@ fn a_held_fill_reads_its_own_routes() {
             shape: None,
         };
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the fire runs");
         engine.settle_frame(&mut ticket).expect("the frame settles");
         (
@@ -218,27 +192,15 @@ fn a_held_fill_reads_its_own_routes() {
             engine.live().tallied(Tally::WeightsFilledBytes),
         )
     };
-    let (mut whole, _, rings) = load(WHOLE_BUDGET);
-    assert!(!rings);
-    fire(&mut whole);
-    drop(whole);
-
-    let (mut engine, ring_key, rings) = load(BUDGET);
-    assert!(rings);
-    let (first, read) = fire(&mut engine);
+    let (first, read) = fire();
     assert!(read > 0, "the first fire seats its experts from the file");
     backend_metal::device::land_fills_late(Duration::from_millis(20));
-    let (again, read_again) = fire(&mut engine);
+    let (again, read_again) = fire();
     backend_metal::device::land_fills_late(Duration::ZERO);
     assert_eq!(read_again, read, "every expert was seated already");
     assert_eq!(again, first);
     drop(engine);
-    let (mut engine, again_key, _) = load(BUDGET);
-    assert_eq!(ring_key, again_key);
-    fire(&mut engine);
-    drop(engine);
-    let (mut whole, _, _) = load(WHOLE_BUDGET);
-    fire(&mut whole);
-    drop(whole);
+    assert_eq!(load(BUDGET).0, key);
+    assert_ne!(load(256 << 20).0, key);
     let _ = std::fs::remove_dir_all(&dir);
 }

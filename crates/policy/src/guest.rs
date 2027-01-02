@@ -1,10 +1,10 @@
-//! Pie policy guest SDK (`pie:policy@0.2.0`).
+//! Pie policy guest SDK (`pie:policy@0.7.0`).
 
 #[doc(hidden)]
 pub mod bindings {
     wit_bindgen::generate!({
         path: "wit",
-        world: "pie:policy/all@0.2.0",
+        world: "pie:policy/all@0.7.0",
         pub_export_macro: true,
         export_macro_name: "__export_policy",
         default_bindings_module: "policy::bindings",
@@ -28,13 +28,10 @@ pub mod retention {
     pub use crate::bindings::pie::policy::retention_priority as priority;
     pub use crate::bindings::pie::policy::retention_tiers as tiers;
 }
-/// Cluster tables: where processes run and where KV is replicated.
+/// Cluster tables: where processes run.
 pub mod placement {
     pub use crate::bindings::pie::policy::placement_helpers as helpers;
     pub use crate::bindings::pie::policy::placement_workers as workers;
-}
-pub mod replication {
-    pub use crate::bindings::pie::policy::replication_workers as workers;
 }
 /// Cross-tenant KV sharing and Tier-1 cluster memory governance.
 pub mod ext {
@@ -227,8 +224,8 @@ pub mod prelude {
         SessionId, Subject, Tier, Value, WorkerId, WorkingSetId,
     };
     pub use crate::{
-        alarm, cached_on, hint, hint_or_session, hints, notes, placement, replication, retention,
-        schedule, session_hint, snapshot, terminate,
+        alarm, cached_on, hint, hint_or_session, hints, notes, placement, retention, schedule,
+        session_hint, snapshot, terminate,
     };
     pub use alloc::string::{String, ToString};
     pub use alloc::vec::Vec;

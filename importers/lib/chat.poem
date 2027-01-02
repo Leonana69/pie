@@ -10,12 +10,17 @@ def templated(c, words):
         return {"chat_template": None}
     return {"chat_template": words.get(format, wording())}
 
+# How the template of one that always thinks opens its answer. Another's may
+# name the block too, reading a history (mlx-community's Instruct-2507).
+_OPENED = "assistant\\n<think>"
+
 # The words of the chat formats Qwen 3's releases share between them.
 QWEN3 = {
     "qwen3": wording(has = ["enable_thinking"]),
-    "qwen3_instruct": wording(lacks = ["<function=", "<think>"]),
-    "qwen3_thinking": wording(has = ["<think>"], lacks = ["enable_thinking"]),
+    "qwen3_instruct": wording(lacks = ["<function=", _OPENED, "enable_thinking"]),
+    "qwen3_thinking": wording(has = [_OPENED], lacks = ["enable_thinking"]),
     "qwen3_coder": wording(has = ["<function="], lacks = ["<think>"]),
+    "qwen3_coder_next": wording(has = ["<function="], lacks = ["<think>"]),
 }
 
 # Of a format that never thinks: a tune of its model that does is another's.
@@ -23,3 +28,10 @@ UNTHINKING = wording(lacks = ["<think>"])
 
 # Of R1's distills, whatever model they are of.
 DISTILLED = wording(has = ["<｜User｜>", "<think>"])
+
+def template_holds(words):
+    """Whether the chat template the release being read states holds `words`:
+    what an importer's `serves` tells of the chat's format. False where the
+    release states none."""
+    template = text_attribute("chat_template") or text_attribute("tokenizer.chat_template")
+    return template != None and words in template

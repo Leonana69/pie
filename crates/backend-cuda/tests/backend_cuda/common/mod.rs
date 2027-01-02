@@ -6,15 +6,27 @@
 
 mod alone;
 mod boot;
+#[cfg(feature = "device")]
+pub mod card;
+#[cfg(feature = "device")]
+pub mod clips;
 /// Only the joined projection (a `cuda` test) draws its planes so here.
 #[cfg(feature = "cuda")]
 mod drawn;
 #[cfg(feature = "device")]
+pub mod micro;
+#[cfg(feature = "device")]
 pub mod miniature;
 #[path = "../../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
+#[cfg(feature = "device")]
+mod numbers;
 mod planes;
+#[cfg(feature = "device")]
+mod program;
 mod require_device;
+#[cfg(feature = "device")]
+mod weights;
 pub use alone::card_alone;
 pub use boot::{POOL, boot};
 #[cfg(feature = "cuda")]
@@ -23,8 +35,14 @@ pub use norm_plane::is_norm_plane;
 /// Only the joined projection (a `cuda` test) scales its heads' norms.
 #[cfg(feature = "cuda")]
 pub use norm_plane::is_qk_norm_plane;
-pub use planes::{contract_of, counts, write_planes};
+#[cfg(feature = "device")]
+pub use numbers::*;
+pub use planes::{contract_of, counts, imported, write_planes};
+#[cfg(feature = "device")]
+pub use program::{recorded, stored, written};
 pub use require_device::require_device;
+#[cfg(feature = "device")]
+pub use weights::{Weights, assert_close, contract_for, matmul_bf16};
 
 /// The turn a load under a stated budget takes, from measuring what this
 /// process holds of its card ([`past_held`]) until the load is up: a budget
@@ -44,7 +62,6 @@ pub fn budgeted_load() -> std::sync::MutexGuard<'static, ()> {
 /// A budget of `room` past what this process holds of device `ordinal`
 /// now: what the tests running beside this one hold there is theirs, not
 /// this load's room. Taken under [`budgeted_load`]'s turn.
-#[cfg(feature = "cuda")]
 pub fn past_held(ordinal: i32, room: u64) -> engine::Allowance {
     backend_cuda::device::ctx::bind_thread(ordinal).expect("the device binds");
     let held = backend_cuda::device::own::used_now().expect("the card reports what it holds");
@@ -91,18 +108,4 @@ pub fn seeded_plane(name: &str, count: usize, norm: bool, wide: bool) -> Vec<u8>
         }
     });
     bytes
-}
-
-/// `value` rounded to the nearest bf16, ties to even.
-#[cfg(feature = "device")]
-pub fn bf16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let rounding = 0x7fff + ((bits >> 16) & 1);
-    ((bits + rounding) >> 16) as u16
-}
-
-/// `value` rounded to the nearest bf16, held as the f32 it is.
-#[cfg(feature = "device")]
-pub fn bf16(value: f32) -> f32 {
-    f32::from_bits(u32::from(bf16_bits(value)) << 16)
 }

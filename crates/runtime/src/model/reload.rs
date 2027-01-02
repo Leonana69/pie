@@ -87,8 +87,6 @@ pub async fn reload(checkpoint: &Path, version: Option<u64>) -> Result<Reloaded>
     if engines.is_empty() {
         bail!("no engine serves this model");
     }
-    // The new weights come in over the checkpoint's own.
-    drop(super::loras::lease(super::loras::Set::default()).await?);
     let mut written = ::engine::Reloaded::default();
     let mut failed = None;
     for engine in &engines {

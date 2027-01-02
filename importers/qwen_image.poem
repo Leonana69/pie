@@ -4,11 +4,12 @@
 # A denoiser saved alone is read with a text encoder and a VAE in files of
 # their own, by the release's names or ComfyUI's, which gives the VAE Wan's
 # and keeps a block's gate and up sides as one tensor. Its projections may be
-# ComfyUI's rotated int8, or FP8 codes under one scale each or none.
+# ComfyUI's rotated int8, or FP8.
 
-load("./lib/codec.poem", "convrot_read", "convrot_stored", "dequantized", "land", "told")
-load("../models/qwen_image.poem", "config")
+load("./lib/codec.poem", "read_conv", "read_tensor")
+load("./lib/comfyui.poem", "read_rows")
 load("./lib/staged.poem", "reads")
+load("./lib/stored.poem", "text_encoder")
 load("./qwen3_vl.poem", "read_tower")
 
 # What stands before the denoiser's names: its release's folder, and what the
@@ -17,48 +18,6 @@ PREFIXES = ["dit.", "dit.model.diffusion_model.", ""]
 
 # A tensor only a Qwen-Image 2.1 has.
 TOLD_BY = "txt_in.text_norm.weight"
-
-def prefix_of():
-    """What stands before the denoiser's names in the checkpoint read, `None`
-    in one that holds none."""
-    for p in PREFIXES:
-        if has(p + TOLD_BY):
-            return p
-    return None
-
-FP8 = raw(dtype.e4m3)
-
-def read_rows(b, reads, legs, name):
-    """The projections `legs`, the rows of the tensor `name` shared out to
-    them in turn: as stored, or, where it was made smaller, from the values
-    its codes stand for."""
-    if convrot_stored(name):
-        convrot_read(b, reads, legs, name)
-        return
-    if stored(name) != FP8:
-        if len(legs) == 1:
-            reads.read(legs[0], name)
-            return
-        at = 0
-        for w in legs:
-            first, rows = at, w.shape[0]
-            reads.read_over(w, name, lambda e: e.slice(0, first, rows))
-            at += rows
-        return
-    if reads.probing:
-        for w in legs:
-            b.reads_leaf(w, name, yields = dtype.bf16)
-        return
-    stem = name[:-len(".weight")]
-    if has(stem + ".weight_scale") or has(name + "_scale_inv"):
-        value = dequantized(reads, name)
-    else:
-        reads.push(tensor(name + ".bf16", src(name).cast(raw(dtype.bf16)), raw(dtype.bf16), internal = True))
-        value = out(name + ".bf16")
-    at = 0
-    for w in legs:
-        land(reads, w, value if len(legs) == 1 else value.slice(0, at, w.shape[0]))
-        at += w.shape[0]
 
 # The VAE's names. Its release's and ComfyUI's, which are Wan's, differ in
 # what they call each part: `block` a residual block's, `mid` the middle's,
@@ -105,9 +64,13 @@ def read_vae(reads, v):
     called = names_of_comfyui() if has("vae.decoder.conv1.weight") else names_of_release()
 
     def conv(cv, stem):
+        read_conv(reads, cv, "vae." + stem)
+
+    def point(w, stem):
+        """A convolution of one pixel, held here as a projection."""
         name = "vae." + stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)), names = name)
-        reads.read(cv.bias, "vae." + stem + ".bias")
+        reads.read_expr(w.w, src(name).transmute(w.w.shape, stored(name)), names = name)
+        reads.read(w.bias, "vae." + stem + ".bias")
 
     def gamma(w, stem):
         name = "vae." + stem
@@ -132,8 +95,8 @@ def read_vae(reads, v):
         res0, attention, res1 = [at(leaf) for leaf in called.mid]
         resnet(mid.res0, res0)
         gamma(mid.norm.w, attention + ".norm.gamma")
-        conv(mid.to_qkv, attention + ".to_qkv")
-        conv(mid.proj, attention + ".proj")
+        point(mid.to_qkv, attention + ".to_qkv")
+        point(mid.proj, attention + ".proj")
         resnet(mid.res1, res1)
         gamma(norm.w, at(called.last_norm))
         conv(last, at(called.last))
@@ -161,10 +124,12 @@ def checkpoints_of(c):
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
-    def read_dit(b, reads, d, p):
-        one = lambda w, name: read_rows(b, reads, [w], p + name + ".weight")
+    def read_dit(b, d, p, joined):
+        """The denoiser `d`, its tensors under `p`, a block's gate and up
+        sides one of them where `joined`."""
+        one = lambda w, name: read_rows(b, [w], p + name + ".weight")
         one(d.img_in, "img_in")
-        reads.read(d.txt_norm.w, p + TOLD_BY)
+        read_tensor(b, d.txt_norm.w, p + TOLD_BY)
         one(d.txt_in_1, "txt_in.in_layer")
         one(d.txt_in_2, "txt_in.out_layer")
         one(d.t_embed.linear_1, "time_text_embed.timestep_embedder.linear_1")
@@ -175,12 +140,11 @@ def checkpoints_of(c):
             one(l.q, at + "attn.to_q")
             one(l.k, at + "attn.to_k")
             one(l.v, at + "attn.to_v")
-            reads.read(l.q_norm.w, p + at + "attn.norm_q.weight")
-            reads.read(l.k_norm.w, p + at + "attn.norm_k.weight")
+            read_tensor(b, l.q_norm.w, p + at + "attn.norm_q.weight")
+            read_tensor(b, l.k_norm.w, p + at + "attn.norm_k.weight")
             one(l.out, at + "attn.to_out.0")
-            joined = p + at + "img_mlp.gate_up.weight"
-            if has(joined):
-                read_rows(b, reads, [l.mlp_gate, l.mlp_up], joined)
+            if joined:
+                read_rows(b, [l.mlp_gate, l.mlp_up], p + at + "img_mlp.gate_up.weight")
             else:
                 one(l.mlp_gate, at + "img_mlp.gate_layer")
                 one(l.mlp_up, at + "img_mlp.proj")
@@ -188,28 +152,42 @@ def checkpoints_of(c):
         one(d.norm_out, "norm_out.linear")
         one(d.proj_out, "proj_out")
 
-    def read(b, m):
-        staged = reads(b)
-        read_dit(b, staged, m.dit, prefix_of())
-        if has_prefix("te."):
-            read_te(staged, m.te)
-            if c.edit:
-                read_tower(b, m.te.tower, "te.model.visual.", False)
-        if has_prefix("vae."):
-            read_vae(staged, m.vae)
+    def layout(joined):
+        first = "transformer_blocks.0.img_mlp."
+        tells = first + ("gate_up.weight" if joined else "gate_layer.weight")
+        found = lambda: [p for p in PREFIXES if has(p + TOLD_BY) and has(p + tells)]
 
-    return [
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda chk: prefix_of() != None,
-            extra = read,
-        ),
-    ]
+        def read(b, m):
+            # (none is found where no checkpoint is at hand, as where a
+            # LoRA's layers are looked for)
+            read_dit(b, m.dit, (found() or PREFIXES)[0], joined)
+            staged = reads(b)
+            if has_prefix("te."):
+                read_te(staged, m.te)
+                if c.edit:
+                    read_tower(b, m.te.tower, "te.model.visual.")
+            if has_prefix("vae."):
+                read_vae(staged, m.vae)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
-    c = config(**m.args)
+        return checkpoint("hf", recognizes = lambda chk: found() != [], extra = read)
+
+    return [layout(False), layout(True)]
+
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["processor/tokenizer.json", "shipped:qwen3/tokenizer.json"])
     return checkpoints_of(c)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"te.**": text_encoder(target)}
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its VAE's own tiles where it is asked for them (diffusers 0.43.0
+    # models/autoencoders/autoencoder_kl_qwenimage21.py:1189-1194,
+    # :1486-1487, :1519): 256 pixels a side, 192 apart, each blended
+    # over the 64 they overlap into those above and left of it. Its encode is
+    # never tiled: that makes another latent.
+    return ("latent.wasm", {"decode": {"tile": 256, "stride": 192, "blend": 64}})

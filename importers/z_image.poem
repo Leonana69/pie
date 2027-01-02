@@ -5,8 +5,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   turbo  Tongyi-MAI/Z-Image-Turbo@f332072a
 
-load("./lib/codec.poem", "told")
-load("../models/z_image.poem", "config")
+load("./lib/codec.poem", "read_conv", "read_conv_head")
 load("./lib/staged.poem", "via")
 
 def checkpoints_of(c):
@@ -21,24 +20,6 @@ def checkpoints_of(c):
     def read_biased(reads, proj, stem):
         reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
-
-    def read_conv(reads, conv_mod, stem):
-        name = stem + ".weight"
-        reads.read_expr(conv_mod.w, src(name).transmute(conv_mod.w.shape, stored(name)), names = name)
-        reads.read(conv_mod.bias, stem + ".bias")
-
-    def conv_head(reads, conv_mod, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(conv_mod.w.shape)
-        natural[0] = rows_stored
-        rows = conv_mod.w.shape[0]
-        reads.read_expr(conv_mod.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows), names = kernel)
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(conv_mod.bias.dtype)
-        head = conv_mod.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = conv_mod.bias.shape, internal = True))
-        reads.push(tensor(conv_mod.bias.name, out(head) if want == held else out(head).cast(want), want, shape = conv_mod.bias.shape))
 
     def read_group_norm(reads, n, stem):
         reads.read(n.w, stem + ".weight")
@@ -85,7 +66,7 @@ def checkpoints_of(c):
                 read_conv(reads, down.downsample, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
         read_mid(reads, e.mid, at("encoder.mid_block"))
         read_group_norm(reads, e.norm_out, at("encoder.conv_norm_out"))
-        conv_head(reads, e.conv_out, at("encoder.conv_out"), encoder_out_stored)
+        read_conv_head(reads, e.conv_out, at("encoder.conv_out"), encoder_out_stored)
 
     def read_te(reads, te, prefix):
         reads.read(te.embed, prefix + "embed_tokens.weight")
@@ -112,14 +93,15 @@ def checkpoints_of(c):
     def pad_table(reads, w, token):
         """`w`'s scale half -1 and its shift half the learned `token`: a pad
         row's flag 1 modulates the row into the token."""
-        if reads.note(w, token):
-            return
-        dt = raw_of(w, token, "a pad token is a raw float row")
-        dim = w.shape[0] // 2
-        reads.read_expr(w, concat(0, [
-            constant(w.name, [-1.0] * dim, [dim, 1], dt),
-            src(token).transmute([dim, 1], raw(dt)),
-        ]))
+        def lay():
+            dt = raw_of(w, token, "a pad token is a raw float row")
+            dim = w.shape[0] // 2
+            reads.read_expr(w, concat(0, [
+                constant(w.name, [-1.0] * dim, [dim, 1], dt),
+                src(token).transmute([dim, 1], raw(dt)),
+            ]))
+
+        reads.read_from([(w, token)], lay)
 
     def read_block(reads, b, stem):
         n = lambda s: stem + "." + s
@@ -170,15 +152,33 @@ def checkpoints_of(c):
     # Its patch embedder: any pipeline holds tensors under `dit.`.
     return [checkpoint(
         "hf",
-        told = told,
         recognizes = lambda checkpoint: has("dit.all_x_embedder.2-1.weight"),
         extra = via(lambda reads, m: read(reads, m, "dit.")),
     )]
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`
-    (`config(**m.args)` its dimensions)."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     # The text encoder is read up to the last hidden state the denoiser takes.
     b.passes_over("te.")
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
-    return checkpoints_of(config(**m.args))
+    return checkpoints_of(c)
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {
+        "dit.**": target,
+        "dit.*_pad_mod": compute(target),
+        "te.embed": target,
+    }
+
+def serves(_c):
+    """The file that answers for it, and how it reads its VAE."""
+    # Its VAE's own tiles where it is asked for them: its config's
+    # `sample_size` a side (Tongyi-MAI/Z-Image-Turbo@f332072aa: 1024), 3/4 of
+    # it apart, each blended over the quarter they overlap into those above and
+    # left of it (diffusers 0.43.0 models/autoencoders/autoencoder_kl.py:
+    # 133-140, :378-380, :404). Its encode is never tiled: that makes another
+    # latent.
+    side = config_value("vae.sample_size") or 1024
+    return ("latent.wasm", {"decode": {"tile": side, "stride": side * 3 // 4, "blend": side // 4}})

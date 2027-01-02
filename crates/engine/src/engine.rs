@@ -4,15 +4,16 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency, WeightUses};
+use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency};
 use crate::error::{Error, Result};
+use crate::fill::Fill;
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::load::{LoadRequest, Loaded, Reload, Reloaded};
 use crate::program::{
-    BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
-    ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
+    BindExtents, BoundInstance, GuestState, InstanceBinding, InstanceId, ProgramFacts, ProgramId,
+    ProgramRegistration, ReadoutFacts, RingFacts,
 };
-use crate::transfer::{KvCopy, KvHandle, MemoryDomain, StateCopy};
+use crate::transfer::{KvCopy, MemoryDomain};
 
 /// What a program's compile made, off the engine's thread, for the engine
 /// that prepared it ([`Programs::finish`]).
@@ -77,6 +78,32 @@ pub struct StepOutcome {
     /// follows behind its earlier work.
     #[serde(default)]
     pub outbound_cells: Vec<(InstanceId, u32, Vec<u8>)>,
+    /// Where the step was lost whole, by whose failure.
+    #[serde(default)]
+    pub lost: Option<LostBy>,
+}
+
+/// Whose failure lost a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LostBy {
+    /// The step's own: what it asked was refused, or its handling failed,
+    /// and the device stands.
+    Request,
+    /// The device of a peer it works with.
+    Peer,
+    /// The device it ran on.
+    Device,
+}
+
+impl LostBy {
+    /// Whose failure refused a step with `error`.
+    #[must_use]
+    pub fn of(error: &crate::Error) -> LostBy {
+        match error {
+            crate::Error::Device(_) => LostBy::Device,
+            _ => LostBy::Request,
+        }
+    }
 }
 
 /// A lane of a step that faulted: lane `lane` of the step's
@@ -105,20 +132,22 @@ impl StepOutcome {
             beam_common: Vec::new(),
             next_tokens: Vec::new(),
             outbound_cells: Vec::new(),
+            lost: None,
         }
     }
 
-    /// The step was lost on the device after its submit returned (a
-    /// command buffer refused, the device gone): every one of its `lanes`
-    /// faulted, for `reason`.
+    /// The step was lost whole, by `by`'s failure (a command buffer
+    /// refused, the device gone): every one of its `lanes` faulted, for
+    /// `reason`.
     #[must_use]
-    pub fn lost(lanes: u32, reason: impl Into<String>) -> StepOutcome {
+    pub fn lost(lanes: u32, by: LostBy, reason: impl Into<String>) -> StepOutcome {
         StepOutcome {
             wrote: Vec::new(),
             faulted: every_lane(lanes, reason.into()),
             beam_common: Vec::new(),
             next_tokens: Vec::new(),
             outbound_cells: Vec::new(),
+            lost: Some(by),
         }
     }
 
@@ -188,8 +217,30 @@ pub type CompletionSink = std::sync::Arc<dyn Fn(StepDone, StepOutcome) + Send + 
 /// Where an engine reports a fault of its device that no step will ever
 /// settle past (a CUDA context killed by an illegal address): once, with what
 /// the device said. The shard turns it into its fatal fault, which fails the
-/// steps in flight and ends the process in the structured fatal exit.
+/// steps in flight and ends the process in the structured fatal exit: at once,
+/// from whatever thread calls it, with a step in flight or none, and past every
+/// count of lost steps.
 pub type DeviceFaultSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+/// What a device asked to run nothing answers ([`Completion::ask_device`]):
+/// `None` where that landed, else why not.
+pub type DeviceAnswer = Box<dyn FnOnce(Option<String>) + Send>;
+
+static DEVICE_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A device of this process is beyond help: lost, or given up as silent
+/// ([`device_ended`]).
+pub fn note_device_ended() {
+    DEVICE_ENDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a device of this process is beyond help. A driver's clean-up at
+/// an ordinary exit may wait for such a device for good, so a process that
+/// serves leaves without it.
+#[must_use]
+pub fn device_ended() -> bool {
+    DEVICE_ENDED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// How a copy the engine answered as still landing
 /// ([`Tiers::copy_landing`]) ended.
@@ -209,75 +260,12 @@ pub enum Landing {
 /// token and its [`Landing`], from any thread.
 pub type LandingSink = std::sync::Arc<dyn Fn(u64, Landing) + Send + Sync>;
 
-/// A group of a tapped lane's pages, read out: each page's spans of group
-/// `group` (of [`Taps::groups`]), page after page; or why not. A tap
-/// that fails says so once, for its first group not told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tapped {
-    pub tag: u64,
-    pub group: u32,
-    pub bytes: std::result::Result<Vec<u8>, String>,
-}
-
-pub type TapSink = std::sync::Arc<dyn Fn(Tapped) + Send + Sync>;
-
-/// The groups a tap reads a page's planes out in, each its spans `(offset,
-/// bytes)` of a host kv slot.
-pub type TapGroups = Vec<Vec<(u64, u64)>>;
-
 /// What the host can still give this process now, in bytes, read afresh on
 /// each call: for a device that shares the host's memory, what it has
 /// available less what the platform defends past that and the floor;
 /// negative by what the host is short of that line, which the process gives
 /// back. An error names the reading that could not be taken.
 pub type HostRoom = std::sync::Arc<dyn Fn() -> std::result::Result<i64, String> + Send + Sync>;
-
-/// What the runtime tells an engine measuring behind serving
-/// ([`Engine::measure_behind`]).
-pub struct BehindServing<'a> {
-    /// The runtime's count of every lane's submissions: a timed point that
-    /// sees it move ran beside other work, and is discarded, never stored.
-    pub others: &'a dyn Fn() -> u64,
-    /// Whether a request for this engine arrived since the slice began: a
-    /// slice of several frames stops at its next frame, so an arrival waits
-    /// at most the one in flight.
-    pub arrived: &'a dyn Fn() -> bool,
-    /// The slots the runtime took for this slice's fire, one a lane, as
-    /// the engine asked for them ([`Engine::behind_need`]): a fire behind
-    /// serving names its slots by these refs, as a serving lane does,
-    /// never by seat address. `None`: the caller holds the whole pool (no
-    /// runtime: a test or a tool), and the fire may use the engine's seats.
-    /// Fewer than asked (the pool had no room beyond live work): a slice
-    /// that fires does not run now.
-    pub seats: Option<&'a [BehindSeat]>,
-    /// One served step as the runtime saw it lately (the longest of its
-    /// recent steps): no fire behind serving runs longer, so an arrival
-    /// never waits more than one step. `None` before any step is served.
-    pub step: Option<std::time::Duration>,
-}
-
-/// One lane's slots the runtime took for a fire behind serving
-/// ([`BehindServing::seats`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BehindSeat {
-    /// The kv list's slot refs, as many pages as the lane's rows take.
-    pub pages: Vec<u32>,
-    /// A fresh record's slot refs, each fixed shape's pieces in order;
-    /// empty where the load holds no recurrent state.
-    pub record: Vec<(crate::chunk::ShapeId, Vec<u32>)>,
-}
-
-/// What the next slice behind serving fires ([`Engine::behind_need`]):
-/// `lanes` lanes of `tokens` rows each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BehindNeed {
-    pub lanes: u32,
-    pub tokens: u32,
-    /// Whether the point is expected to run longer than one decode step
-    /// of the load (by the load's own figures): it runs only where
-    /// [`BehindServing::alone`].
-    pub long: bool,
-}
 
 pub trait Engine: Send {
     fn kind(&self) -> &'static str;
@@ -320,7 +308,7 @@ pub trait Engine: Send {
     /// Deterministic 32-byte BLAKE3 kernel catalog consensus digest once
     /// loaded (`poem_compiler::kernels::catalog_consensus_digest`). Multi-rank
     /// groups compare this across ranks in `ShardGroup::open` to catch
-    /// mismatched `$PIE_HOME/kernels/` overlays or mutated kernel assets
+    /// mismatched `<kernels_dir>/` overlays or mutated kernel assets
     /// before launching collectives.
     fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
         None
@@ -328,7 +316,7 @@ pub trait Engine: Send {
 
     /// The host covers committed for this engine's device
     /// (`<device>.covers.json` beside its committed measured profile,
-    /// written by `pie tune export`): each file's text, a JSON list of the
+    /// written by `pie-tune export`): each file's text, a JSON list of the
     /// cover cache's own entries (`key`, `cover`, `frame_us`,
     /// `turnaround_us`). A boot whose cover key matches one takes it where
     /// the home's own cache holds none. Every engine states its own (none
@@ -360,12 +348,6 @@ pub trait Engine: Send {
     /// say.
     fn own_memory_in_use(&self) -> Option<u64> {
         None
-    }
-
-    /// Yield through policy-authorized idle cache drops. Any positive yield
-    /// enables this path instead of proportionally lowering the pool target.
-    fn idle_only_yield(&self) -> bool {
-        false
     }
 
     /// What it counts while it serves, read by the runtime from load on
@@ -430,9 +412,11 @@ pub trait Engine: Send {
         Ok(ReadoutFacts::default())
     }
 
-    /// Submits a frame's steps. A submit that returns `Err` refused the
-    /// frame before any of its lanes ran, and fails the pipeline of every
-    /// lane in it. A fault an engine can place on lanes (a guest pass
+    /// Submits a frame's steps. A submit that returns `Err` fails the
+    /// pipeline of every lane in the frame; steps before the one that failed
+    /// may be on the device ([`Self::await_device`]), but for an
+    /// [`Error::Placement`], after which the whole frame is sent again. A
+    /// fault an engine can place on lanes (a guest pass
     /// faulting, a guard, a row out of bounds) is not an `Err`: the step
     /// settles with those lanes in [`StepOutcome::faulted`], each failing
     /// its own pipeline, and every other lane commits. The sets a failed
@@ -470,33 +454,14 @@ pub trait Engine: Send {
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()>;
 
-    /// Whether the load left measuring to run behind serving
-    /// ([`Engine::measure_behind`]): a dense settle no stored or committed
-    /// entry of its key decided. The default: none.
-    fn measures_behind(&self) -> bool {
-        false
-    }
-
-    /// What the next slice behind serving fires, where it fires on the
-    /// pool: the runtime takes one point's slots for it (taking idle cache
-    /// where the pool has no room for them, never live work) and hands
-    /// them over in [`BehindServing::seats`]. `None`: the next slice fires
-    /// nothing on the pool.
-    fn behind_need(&self) -> Option<BehindNeed> {
-        None
-    }
-
-    /// One slice of the measuring the load left behind serving. The
-    /// engine's lane calls it only where it would otherwise sleep (no fire
-    /// or call waits, nothing landing is owed); a slice that fires on the
-    /// pool fires on the slots the runtime took for it
-    /// ([`BehindServing::seats`], [`Engine::behind_need`]). Nothing it does changes what the
-    /// load serves, records or builds; what it decides is stored for the
-    /// next load ([`BehindServing`] says what the runtime tells it). Whether
-    /// it fired (`false`: nothing left, or nothing it can fire now).
-    fn measure_behind(&mut self, behind: &BehindServing<'_>) -> Result<bool> {
-        let _ = behind;
-        Ok(false)
+    /// Waits until the device is done with everything sent it: a submit
+    /// that failed, or stopped at refused lanes, may have sent steps or
+    /// copies its answer names none of, and what they read and write goes
+    /// back with that answer. It waits for the device, never for a landing
+    /// to be told, which may be the caller's own thread to tell. An engine
+    /// that sends nothing past a refusal keeps this.
+    fn await_device(&mut self) -> Result<()> {
+        Ok(())
     }
 
     /// Where steps land, where the engine tells it ([`Completion`]).
@@ -537,10 +502,6 @@ pub trait Engine: Send {
     }
 
     fn peers(&mut self) -> Option<&mut dyn Peers> {
-        None
-    }
-
-    fn taps(&mut self) -> Option<&mut dyn Taps> {
         None
     }
 }
@@ -585,6 +546,15 @@ pub trait Completion: Engine {
     /// Where a fault of the device itself goes ([`DeviceFaultSink`]). An
     /// engine whose device cannot die under it (the host's) needs nothing.
     fn on_device_fault(&mut self, _sink: DeviceFaultSink) {}
+
+    /// Submits work that does nothing, behind what is in flight, and has
+    /// `told` hear whether it landed: how a device that lost several steps
+    /// in a row is asked whether it stands. It does not wait. An engine that
+    /// cannot ask answers `Unsupported`, and its device is not given up for
+    /// the steps it lost.
+    fn ask_device(&mut self, _told: DeviceAnswer) -> Result<()> {
+        Err(crate::Error::unsupported("engine", "ask_device"))
+    }
 
     /// Whether a step lands after [`Engine::submit`] returns, told through
     /// [`Self::on_complete`] (`true`), or settles inside `submit`, which
@@ -644,35 +614,12 @@ pub trait Programs: Engine {
         Ok(ProgramFacts::default())
     }
 
-    /// The adapter an instance bound by `binding` lands, by its content: a
-    /// digest of its planes (every bank, in bank-name order). Asked before
-    /// the runtime takes the binding's slots: bindings with one key share
-    /// one set of `Adapter` slots ([`InstanceBinding::adapter_slots`]),
-    /// landed once, freed at the last close. `None`: it lands none.
-    fn adapter_key(&self, binding: &InstanceBinding) -> Result<Option<u128>> {
-        let _ = binding;
-        Ok(None)
-    }
-
-    /// What a fire holding lanes of `program` bound at `extents` needs
-    /// beside the model's activation, asked before the first bind of those
-    /// extents is sent. The facts are the pair's; what a rung backs is a
-    /// fire's ([`crate::GuestTerm`]): the worst fire of the rung's lanes
-    /// over the pairs bound, each paying for the members the fire gives it
-    /// and nothing where it gives none. The default states none.
-    fn fire_facts(&self, program: ProgramId, extents: &BindExtents) -> Result<FireFacts> {
-        let _ = (program, extents);
-        Ok(FireFacts::default())
-    }
-
     /// What `program` bound at `extents` holds as state ([`GuestState`]):
     /// each instance's scratch and the pair's, taken in the `Instance` role
     /// at the bind ([`crate::ScratchPlace`]), held while bound, and told to
     /// the engine in the binding ([`InstanceBinding::scratch`],
-    /// [`InstanceBinding::pair`]) and in every [`Rebind::Instance`]. Asked
-    /// at every bind, on the lane, before it is sent. The default states
-    /// none: an engine that lays its guests' scratch in the fire's span
-    /// ([`Programs::fire_facts`]) states it there until it moves it here.
+    /// [`InstanceBinding::pair`]). Asked at every bind, on the lane, before
+    /// it is sent. The default states none.
     /// `class` is the geometry class the instance is bound at
     /// ([`InstanceBinding::geometry`]): the engine states its scratch arms
     /// per class ([`GuestState::scratch_arms`]).
@@ -686,45 +633,12 @@ pub trait Programs: Engine {
         Ok(GuestState::default())
     }
 
-    /// The standing guest bytes the engine would hold once `binding` is
-    /// bound: the span bytes it keeps for the live instances of registered
-    /// programs beside every fire (Metal: the batch tables it lays once a
-    /// set, every set together), computed without changing any state. The
-    /// total changes only at a bind and a close; a set shared by instances
-    /// counts once, so a bind that joins a set already laid adds nothing.
-    /// Asked before every bind is sent: the runtime backs the total below
-    /// the carve, beside the fire term, before the engine lays it. The
-    /// total a bind leaves is [`BoundInstance::standing_guest_bytes`], the
-    /// one a close leaves what [`Programs::close`] returns. The
-    /// default keeps none.
-    fn standing_after(&self, binding: &InstanceBinding) -> Result<u64> {
-        let _ = binding;
-        Ok(0)
-    }
-
-    /// An instance's or a channel's pool slots moved: the runtime parked
-    /// them on another tier and copied them back into the fresh refs
-    /// `rebind` names, each shape apart. Called before the next fire that
-    /// reads them, which must address the new slots. A park itself is said
-    /// too ([`Rebind::Parked`]): the instance's old slots are another
-    /// owner's from then on. A channel closed with
-    /// an instance still bound on it is still registered
-    /// ([`Channels::close`]): its rebind is served like an open one's.
-    /// The default does nothing: an engine that states no `Instance` or
-    /// `Channel` shape is never asked.
-    fn rebind(&mut self, rebind: Rebind) -> Result<()> {
-        let _ = rebind;
-        Ok(())
-    }
-
     fn bind(&mut self, binding: &InstanceBinding) -> Result<BoundInstance>;
 
-    /// Closes instance `id`: the engine's standing guest bytes after the
-    /// close ([`Programs::standing_after`]), less any set no live instance
-    /// shares any more. A closed channel this was the last instance bound
+    /// Closes instance `id`. A closed channel this was the last instance bound
     /// on is released with it ([`Channels::close`]): once this
     /// returns, the runtime gives the channel's `Channel` slots back.
-    fn close(&mut self, id: InstanceId) -> Result<u64>;
+    fn close(&mut self, id: InstanceId) -> Result<()>;
 
     /// Beam `beam`'s page list of instance `instance`'s beam group, as its
     /// last fire left it (`BEAM-PAGE-LISTS.md` §6.6): the pool page of each
@@ -736,7 +650,23 @@ pub trait Programs: Engine {
         Err(Error::unsupported(self.kind(), "beam_list"))
     }
 
+    /// Lands the planes of `registration` at the places the load keeps, beside
+    /// those its adapter has: a wide one may come in several. What a lane that
+    /// carries its id computes with from the next fire on. One of no planes
+    /// lets go of the adapter, which no lane to come may carry. The ids are the
+    /// caller's to pick, of [`crate::ADAPTER_IDS`], past those the load serves.
     fn adapter(&mut self, registration: &AdapterRegistration) -> Result<()>;
+
+    /// Lays the slots of the model `fills` names, each from its file, and
+    /// empties every other, from the next fire on. A lane that reads a slot
+    /// nothing is laid in is refused. What is refused here for what it names
+    /// leaves the slots as they were.
+    fn lay(&mut self, fills: &[Fill]) -> Result<()> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        Err(Error::unsupported(self.kind(), "lay"))
+    }
 }
 
 pub trait Channels: Engine {
@@ -806,15 +736,6 @@ pub trait Pool: Engine {
         Ok(())
     }
 
-    /// Keeps the top `segments` span segments backed and gives back the
-    /// span segments below them, which hold no state chunk and which no
-    /// rung lends any more ([`Pool::commit_span`]'s counting). Whatever of
-    /// them the engine's own activation carve uses stays its own to back.
-    fn release_span(&mut self, segments: u32) -> Result<()> {
-        let _ = segments;
-        Ok(())
-    }
-
     /// The activation rung moves from `from`, the rung the engine was last
     /// told (the smallest, from the load), to `to` tokens; only where
     /// [`crate::chunk::ChunkFacts::span_backed_on_demand`], through the
@@ -826,13 +747,6 @@ pub trait Pool: Engine {
     /// is a notice once every fire wider than `to` has retired: the engine
     /// may give back the carve above `to`; a failed notice is logged, not
     /// fatal.
-    ///
-    /// A guest term that grows at a standing rung is no rung change and
-    /// sends none: the runtime sets the room aside before it sends the bind
-    /// that grows it, and the engine covers it inside that bind, both
-    /// counting the same [`crate::GuestTerm`]. An engine that cannot cover
-    /// it answers the bind with what it lacks (`Error::Impossible`), and
-    /// the runtime gives the room back when the bind is through.
     fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
         let _ = (from, to);
         Ok(())
@@ -862,14 +776,6 @@ pub trait Pool: Engine {
     /// its identity, one that keeps no pool `Error::Unsupported`. Stated by
     /// every engine: no default.
     fn chunk_table(&self) -> Result<ChunkTable>;
-
-    /// Test builds (`test-slot-fill`): the queue the runtime pushes the
-    /// pool's given-back byte ranges to ([`crate::chunk::PoisonQueue`]). An
-    /// engine that takes it fills them before its next verb; the default
-    /// leaves them as they are.
-    fn poison_queue(&mut self, queue: crate::chunk::PoisonQueue) {
-        let _ = queue;
-    }
 }
 
 pub trait WeightCache: Engine {
@@ -890,34 +796,14 @@ pub trait WeightCache: Engine {
     /// after that: every later answer repeats it.
     fn set_residency(&mut self, residency: &WeightResidency) -> Result<u64>;
 
-    /// How often fires read each streamable atom, resident or not: the
-    /// record the runtime orders the weight cache by. An engine may answer
-    /// a call behind (the reads between the two calls before, its use
-    /// counters read without waiting for the device), every read counted
-    /// once.
-    fn uses(&mut self) -> Result<WeightUses>;
-
     fn reload(&mut self, reload: &Reload) -> Result<Reloaded> {
         let _ = reload;
         Err(Error::unsupported(self.kind(), "reload_weights"))
     }
-
-    /// Fires from the next on read the checkpoint's weights with `merge`'s
-    /// LoRAs added ([`crate::lora`]). Every fire submitted before reads what
-    /// it was submitted over. Computed from the checkpoint's own weights each
-    /// time, never from the last merge's, so none is left behind and
-    /// a merge of none is the checkpoint, bit for bit. One refused or failed
-    /// leaves the checkpoint's own weights or the last merge's, whole.
-    fn merge(&mut self, merge: &crate::lora::Merge) -> Result<crate::lora::Merged> {
-        let _ = merge;
-        Err(Error::unsupported(self.kind(), "merge_loras"))
-    }
 }
 
 pub trait Tiers: Engine {
-    /// Copies slots of one shape between tiers or within one; replaces
-    /// [`Tiers::copy_kv`] and [`Tiers::copy_state`] once every backend
-    /// serves it.
+    /// Copies slots of one shape between tiers or within one.
     ///
     /// Tiers (CONTRACT-BC 22): an engine that states
     /// [`crate::chunk::ChunkFacts::host_chunks`] moves whole slots of every
@@ -1006,22 +892,6 @@ pub trait Tiers: Engine {
     /// states it.
     fn settle(&mut self) -> Result<()>;
 
-    /// The bytes of host tier slots (CONTRACT-BC 22): for each `(shape,
-    /// refs)` in order, each ref's slot of that shape at
-    /// [`crate::chunk::SlotShape::tier_offset`] of the host chunks, laid out
-    /// as the device slot (what [`Tiers::copy`] moves whole), one
-    /// slot after another; once every copy into them has landed (the
-    /// runtime waits on that copy's completion first). What a shared pool's
-    /// snapshot reads of a set's state: its record's pieces (the windowed
-    /// layers' rings among them) and its rs list or window buffer slots,
-    /// parked on the host.
-    fn read(&mut self, slots: &[(crate::chunk::ShapeId, Vec<u32>)]) -> Result<Vec<u8>>;
-
-    /// Writes `bytes`, laid out as [`Tiers::read`] returns
-    /// them, into host tier slots `slots`; a later [`Tiers::copy`]
-    /// from the host tier reads them.
-    fn write(&mut self, slots: &[(crate::chunk::ShapeId, Vec<u32>)], bytes: &[u8]) -> Result<()>;
-
     /// The bytes of each device slot `(shape, slot ref)` whole, one entry a
     /// slot, once every fire before has landed: a snapshot's share of this
     /// engine ([`crate::driver::DeviceDriver::read_slots`]).
@@ -1042,31 +912,9 @@ pub trait Tiers: Engine {
     }
 
     fn copy_kv(&mut self, copy: &KvCopy) -> Result<()>;
-
-    fn copy_state(&mut self, copy: &StateCopy) -> Result<()> {
-        let _ = copy;
-        Err(Error::unsupported(self.kind(), "copy_state"))
-    }
 }
 
 pub trait Peers: Engine {
-    fn export(&self) -> Option<KvHandle>;
-
-    /// How [`Peers::read`] lays out pages, when another engine of
-    /// another layout should be able to take them; `None` when this one
-    /// cannot say.
-    fn layout(&self) -> Option<state::PageLayout>;
-
-    /// The bytes of host kv slots `slots`, one slot after another, laid out
-    /// as this engine lays a slot out, once every copy into them has landed.
-    /// What one worker's slots hold, another worker of the same layout takes
-    /// with [`Peers::write`].
-    fn read(&mut self, slots: &[u32]) -> Result<Vec<u8>>;
-
-    /// Writes `bytes`, laid out as [`Peers::read`] returns them, into
-    /// host kv slots `slots`.
-    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()>;
-
     /// Reads resident device KV pages `pages` directly into canonical `ShardLayout`
     /// byte order for shard-side data-plane export (called inside the Shard process/actor).
     fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
@@ -1080,40 +928,6 @@ pub trait Peers: Engine {
         let _ = (pages, bytes);
         Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
     }
-
-    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie-pool`
-    /// without routing raw KV bytes through the Runtime process.
-    fn export_kv_to_pool(
-        &mut self,
-        pool_addr: &str,
-        logical_keys: &[[u8; 32]],
-        pages: &[u32],
-    ) -> Result<(u64, Vec<state::ShardLayout>)> {
-        let _ = (pool_addr, logical_keys, pages);
-        Err(Error::unsupported(self.kind(), "export_kv_to_pool"))
-    }
-
-    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie-pool` into
-    /// shard(s) without routing raw KV bytes through the Runtime process.
-    fn import_kv_from_pool(
-        &mut self,
-        pool_addr: &str,
-        src_layouts: &[state::ShardLayout],
-        logical_keys: &[[u8; 32]],
-        local_pages: &[u32],
-    ) -> Result<u64> {
-        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
-        Err(Error::unsupported(self.kind(), "import_kv_from_pool"))
-    }
-}
-
-pub trait Taps: Engine {
-    /// The groups a tapped page's planes are read out in, each as spans
-    /// `(offset, bytes)` of a host kv slot, in the order they land; `None`:
-    /// this engine taps nothing.
-    fn groups(&self) -> Option<TapGroups>;
-
-    fn subscribe(&mut self, sink: TapSink);
 }
 
 // `Engine` stays object safe: the runtime holds engines as `dyn Engine`.

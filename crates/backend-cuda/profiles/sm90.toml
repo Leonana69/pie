@@ -13,8 +13,6 @@ pdl = true
 ssm.gdn_fused_scan = true
 ssm.gdn_out_bf16 = true
 ssm.conv_vec4 = true
-# KDA's prefill chunked on the tensor cores (GLM-5.3-Flash, Kimi-K3).
-ssm.kda_chunked = true
 # Row kernels 16 bytes a lane; hyper-connection kernels tiled and on mma.sync.
 elemwise.rows_vec = true
 elemwise.hc_tile = true
@@ -36,8 +34,6 @@ sdpa.compressed_decode_until = 64
 # FA2's ~275 at 32k keys, outputs exact.
 sdpa.prefill.fa3 = true
 sdpa.prefill.sm90 = true
-# Bf16 products of 2 to 8 rows may time the few-rows kernel.
-gemm.rows_m = 8
 # cuBLAS, not the skinny skeleton (Gemma 4 26B-A4B +4% at one request, +2%
 # at 64).
 gemm.skinny_rows = 0

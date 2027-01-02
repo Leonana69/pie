@@ -25,13 +25,10 @@ gemm.fp8_gemv_until = 1
 elemwise.rows_vec = true
 elemwise.hc_tile = true
 elemwise.hc_mma = true
-elemwise.norm_emit = true
 sdpa.merge_warp = true
 sdpa.selected_mma = true
 sdpa.pool_mma = true
 sdpa.index_mma = true
-sdpa.index_radix = true
-ssm.kda_chunked = true
 ssm.kda_step_fused = true
 ssm.conv_vec4 = true
 ssm.gdn_out_bf16 = true
@@ -91,7 +88,6 @@ measured = [
   "kernel.gemm.fp8_o_down",
   "kernel.gemm.fp8_shadow",
   "kernel.gemm.grouped_gemv",
-  "kernel.gemm.heuristics",
   "kernel.gemm.skinny_rows",
   "kernel.gemm.split_rows_from",
   "kernel.gemm.workspace_mb",
@@ -104,7 +100,6 @@ measured = [
   "kernel.moe.mxfp4_mma_until",
   "kernel.moe.mxfp4_select_lean",
   "kernel.moe.mxfp4_wmma",
-  "kernel.moe.w4a8_fused_from",
   "kernel.pdl",
   "kernel.qmm.gemm_from",
   "kernel.qmm.gemv_mma_from",
@@ -122,7 +117,6 @@ measured = [
   "kernel.sdpa.prefill.ctas_per_sm",
   "kernel.sdpa.prefill.wide_sliding",
   "engine.copies",
-  "engine.host_planes",
   "engine.lattice_steps",
   "engine.prefill_lattice_from",
   "engine.prefill_lattice_steps",

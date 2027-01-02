@@ -1,5 +1,3 @@
-#![cfg(target_vendor = "apple")]
-
 //! Three streams of one fire each patch a clip of their own and lay it back,
 //! the first and the last read together: their tokens then lie in another
 //! order than their voxels, and the last's voxels start past the token rows
@@ -65,11 +63,9 @@ impl ForwardHybrid for Streams {
 
 #[test]
 fn each_stream_s_clips_lie_in_their_own_boxes() {
-    let _device = crate::device_alone();
-    if !backend_metal::device::present() {
-        eprintln!("skipping: no Metal device");
+    let Some(_device) = crate::device_alone() else {
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("pie-metal-clips-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
@@ -93,7 +89,6 @@ fn each_stream_s_clips_lie_in_their_own_boxes() {
                     max_lanes: 4,
                     max_tokens: 32,
                     buckets: vec![32],
-                    max_adapters: 0,
                     page_size: 16,
                     max_context: 64,
                     context_from: Default::default(),
@@ -157,7 +152,7 @@ fn each_stream_s_clips_lie_in_their_own_boxes() {
         let lie = (0..order.len()).filter(|&i| from(i) < from(at)).count();
         assert_eq!(lie, before, "the streams its rows lie behind");
         let mut ticket = engine
-            .submit(&FrameSubmission::of(step))
+            .submit(&FrameSubmission::of(engine::fire::TOP_RUNG, step))
             .expect("the fire runs");
         engine.settle_frame(&mut ticket).expect("the frame settles");
         // Each lane's last token: its clip's last square of voxels, or its

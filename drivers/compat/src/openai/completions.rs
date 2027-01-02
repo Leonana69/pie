@@ -148,8 +148,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
     }
     if let Some(enabled) = body.speculative {
         req.sampling.speculative = enabled;
-        // Asked for outright, it holds above temperature zero too.
-        req.sampling.speculative_sampled = enabled;
+        req.sampling.speculative_asked = enabled;
     }
     if let Some(p) = body.top_p {
         req.sampling.top_p = Some(p);
@@ -191,6 +190,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
         prompt_logprobs,
         prompt,
         include_thoughts: false,
+        unheard: false,
     };
     Ok(req)
 }
@@ -510,26 +510,6 @@ pub(crate) fn body(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Str
 mod tests {
     use super::*;
     use crate::request::ResponseFormat;
-
-    #[test]
-    fn an_echo_with_logprobs_scores_the_prompt_with_as_many_alternatives() {
-        let req = parse(json!({"prompt": "Hi", "echo": true, "logprobs": 3})).unwrap();
-        assert_eq!(req.sampling.prompt_logprobs, Some(3));
-        assert_eq!(echo_logprobs(&req.options), Some(3));
-        assert_eq!(req.options.prompt_logprobs, None);
-    }
-
-    #[test]
-    fn logprobs_without_echo_leave_the_prompt_unscored() {
-        for body in [
-            json!({"prompt": "Hi", "logprobs": 3}),
-            json!({"prompt": "Hi", "echo": true}),
-        ] {
-            let req = parse(body).unwrap();
-            assert_eq!(req.sampling.prompt_logprobs, None);
-            assert_eq!(echo_logprobs(&req.options), None);
-        }
-    }
 
     #[test]
     fn prompt_logprobs_beside_an_echo_score_with_the_wider_of_the_two() {

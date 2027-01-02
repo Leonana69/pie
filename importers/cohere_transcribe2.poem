@@ -1,10 +1,9 @@
 # How a release of the Cohere Transcribe 2 family is read onto the program
 # `models/cohere_transcribe2.poem` makes: its safetensors under NeMo's names.
 
-load("../models/cohere_transcribe2.poem", "config")
 load("./cohere_transcribe.poem", "NAMES")
-load("./lib/codec.poem", "read_expr", "told")
-load("./lib/conformer.poem", "read_biased", "read_bn_rstd", "read_conv", "read_pointwise", "read_subsampler")
+load("./lib/codec.poem", "read_expr", "read_time_conv")
+load("./lib/conformer.poem", "read_biased", "read_bn_rstd", "read_pointwise", "read_subsampler")
 
 def read_glu(b, mlp, stem, biased = False):
     for w, leaf in [(mlp.gate, "gate_proj"), (mlp.up, "up_proj"), (mlp.down, "down_proj")]:
@@ -27,7 +26,7 @@ def read_hf(b, s):
         read_biased(b, layer.out, p("self_attn.linear_out"))
         b.read(layer.conv.norm.w, p("norm_conv.weight"))
         read_pointwise(b, layer.conv.pw1, p("conv.pointwise_conv1"), biased = True)
-        read_conv(b, layer.conv.dw, p("conv.depthwise_conv"))
+        read_time_conv(b, layer.conv.dw, p("conv.depthwise_conv"))
         b.read(layer.conv.bn_weight, p("conv.batch_norm.weight"))
         b.read(layer.conv.bn_bias, p("conv.batch_norm.bias"))
         b.read(layer.conv.bn_mean, p("conv.batch_norm.running_mean"))
@@ -70,28 +69,35 @@ def read_heads(b, s, words_layer):
     at = "aux_ctc.boundary_head."
     read_biased(b, s.encoder.near, at + "enc_proj")
     read_expr(b, s.encoder.near_at, at + "sub", lambda: src(at + "sub").transmute(s.encoder.near_at.shape, stored(at + "sub")))
-    read_conv(b, s.edges.mel, at + "mel_proj")
+    read_time_conv(b, s.edges.mel, at + "mel_proj")
     for i, block in enumerate(s.edges.blocks):
         p = at + "blocks.{}.".format(i)
         read_biased(b, block.norm, p + "norm")
-        read_conv(b, block.conv, p + "conv")
+        read_time_conv(b, block.conv, p + "conv")
         read_pointwise(b, block.out, p + "pw", biased = True)
     read_pointwise(b, s.edges.out, at + "out", biased = True)
 
-def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+def checkpoints(b, s, c):
+    """The formats a release of the family is read in, onto the model of
+    dimensions `c`."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     b.read_tokenizer(s.words_tokenizer, ["alignment_tokenizer/tokenizer.json"])
 
     def read(b, s):
         read_hf(b, s)
-        read_heads(b, s, config(**m.args).words_layer)
+        read_heads(b, s, c.words_layer)
 
     return [
         checkpoint(
             "hf",
-            told = told,
             recognizes = lambda ckpt: has("transf_decoder._decoder.encoder_bridge.weight") and has("aux_ctc.boundary_head.sub"),
             extra = read,
         ),
     ]
+
+def precisions(target, _c):
+    """What of the family is stored otherwise than an import stores it."""
+    return {"edges.**": compute(target)}
+
+# The file that answers for it.
+serves = "asr.wasm"

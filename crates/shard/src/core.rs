@@ -13,7 +13,7 @@ use engine::wire::{
     ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, PageKind, ShardEvent,
     ShardFacts, ShardLoadPlan, ShardMutation,
 };
-use engine::{StepDone, StepOutcome};
+use engine::{LostBy, StepDone, StepOutcome};
 
 use crate::vm_pool::GuestNeed;
 
@@ -64,6 +64,10 @@ pub struct ShardCore<D: DeviceDriver> {
     driver: D,
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
+    losses: Arc<Mutex<crate::losses::Losses>>,
+    /// How long the device is waited for once it is asked whether it stands.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    silence: std::time::Duration,
     sync_frame: Arc<AtomicU64>,
     sync_emitted: Arc<AtomicU32>,
     vm_pool: crate::vm_pool::VmPool,
@@ -75,8 +79,6 @@ pub struct ShardCore<D: DeviceDriver> {
     /// Where this machine keeps its shards' shares of snapshots
     /// ([`crate::snapshot_store`]); `None` keeps none.
     snapshot_dir: Option<std::path::PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
-    _snapshot_lock: Option<std::fs::File>,
     /// The snapshots being kept and written back, by job
     /// ([`engine::wire::SnapshotSlots::job`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -131,6 +133,50 @@ fn snapshot_turn(
     Ok(true)
 }
 
+/// Whether a sequence's record holds `layer`, and no page.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_kept(layer: &state::LayerLayout) -> bool {
+    use state::LayerKind::{Recurrent, WindowedKv};
+    matches!(layer.kind, Recurrent { .. } | WindowedKv { .. })
+}
+
+/// `record` as the one unit of a snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+fn the_record(record: u32) -> engine::wire::SnapshotSlots {
+    engine::wire::SnapshotSlots {
+        job: 0,
+        space: String::new(),
+        snapshot: String::new(),
+        shard: 0,
+        slots: vec![(PageKind::Record, vec![record])],
+    }
+}
+
+/// The layout a record of `bytes` lies in a pool under: one state, whole.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_layout(of: &state::ShardLayout, bytes: u64) -> state::ShardLayout {
+    state::ShardLayout {
+        layers: vec![state::LayerLayout {
+            layer: 0,
+            kind: state::LayerKind::Recurrent { state_bytes: bytes },
+            planes: 0,
+            heads: state::HeadDistribution::Replicated,
+            head_dim: 0,
+            axis_order: state::PageAxisOrder::Nhd,
+            encoding: state::ElementEncoding::Dense { dtype_bits: 8 },
+        }],
+        hybrid_boundary: None,
+        ..of.clone()
+    }
+}
+
+fn step_of(frame: engine::fire::FrameId, step: usize) -> StepDone {
+    StepDone {
+        frame,
+        step: u32::try_from(step).unwrap_or(u32::MAX),
+    }
+}
+
 /// `len` units of `share` from its `from`-th on.
 #[cfg(not(target_arch = "wasm32"))]
 fn part_of(
@@ -169,6 +215,8 @@ impl<D: DeviceDriver> ShardCore<D> {
             driver,
             sink: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(Vec::new())),
+            losses: Arc::default(),
+            silence: engine::silence::RULE.ends,
             sync_frame: Arc::new(AtomicU64::new(u64::MAX)),
             sync_emitted: Arc::new(AtomicU32::new(0)),
             vm_pool: crate::vm_pool::VmPool::new(),
@@ -177,8 +225,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_budget: None,
             blob_cache_dir: None,
             snapshot_dir: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            _snapshot_lock: None,
             #[cfg(not(target_arch = "wasm32"))]
             saving: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -227,12 +273,9 @@ impl<D: DeviceDriver> ShardCore<D> {
     pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let lock = crate::lock_store(&dir, true)
-                .map_err(|e| Error::Device(format!("locking the snapshot store: {e}")))?;
             if let Err(error) = crate::snapshot_store::sweep(&dir) {
                 tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
             }
-            self._snapshot_lock = Some(lock);
         }
         self.snapshot_dir = Some(dir);
         Ok(self)
@@ -266,11 +309,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         &self.driver
     }
 
-    pub fn inner_mut(&mut self) -> &mut D {
-        &mut self.driver
-    }
-
-    /// Primes completion/tap sinks and captures capabilities from a pre-built
+    /// Primes the completion sinks and captures capabilities from a pre-built
     /// [`DriverLoaded`] without invoking [`DeviceDriver::load`] (used by unit-test mocks).
     pub fn prime_without_load(&mut self, info: DriverLoaded) -> ShardFacts {
         self.install_sinks();
@@ -286,7 +325,6 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_facts: info.device_facts,
             readout_facts: info.readout_facts,
             fire_ceiling: info.fire_ceiling,
-            tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
             kernel_consensus_digest: info
                 .kernel_consensus_digest
@@ -304,8 +342,8 @@ impl<D: DeviceDriver> ShardCore<D> {
             supports_channels: info.supports_channels,
             channel_hold_policy: info.channel_hold_policy,
             supports_peers: info.supports_peers,
-            supports_taps: info.supports_taps,
             supports_vm_memory: false,
+            vm_packs_records: false,
             vm_swap_pages: 0,
             vm_host_chunks: 0,
             vm_disk_chunks: 0,
@@ -343,6 +381,17 @@ impl<D: DeviceDriver> ShardCore<D> {
             }
         }
         Ok(need)
+    }
+
+    /// The pressure tick ahead of what the shard does next. A tick refused
+    /// leaves what it could not move where it was; a later one tries again,
+    /// ever longer apart, and each try refused is said.
+    fn tick_pressure(&mut self) {
+        if self.vm_pool.is_initialized()
+            && let Err(error) = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs))
+        {
+            tracing::warn!(%error, "the pressure tick could not move the pool to its budget");
+        }
     }
 
     fn run_vm<T>(
@@ -503,6 +552,126 @@ impl<D: DeviceDriver> ShardCore<D> {
         })
     }
 
+    /// This shard's layout, and of it the layers whose rows its pages hold,
+    /// for a run moved through a pool: a load whose sequences keep more in a
+    /// record names it, any other names none.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn moved_layouts(
+        &self,
+        what: &str,
+        record: Option<u32>,
+    ) -> Result<(state::ShardLayout, state::ShardLayout)> {
+        let layout = (self.shard_layout.clone())
+            .ok_or_else(|| Error::Invalid(format!("{what} before Open")))?;
+        match (layout.hybrid_boundary.is_some(), record) {
+            (true, None) => {
+                return Err(Error::Invalid(format!(
+                    "{what}: a sequence of this load keeps a recurrent state or a window no page \
+                     holds, and its record is not named"
+                )));
+            }
+            (false, Some(record)) => {
+                return Err(Error::Invalid(format!(
+                    "{what}: a sequence of this load keeps no record, and {record} is named"
+                )));
+            }
+            _ => {}
+        }
+        let paged = layout.of_layers(|l| !is_kept(l));
+        Ok((layout, paged))
+    }
+
+    /// `pages`, and what `record` holds, pushed to the pool at `pool_addr`.
+    /// The layout answered states the record's bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_to_pool(
+        &mut self,
+        pool_addr: &str,
+        logical_keys: &[[u8; 32]],
+        pages: Vec<u32>,
+        record: Option<u32>,
+    ) -> Result<ApplyResult> {
+        use transport::reshard::{packed, push_shard_to_pool_sync, record_key};
+        let (mut layout, paged) = self.moved_layouts("ExportKvToPool", record)?;
+        let phys = self.translate_kv_pages(pages)?;
+        let data = self.driver.read_device_kv_bytes(&phys)?;
+        let mut bytes_transferred = push_shard_to_pool_sync(pool_addr, &paged, logical_keys, data)
+            .map_err(Error::Device)?;
+        if let Some((record, key)) = record.zip(record_key(logical_keys)) {
+            let held = packed(&self.snapshot_units(&the_record(record), None)?.concat());
+            let whole = record_layout(&layout, held.len() as u64);
+            if let Some(boundary) = &mut layout.hybrid_boundary {
+                boundary.recurrent_state_bytes = held.len() as u64;
+            }
+            bytes_transferred +=
+                push_shard_to_pool_sync(pool_addr, &whole, &[key], held).map_err(Error::Device)?;
+        }
+        Ok(ApplyResult::KvExported {
+            bytes_transferred,
+            layout: Box::new(layout),
+        })
+    }
+
+    /// A run [`Self::export_to_pool`] pushed, fetched into `pages` and
+    /// `record`. Pages are cut anew between groups of any two widths; a
+    /// record is this engine's own bytes, and goes to the rank that holds the
+    /// same share of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn import_from_pool(
+        &mut self,
+        pool_addr: &str,
+        src_layouts: &[state::ShardLayout],
+        logical_keys: &[[u8; 32]],
+        pages: Vec<u32>,
+        record: Option<u32>,
+    ) -> Result<ApplyResult> {
+        use transport::reshard::{fetch_resharded_from_pool_sync, record_key, unpacked};
+        let (layout, paged) = self.moved_layouts("ImportKvFromPool", record)?;
+        let sources: Vec<state::ShardLayout> = (src_layouts.iter())
+            .map(|src| src.of_layers(|l| !is_kept(l)))
+            .collect();
+        let phys = self.translate_kv_pages(pages)?;
+        let (buf, mut bytes_transferred) =
+            fetch_resharded_from_pool_sync(pool_addr, &sources, &paged, logical_keys)
+                .map_err(Error::Device)?;
+        let share = |of: &state::ShardLayout| (of.pp_stage, of.tp_rank, of.tp_size);
+        let held = match record.zip(record_key(logical_keys)) {
+            None => None,
+            Some((record, key)) => {
+                let src = (src_layouts.iter())
+                    .find(|src| share(src) == share(&layout) && src.layers == layout.layers)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "ImportKvFromPool: a record moves between groups cut alike, and none \
+                             of the {} sources holds rank {} of {}'s share",
+                            src_layouts.len(),
+                            layout.tp_rank,
+                            layout.tp_size
+                        ))
+                    })?;
+                let bytes =
+                    (src.hybrid_boundary.as_ref()).map_or(0, |held| held.recurrent_state_bytes);
+                let (held, moved) = fetch_resharded_from_pool_sync(
+                    pool_addr,
+                    &[record_layout(src, bytes)],
+                    &record_layout(&layout, bytes),
+                    &[key],
+                )
+                .map_err(Error::Device)?;
+                bytes_transferred += moved;
+                let pieces = unpacked(&held).ok_or_else(|| {
+                    Error::Invalid("ImportKvFromPool: the pool's record is not one".into())
+                })?;
+                Some((record, pieces))
+            }
+        };
+        self.driver.write_device_kv_bytes(&phys, &buf)?;
+        if let Some((record, pieces)) = held {
+            self.snapshot_units(&the_record(record), Some(vec![pieces]))?;
+        }
+        Ok(ApplyResult::KvImported { bytes_transferred })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn translate_kv_pages(&self, pages: Vec<u32>) -> Result<Vec<u32>> {
         if self.vm_pool.is_initialized() {
@@ -515,10 +684,125 @@ impl<D: DeviceDriver> ShardCore<D> {
         }
     }
 
+    /// Refuses a fire on a device that lost several rounds of steps in a row
+    /// and does not land an empty one now: beyond help, which is told the
+    /// shard's fault sink. One whose engine cannot ask it is not given up for
+    /// that. A page keeps no thread that could wait for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn device_stands(&mut self) -> Result<()> {
+        let Some(last) = self.losses.lock().expect("losses poisoned").asks() else {
+            return Ok(());
+        };
+        let (told, answer) = std::sync::mpsc::channel();
+        let asked = self.driver.ask_device(Box::new(move |refused| {
+            let _ = told.send(refused);
+        }));
+        let refused = match asked {
+            Ok(()) => (answer.recv_timeout(self.silence))
+                .unwrap_or_else(|_| Some(format!("nothing within {:?}", self.silence))),
+            Err(Error::Unsupported { .. }) => {
+                tracing::warn!(
+                    engine = self.driver.kind(),
+                    %last,
+                    "the device lost several rounds of steps; this engine cannot ask whether it \
+                     stands, and serves on"
+                );
+                self.losses.lock().expect("losses poisoned").stands();
+                return Ok(());
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        let Some(why) = refused else {
+            tracing::warn!(%last, "the device lost several rounds of steps, and stands");
+            self.losses.lock().expect("losses poisoned").stands();
+            return Ok(());
+        };
+        let said = format!(
+            "the device lost every step of several rounds (the last: {last}) and does not land \
+             an empty one: {why}"
+        );
+        engine::note_device_ended();
+        self.emit(ShardEvent::Fault(said.clone()));
+        Err(Error::Device(said))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn device_stands(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Submits `frame` as `id`, its steps numbered for what they say of the
+    /// device ([`crate::losses`]).
+    fn submit_counted(
+        &mut self,
+        id: engine::fire::FrameId,
+        frame: &FrameSubmission,
+    ) -> Result<engine::fire::FrameTicket> {
+        {
+            let mut losses = self.losses.lock().expect("losses poisoned");
+            (0..frame.steps.len()).for_each(|step| losses.given(step_of(id, step)));
+        }
+        let submitted = self.driver.submit(id, frame);
+        // Refused, it may have sent the device what its answer names none
+        // of, and all of it goes back with that answer. Seldom: a shortage
+        // of room is met at the flush, before the engine is asked.
+        let refused = (submitted.as_ref()).is_ok_and(|ticket| !ticket.refused.is_empty());
+        if (submitted.is_err() || refused)
+            && let Err(why) = self.driver.await_device()
+        {
+            tracing::error!(frame = id.0, %why, "a refused frame's sent part was not waited for");
+        }
+        match &submitted {
+            Ok(ticket) => self.never_ran(id, ticket.steps.len()..frame.steps.len()),
+            Err(error) => self.failed(id, frame.steps.len(), error),
+        }
+        submitted
+    }
+
+    /// [`DeviceDriver::settle_frame`] of frame `id`, a failure counted as its
+    /// submission's is.
+    fn settle_counted(
+        &mut self,
+        id: engine::fire::FrameId,
+        ticket: &mut engine::fire::FrameTicket,
+    ) -> Result<()> {
+        let settled = self.driver.settle_frame(ticket);
+        if let Err(error) = &settled {
+            self.failed(id, ticket.steps.len(), error);
+        }
+        settled
+    }
+
+    /// The `steps` steps of frame `id` failed together by `error`: one round.
+    fn failed(&self, id: engine::fire::FrameId, steps: usize, error: &Error) {
+        let outcome = StepOutcome::lost(1, LostBy::of(error), error.to_string());
+        (self.losses.lock().expect("losses poisoned")).settled(step_of(id, 0), &outcome);
+        self.never_ran(id, 0..steps);
+    }
+
+    fn never_ran(&self, id: engine::fire::FrameId, steps: std::ops::Range<usize>) {
+        let mut losses = self.losses.lock().expect("losses poisoned");
+        steps.for_each(|step| losses.kept(step_of(id, step)));
+    }
+
+    /// Step `at` of a frame settled inside its submit committed, told by no
+    /// one.
+    fn commit_untold(&self, at: StepDone) {
+        let outcome = StepOutcome::committed();
+        (self.losses.lock().expect("losses poisoned")).settled(at, &outcome);
+        self.emit(ShardEvent::StepSettled {
+            done: at,
+            outcome,
+            outbound_cells: Vec::new(),
+            outbound_drained: false,
+        });
+    }
+
     fn install_sinks(&mut self) {
-        let (sink, events, sync_frame, sync_emitted) = (
+        let (sink, events, losses, sync_frame, sync_emitted) = (
             Arc::clone(&self.sink),
             Arc::clone(&self.events),
+            Arc::clone(&self.losses),
             Arc::clone(&self.sync_frame),
             Arc::clone(&self.sync_emitted),
         );
@@ -527,6 +811,7 @@ impl<D: DeviceDriver> ShardCore<D> {
                 if done.frame.0 == sync_frame.load(Ordering::Acquire) {
                     sync_emitted.fetch_add(1, Ordering::AcqRel);
                 }
+                (losses.lock().expect("losses poisoned")).settled(done, &outcome);
                 let outbound_cells = std::mem::take(&mut outcome.outbound_cells);
                 push_event(
                     &sink,
@@ -539,10 +824,6 @@ impl<D: DeviceDriver> ShardCore<D> {
                     },
                 );
             }));
-        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
-        self.driver.on_tapped(Arc::new(move |t| {
-            push_event(&sink, &events, ShardEvent::Tapped(t))
-        }));
         // A device that died under the engine settles nothing more: its fault
         // is the shard's fatal fault, which fails what is in flight and ends
         // the process in the structured fatal exit.
@@ -561,13 +842,8 @@ impl<D: DeviceDriver> ShardCore<D> {
                     self.driver.prewarm_programs(&[reg])?;
                     Ok(ApplyResult::Unit)
                 } else {
-                    let (id, fire_facts) = self.driver.register_program(&reg)?;
-                    let fire_facts = if self.vm_pool.is_initialized() {
-                        engine::FireFacts::default()
-                    } else {
-                        fire_facts
-                    };
-                    Ok(ApplyResult::ProgramRegistered { id, fire_facts })
+                    let id = self.driver.register_program(&reg)?;
+                    Ok(ApplyResult::ProgramRegistered { id })
                 }
             }
             ShardMutation::CloseProgram(id) => {
@@ -595,9 +871,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::BoundInstance(bound))
             }
             ShardMutation::CloseInstance(id) => {
-                let freed = self.driver.close_instance(id)?;
+                self.driver.close_instance(id)?;
                 self.vm_pool.release_instance(id);
-                Ok(ApplyResult::U64(freed))
+                Ok(ApplyResult::Unit)
             }
             ShardMutation::BeamList { instance, beam } => {
                 let phys = self.driver.beam_list(instance, beam)?;
@@ -605,11 +881,12 @@ impl<D: DeviceDriver> ShardCore<D> {
                     self.vm_pool.reverse_translate_kv_pages(phys),
                 ))
             }
-            ShardMutation::MergeLoras(merge) => {
-                Ok(ApplyResult::LorasMerged(self.driver.merge_loras(&merge)?))
-            }
             ShardMutation::RegisterAdapter(reg) => {
                 self.driver.register_adapter(&reg)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::Lay(fills) => {
+                self.driver.lay(&fills)?;
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::OpenChannel(mut reg) => {
@@ -647,33 +924,18 @@ impl<D: DeviceDriver> ShardCore<D> {
                 pool_addr,
                 logical_keys,
                 pages,
+                record,
             } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if !self.supports_peers {
                         return Err(Error::unsupported(kind, "export_kv_to_pool"));
                     }
-                    let layout = self
-                        .shard_layout
-                        .clone()
-                        .ok_or_else(|| Error::Invalid("ExportKvToPool before Open".into()))?;
-                    let phys = self.translate_kv_pages(pages)?;
-                    let data = self.driver.read_device_kv_bytes(&phys)?;
-                    let bytes_transferred = transport::reshard::push_shard_to_pool_sync(
-                        &pool_addr,
-                        &layout,
-                        &logical_keys,
-                        data,
-                    )
-                    .map_err(Error::Device)?;
-                    Ok(ApplyResult::KvExported {
-                        bytes_transferred,
-                        layout: Box::new(layout),
-                    })
+                    self.export_to_pool(&pool_addr, &logical_keys, pages, record)
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = (pool_addr, logical_keys, pages);
+                    let _ = (pool_addr, logical_keys, pages, record);
                     Err(Error::unsupported(kind, "export_kv_to_pool"))
                 }
             }
@@ -731,31 +993,24 @@ impl<D: DeviceDriver> ShardCore<D> {
                 src_layouts,
                 logical_keys,
                 local_pages,
+                record,
             } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if !self.supports_peers {
                         return Err(Error::unsupported(kind, "import_kv_from_pool"));
                     }
-                    let layout = self
-                        .shard_layout
-                        .clone()
-                        .ok_or_else(|| Error::Invalid("ImportKvFromPool before Open".into()))?;
-                    let phys = self.translate_kv_pages(local_pages)?;
-                    let (buf, bytes_transferred) =
-                        transport::reshard::fetch_resharded_from_pool_sync(
-                            &pool_addr,
-                            &src_layouts,
-                            &layout,
-                            &logical_keys,
-                        )
-                        .map_err(Error::Device)?;
-                    self.driver.write_device_kv_bytes(&phys, &buf)?;
-                    Ok(ApplyResult::KvImported { bytes_transferred })
+                    self.import_from_pool(
+                        &pool_addr,
+                        &src_layouts,
+                        &logical_keys,
+                        local_pages,
+                        record,
+                    )
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+                    let _ = (pool_addr, src_layouts, logical_keys, local_pages, record);
                     Err(Error::unsupported(kind, "import_kv_from_pool"))
                 }
             }
@@ -784,18 +1039,14 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.alloc_pages(d, kind, &pages, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            // (a record is copied by the fire that writes the copy)
             ShardMutation::ClonePages {
                 kind: PageKind::Record,
-                pairs,
-            } => {
-                self.run_vm(|vm, d, evs| {
-                    for &(src, dst) in &pairs {
-                        vm.fork_record(d, src, dst, evs)?;
-                    }
-                    Ok(())
-                })?;
-                Ok(ApplyResult::Unit)
-            }
+                ..
+            } => Err(Error::unsupported(
+                self.driver.kind(),
+                "clone_pages of records",
+            )),
             ShardMutation::ClonePages { kind, pairs } => {
                 self.run_vm(|vm, d, evs| vm.clone_pages(d, kind, &pairs, evs))?;
                 Ok(ApplyResult::Unit)
@@ -851,6 +1102,14 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.back_more(d, chunks, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::AwaitDevice => {
+                self.driver.await_device()?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::TickBudget => {
+                self.tick_pressure();
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::CapWeightLoan(cap) => Ok(ApplyResult::U64(
                 self.run_vm(|vm, d, _| vm.cap_weight_loan(d, cap))?,
             )),
@@ -863,16 +1122,13 @@ impl<D: DeviceDriver> ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        let _ = page_size;
         if frame.steps.is_empty() {
             return Err(Error::Invalid("FrameSubmission carries no steps".into()));
         }
-        if self.vm_pool.is_initialized() {
-            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
-        }
+        self.device_stands()?;
+        self.tick_pressure();
         let needs_rewrite = self.vm_pool.is_initialized()
             || (!self.stated_steps.shapes.is_empty()
                 && frame.steps.iter().any(|s| s.shape.is_none()));
@@ -892,17 +1148,13 @@ impl<D: DeviceDriver> ShardCore<D> {
                             self.driver.kind()
                         ))
                     })?;
-                    if self.stated_steps.eager.contains(&shape.id) {
-                        return Err(Error::Invalid(format!(
-                            "shard {} matched eager rung {} for step {comp}",
-                            self.driver.kind(),
-                            shape.id
-                        )));
-                    }
                     step.shape = Some(shape);
                 }
             }
-            rewritten = FrameSubmission { steps };
+            rewritten = FrameSubmission {
+                steps,
+                cleared: frame.cleared,
+            };
             &rewritten
         } else {
             frame
@@ -918,7 +1170,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             self.sync_emitted.store(0, Ordering::Release);
             self.sync_frame.store(client_frame_id.0, Ordering::Release);
         }
-        let mut ticket = match self.driver.submit(client_frame_id, submission) {
+        let mut ticket = match self.submit_counted(client_frame_id, submission) {
             Ok(t) => {
                 let live = self.driver.live();
                 for step in submission.steps.iter().take(t.steps.len()) {
@@ -934,7 +1186,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             }
         };
         if sync_settle {
-            let settle_res = self.driver.settle_frame(&mut ticket);
+            let settle_res = self.settle_counted(client_frame_id, &mut ticket);
             if settle_res.is_ok() && self.has_completion {
                 let _ = self.driver.publish_landed();
             }
@@ -942,15 +1194,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             settle_res?;
             let already = self.sync_emitted.load(Ordering::Acquire) as usize;
             for idx in already..ticket.steps.len() {
-                self.emit(ShardEvent::StepSettled {
-                    done: StepDone {
-                        frame: client_frame_id,
-                        step: u32::try_from(idx).unwrap_or(u32::MAX),
-                    },
-                    outcome: StepOutcome::committed(),
-                    outbound_cells: Vec::new(),
-                    outbound_drained: false,
-                });
+                self.commit_untold(step_of(client_frame_id, idx));
             }
         }
         Ok(engine::fire::FrameTicket {
@@ -969,13 +1213,13 @@ impl<D: DeviceDriver> ShardCore<D> {
         if self.multi_shard {
             self.driver.bind_thread()?;
         }
+        self.device_stands()?;
         // Shard-local OS-pressure memory governor tick (2ns no-op when yield=0 and no host_room).
-        if self.vm_pool.is_initialized() {
-            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
-        }
+        self.tick_pressure();
 
         let client_frame_id = packet.frame_id;
         let mut steps = Vec::with_capacity(packet.steps.len());
+        let cleared = packet.cleared;
         for mut sp in packet.steps {
             let ctrl = sp.control.base();
             if ctrl.lanes() != sp.step.lanes.len() {
@@ -1010,13 +1254,6 @@ impl<D: DeviceDriver> ShardCore<D> {
                         self.driver.kind()
                     ))
                 })?;
-                if self.stated_steps.eager.contains(&shape.id) {
-                    return Err(Error::Invalid(format!(
-                        "shard {} matched eager rung {} for step {comp}",
-                        self.driver.kind(),
-                        shape.id
-                    )));
-                }
                 sp.step.shape = Some(shape);
             }
             for (instance, channel, cell) in sp.inbound_cells {
@@ -1036,27 +1273,25 @@ impl<D: DeviceDriver> ShardCore<D> {
             self.sync_frame.store(client_frame_id.0, Ordering::Release);
         }
         let step_shapes: Vec<_> = steps.iter().map(|s| s.shape).collect();
-        let mut ticket = match self
-            .driver
-            .submit(client_frame_id, &FrameSubmission { steps })
-        {
-            Ok(t) => {
-                let live = self.driver.live();
-                for shape in step_shapes.into_iter().take(t.steps.len()) {
-                    live.fired(shape);
+        let mut ticket =
+            match self.submit_counted(client_frame_id, &FrameSubmission { steps, cleared }) {
+                Ok(t) => {
+                    let live = self.driver.live();
+                    for shape in step_shapes.into_iter().take(t.steps.len()) {
+                        live.fired(shape);
+                    }
+                    t
                 }
-                t
-            }
-            Err(err) => {
-                if sync_settle {
-                    self.sync_frame.store(u64::MAX, Ordering::Release);
+                Err(err) => {
+                    if sync_settle {
+                        self.sync_frame.store(u64::MAX, Ordering::Release);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
 
         if sync_settle {
-            let settle_res = self.driver.settle_frame(&mut ticket);
+            let settle_res = self.settle_counted(client_frame_id, &mut ticket);
             if settle_res.is_ok() && self.has_completion {
                 let _ = self.driver.publish_landed();
             }
@@ -1064,15 +1299,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             settle_res?;
             let already = self.sync_emitted.load(Ordering::Acquire) as usize;
             for idx in already..ticket.steps.len() {
-                self.emit(ShardEvent::StepSettled {
-                    done: StepDone {
-                        frame: client_frame_id,
-                        step: u32::try_from(idx).unwrap_or(u32::MAX),
-                    },
-                    outcome: StepOutcome::committed(),
-                    outbound_cells: Vec::new(),
-                    outbound_drained: false,
-                });
+                self.commit_untold(step_of(client_frame_id, idx));
             }
         }
         Ok(FrameAck {
@@ -1332,6 +1559,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                 device_domain,
                 info.initial_chunk_table.take(),
             );
+            self.vm_pool
+                .promise_context(info.loaded.caps.limits.max_context);
             if info.supports_pool {
                 commit_boot_activation_span(
                     &mut self.driver,
@@ -1354,7 +1583,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             device_facts: info.device_facts,
             readout_facts: info.readout_facts,
             fire_ceiling: info.fire_ceiling,
-            tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
             kernel_consensus_digest: info
                 .kernel_consensus_digest
@@ -1372,8 +1600,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             supports_channels: info.supports_channels,
             channel_hold_policy: info.channel_hold_policy,
             supports_peers: info.supports_peers,
-            supports_taps: info.supports_taps,
             supports_vm_memory: vm_active,
+            vm_packs_records: self.vm_pool.packs_records(),
             vm_swap_pages: self.vm_pool.swap_kv_pages(),
             vm_host_chunks: self.vm_pool.host_chunks(),
             vm_disk_chunks: self.vm_pool.disk_chunks(),
@@ -1408,10 +1636,9 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        let res = self.fire_local_inner(client_frame_id, frame, page_size, barrier);
+        let res = self.fire_local_inner(client_frame_id, frame, barrier);
         if let Err(e) = &res
             && self.multi_shard
         {
@@ -1424,14 +1651,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn drain_events(&mut self) -> Vec<ShardEvent> {
-        if self.vm_pool.is_initialized() {
-            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
-        }
+        self.tick_pressure();
         std::mem::take(&mut *self.events.lock().unwrap())
-    }
-
-    fn idle_pressure(&mut self, release: &dyn Fn() -> bool) -> Option<(f64, bool)> {
-        self.vm_pool.idle_pressure(&mut self.driver, release)
     }
 
     fn set_event_sink(&mut self, sink: EventSink) {
@@ -1598,9 +1819,6 @@ mod tests {
                 self.spans.push(segments);
                 Ok(())
             }
-            fn chunk_table(&mut self) -> Result<ChunkTable> {
-                Ok(self.table.clone())
-            }
             fn evacuate(&mut self, ev: &engine::chunk::Evacuation) -> Result<()> {
                 self.table.apply(ev)
             }
@@ -1689,6 +1907,7 @@ mod tests {
             wave_slot: engine::wire::WaveSlot(0),
             steps: Vec::new(), // refused: a step-less packet fails the fire
             barrier: false,
+            cleared: engine::fire::TOP_RUNG,
         };
         for multi in [false, true] {
             let aborts = Arc::new(Mutex::new(Vec::new()));
@@ -1697,8 +1916,11 @@ mod tests {
             });
             core.multi_shard = multi;
             assert!(Backend::fire(&mut core, bad()).is_err());
-            let empty = FrameSubmission { steps: Vec::new() };
-            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, 16, true).is_err());
+            let empty = FrameSubmission {
+                steps: Vec::new(),
+                cleared: engine::fire::TOP_RUNG,
+            };
+            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, true).is_err());
             let got = aborts.lock().unwrap().clone();
             if multi {
                 assert_eq!(got.len(), 2, "both fire paths abort: {got:?}");
@@ -1707,6 +1929,228 @@ mod tests {
                 assert!(got.is_empty(), "a lone shard has no peers to fail: {got:?}");
             }
         }
+    }
+
+    /// A frame that fails, or stops at lanes a step refuses, is answered once
+    /// the device is done with what it sent: its caller gives back what that
+    /// reads and writes. It is the device that is waited for, not the
+    /// landing, which here only this thread tells, once it has the answer.
+    /// A frame that fires whole is not waited for.
+    #[test]
+    fn a_refused_frame_is_answered_once_the_device_is_done_with_it() {
+        type Answer = fn(FrameId) -> Result<FrameTicket>;
+        /// Sends a step with each submit: its device is done a while after,
+        /// and its landing told at the next publish, on the caller's thread.
+        struct Sending {
+            answer: Answer,
+            device: Option<std::thread::JoinHandle<()>>,
+            sink: Option<engine::CompletionSink>,
+            untold: Vec<StepDone>,
+            busy: Arc<AtomicU32>,
+        }
+        impl DeviceDriver for Sending {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn on_complete(&mut self, sink: engine::CompletionSink) {
+                self.sink = Some(sink);
+            }
+            fn submit(&mut self, id: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                let busy = Arc::clone(&self.busy);
+                busy.store(1, Ordering::Release);
+                self.device = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    busy.store(0, Ordering::Release);
+                }));
+                self.untold.push(step_of(id, 0));
+                (self.answer)(id)
+            }
+            fn await_device(&mut self) -> Result<()> {
+                if let Some(device) = self.device.take() {
+                    device.join().expect("the device");
+                }
+                Ok(())
+            }
+            fn publish_landed(&mut self) -> Result<()> {
+                for at in self.untold.drain(..) {
+                    self.sink.as_ref().expect("a sink")(at, StepOutcome::committed());
+                }
+                Ok(())
+            }
+        }
+        // Whether the device was still at it when the answer came, and the
+        // landings told before the answer and after.
+        let fires = |answer: Answer| {
+            let busy = Arc::new(AtomicU32::new(0));
+            let mut core = ShardCore::new(Sending {
+                answer,
+                device: None,
+                sink: None,
+                untold: Vec::new(),
+                busy: Arc::clone(&busy),
+            });
+            core.install_sinks();
+            // (in flight past its submit, as an engine that tells landings)
+            core.asynchronous = true;
+            let frame = FrameSubmission {
+                steps: vec![engine::Step::default(); 2],
+                cleared: engine::fire::TOP_RUNG,
+            };
+            let _ = Backend::fire_local(&mut core, FrameId(1), &frame, false);
+            let still = busy.load(Ordering::Acquire) == 1;
+            let before = drained(&core);
+            core.driver.publish_landed().expect("told");
+            (still, before, drained(&core))
+        };
+        fn drained<D: DeviceDriver>(core: &ShardCore<D>) -> usize {
+            (core.events.lock().unwrap().drain(..))
+                .filter(|event| matches!(event, ShardEvent::StepSettled { .. }))
+                .count()
+        }
+        // Its second step failed, the first on the device; its second step's
+        // lanes were refused once a piece of it had gone.
+        let failed: Answer = |_| Err(Error::Invalid("step 1".into()));
+        let refused: Answer = |id| {
+            let steps = vec![engine::FireTicket::default()];
+            Ok(FrameTicket::of(id, steps, Some(Error::lane(0, "no room"))))
+        };
+        for answer in [failed, refused] {
+            assert_eq!(fires(answer), (false, 0, 1), "answered with it at work");
+        }
+        let whole: Answer = |id| {
+            let steps = vec![engine::FireTicket::default(); 2];
+            Ok(FrameTicket::of(id, steps, None))
+        };
+        assert_eq!(
+            fires(whole),
+            (true, 0, 1),
+            "a frame that fired is not waited for"
+        );
+    }
+
+    /// A device that lost several rounds of steps is asked whether it stands
+    /// before the next fire: one that does serves on, and one that says no,
+    /// or nothing, is the shard's fault, told by name. One that cannot be
+    /// asked serves on, and requests refused as their own never have it asked.
+    #[test]
+    fn a_device_that_loses_every_step_is_asked_before_it_is_given_up() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Answer {
+            Stands,
+            Refuses,
+            Silent,
+            Unasked,
+        }
+        struct Losing {
+            error: fn() -> Error,
+            answer: Answer,
+            asked: Arc<AtomicU32>,
+            kept: Vec<engine::DeviceAnswer>,
+        }
+        impl DeviceDriver for Losing {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err((self.error)())
+            }
+            fn ask_device(&mut self, told: engine::DeviceAnswer) -> Result<()> {
+                self.asked.fetch_add(1, Ordering::AcqRel);
+                match self.answer {
+                    Answer::Stands => told(None),
+                    Answer::Refuses => told(Some("refused too".into())),
+                    Answer::Silent => self.kept.push(told),
+                    Answer::Unasked => return Err(Error::unsupported("mock", "ask_device")),
+                }
+                Ok(())
+            }
+        }
+        let fires = |error: fn() -> Error, answer: Answer| {
+            let asked = Arc::new(AtomicU32::new(0));
+            let mut core = ShardCore::new(Losing {
+                error,
+                answer,
+                asked: Arc::clone(&asked),
+                kept: Vec::new(),
+            });
+            core.silence = std::time::Duration::from_millis(20);
+            let frame = FrameSubmission {
+                steps: vec![engine::Step::default()],
+                cleared: engine::fire::TOP_RUNG,
+            };
+            let said: Vec<String> = (0..5)
+                .map(|id| {
+                    let fired = Backend::fire_local(&mut core, FrameId(id), &frame, false);
+                    fired.expect_err("lost").to_string()
+                })
+                .collect();
+            let told = (core.drain_events().into_iter())
+                .filter(|event| matches!(event, ShardEvent::Fault(_)))
+                .count();
+            (asked.load(Ordering::Acquire), told, said)
+        };
+        let lost: fn() -> Error = || Error::Device("out of memory".into());
+        for answer in [Answer::Stands, Answer::Unasked] {
+            let (asked, told, said) = fires(lost, answer);
+            assert_eq!((asked, told), (1, 0), "{answer:?}, it serves on: {said:?}");
+            assert!(
+                said.iter().all(|why| why.contains("out of memory")),
+                "{said:?}"
+            );
+        }
+        for (answer, why) in [
+            (Answer::Refuses, "refused too"),
+            (Answer::Silent, "nothing within"),
+        ] {
+            let (asked, told, said) = fires(lost, answer);
+            assert_eq!((asked, told), (2, 2), "{answer:?}: each later fire too");
+            assert!(!said[2].contains(why) && said[3].contains(why), "{said:?}");
+            assert!(said[3].contains("out of memory"), "{said:?}");
+        }
+        let (asked, told, _) = fires(|| Error::Invalid("too long".into()), Answer::Refuses);
+        assert_eq!((asked, told), (0, 0));
+    }
+
+    /// An engine's word that its device is beyond help is the shard's fault
+    /// at once: from a thread of its own, with no step in flight, none lost
+    /// before it and nothing asked of the device.
+    #[test]
+    fn a_device_said_to_be_beyond_help_is_the_shard_s_fault_at_once() {
+        struct Telling(Arc<Mutex<Option<engine::DeviceFaultSink>>>);
+        impl DeviceDriver for Telling {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err(Error::unsupported("mock", "submit"))
+            }
+            fn on_device_fault(&mut self, sink: engine::DeviceFaultSink) {
+                *self.0.lock().unwrap() = Some(sink);
+            }
+            fn ask_device(&mut self, _: engine::DeviceAnswer) -> Result<()> {
+                panic!("nothing is asked")
+            }
+        }
+        let kept = Arc::new(Mutex::new(None));
+        let mut core = ShardCore::new(Telling(Arc::clone(&kept)));
+        core.install_sinks();
+        let sink = kept.lock().unwrap().take().expect("the shard listens");
+        let told = std::thread::spawn(move || sink("the pool is not to be had back".to_string()));
+        told.join().unwrap();
+        let said = std::mem::take(&mut *core.events.lock().unwrap());
+        assert!(
+            matches!(&said[..], [ShardEvent::Fault(why)] if why == "the pool is not to be had back"),
+            "{said:?}"
+        );
     }
 
     /// A batch's guest take refused short of chunks is refused for all the
