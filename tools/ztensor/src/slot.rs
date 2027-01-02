@@ -180,6 +180,8 @@ struct Read {
     contract: ModelContract,
     /// The kinds of input it reads, where it reads several.
     reads: Vec<String>,
+    /// Whether each program that holds one of its kind holds this.
+    of_all: bool,
 }
 
 /// How `program` reads `source`, one of `kind`; `None` where it reads none.
@@ -207,6 +209,7 @@ fn read_by(
         slot,
         contract,
         reads: (kind.reads)(program, metadata)?,
+        of_all: kind.alike,
     }))
 }
 
@@ -244,7 +247,8 @@ fn none_reads(kind: &Kind, metadata: &Metadata, misread: &[String]) -> anyhow::E
 
 /// The program `source`, one of `kind`, is laid in, and how it is read: the one
 /// `spec` names, else the one installed that reads it. Where several do, and it
-/// says nothing that tells them apart, which is for whoever imports it to say.
+/// says nothing that tells them apart, which is for whoever imports it to say;
+/// but where all do, as SD 1.5 and SDXL a VAE, it is laid in any.
 fn read(
     kind: &Kind,
     spec: Option<&SpecTarget>,
@@ -274,6 +278,13 @@ fn read(
         });
     }
     let (mut found, misread) = readers(kind, source, metadata)?;
+    if found.len() > 1 && found.len() == entries.len() {
+        let of_all = true;
+        return Ok(Read {
+            of_all,
+            ..found.swap_remove(0)
+        });
+    }
     if found.len() > 1 {
         let readers: Vec<_> = found
             .iter()
@@ -351,7 +362,7 @@ pub fn import(
         true => String::new(),
         false => format!(" (its `kind` {})", read.reads.join(", ")),
     };
-    let of = match kind.alike {
+    let of = match read.of_all {
         true => String::new(),
         false => format!(" of `{}`", read.entry),
     };
@@ -409,7 +420,7 @@ fn write(
     }
     let objects: Vec<Object<'_>> = objects.into_values().collect();
     let pointers = Pointers {
-        poem: (!kind.alike).then(|| Arch::new(&read.entry, Args::new()).pointer()),
+        poem: (!read.of_all).then(|| Arch::new(&read.entry, Args::new()).pointer()),
         driver: None,
         slot: Some(SlotPointer {
             kind: kind.name.to_string(),
